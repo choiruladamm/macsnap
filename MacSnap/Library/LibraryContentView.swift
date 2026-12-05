@@ -11,6 +11,7 @@ struct LibraryContentView: View {
     @State private var gridWidth = 0.0
     @FocusState private var isContentFocused: Bool
     @State private var didSetInitialFocus = false
+    @Environment(\.undoManager) private var undoManager
 
     private var columns: [GridItem] {
         [
@@ -33,99 +34,7 @@ struct LibraryContentView: View {
     var body: some View {
         ZStack {
             if !store.filteredItems.isEmpty {
-                ScrollViewReader { proxy in
-                    Group {
-                        switch layoutMode {
-                        case .grid:
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: LibraryLayout.sectionSpacing) {
-                                    ForEach(store.dateGroups) { group in
-                                        VStack(alignment: .leading, spacing: 10) {
-                                            LibraryDateSectionHeader(
-                                                title: group.title,
-                                                count: group.items.count
-                                            )
-
-                                            LazyVGrid(columns: columns, spacing: LibraryLayout.gridSpacing) {
-                                                ForEach(group.items) { item in
-                                                    LibraryGridItem(
-                                                        item: item,
-                                                        isSelected: store.selectedItemID == item.id,
-                                                        isPinned: store.isPinned(item),
-                                                        thumbnailCache: store.thumbnailCache,
-                                                        onSelect: { selectItem(item) },
-                                                        onOpen: { store.open(item) },
-                                                        onCopy: { store.copy(item) },
-                                                        onPin: { store.pin(item) },
-                                                        onReveal: { store.reveal(item) }
-                                                    )
-                                                    .id(item.id)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                .onGeometryChange(for: Double.self) { geometry in
-                                    geometry.size.width
-                                } action: { newWidth in
-                                    gridWidth = newWidth
-                                }
-                                .padding(LibraryLayout.gridPadding)
-                            }
-                            .focusable()
-                            .focused($isContentFocused)
-                            .focusEffectDisabled()
-                            .onAppear {
-                                // Focus the grid only on first appearance; later rebuilds (search results returning
-                                // or clearing) must not steal focus from the search field.
-                                guard !didSetInitialFocus else { return }
-                                didSetInitialFocus = true
-                                if store.searchText.isEmpty {
-                                    isContentFocused = true
-                                }
-                            }
-                            .onKeyPress(.leftArrow) { moveSelectionHorizontally(by: -1) }
-                            .onKeyPress(.rightArrow) { moveSelectionHorizontally(by: 1) }
-                            .onKeyPress(.upArrow) { moveSelectionVertically(byRowDelta: -1) }
-                            .onKeyPress(.downArrow) { moveSelectionVertically(byRowDelta: 1) }
-
-                        case .list:
-                            LibraryListView(
-                                items: store.filteredItems,
-                                selectedItemID: $store.selectedItemID,
-                                isFocused: $isContentFocused,
-                                pinnedURLs: store.pinnedURLs,
-                                thumbnailCache: store.thumbnailCache,
-                                onOpen: store.open,
-                                onCopy: store.copy,
-                                onPin: store.pin,
-                                onReveal: store.reveal
-                            )
-                        }
-                    }
-                    .onChange(of: layoutMode) {
-                        // Switching Grid/List rebuilds the content; hand focus to the new view, not the search field.
-                        // Wait one runloop turn so the new view exists before focusing it.
-                        guard store.searchText.isEmpty else { return }
-                        Task {
-                            isContentFocused = true
-                        }
-                    }
-                    .onKeyPress(.return) { openSelectedItem() }
-                    .onKeyPress(.space) { toggleQuickLook() }
-                    .onKeyPress(.escape) { dismissQuickLook() }
-                    .onKeyPress(characters: CharacterSet(charactersIn: "cC"), phases: .down) { press in
-                        handleCopyKeyPress(press)
-                    }
-                    .onChange(of: store.selectedItemID) { _, newID in
-                        if let newID {
-                            proxy.scrollTo(newID)
-                        }
-                        if quickLookURL != nil {
-                            quickLookURL = newID
-                        }
-                    }
-                }
+                populatedContent
             } else if !store.hasLoaded {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -138,8 +47,131 @@ struct LibraryContentView: View {
                     onCaptureArea: captureArea,
                     onOpenScreenPermission: ScreenPermission.openSettings
                 )
+                .focusable()
+                .focused($isContentFocused)
+                .focusEffectDisabled()
             }
         }
+        .onKeyPress(characters: CharacterSet(charactersIn: "zZ"), phases: .down) { press in
+            handleUndoKeyPress(press)
+        }
+        .onChange(of: store.filteredItems.isEmpty) { wasEmpty, isEmpty in
+            // Keep focus in the content area when trashing the last visible item so ⌘Z still restores it.
+            if !wasEmpty, isEmpty, store.searchText.isEmpty, store.canUndoTrash {
+                Task { isContentFocused = true }
+            }
+        }
+    }
+
+    private var populatedContent: some View {
+        ScrollViewReader { proxy in
+            Group {
+                switch layoutMode {
+                case .grid:
+                    gridContent
+                case .list:
+                    listContent
+                }
+            }
+            .onChange(of: layoutMode) {
+                // Switching Grid/List rebuilds the content; hand focus to the new view, not the search field.
+                // Wait one runloop turn so the new view exists before focusing it.
+                guard store.searchText.isEmpty else { return }
+                Task {
+                    isContentFocused = true
+                }
+            }
+            .onKeyPress(.return) { openSelectedItem() }
+            .onKeyPress(.space) { toggleQuickLook() }
+            .onKeyPress(.escape) { dismissQuickLook() }
+            .onKeyPress(.delete, phases: .down) { press in
+                handleDeleteKeyPress(press)
+            }
+            .onKeyPress(.deleteForward, phases: .down) { press in
+                handleDeleteKeyPress(press)
+            }
+            .onKeyPress(characters: CharacterSet(charactersIn: "cC"), phases: .down) { press in
+                handleCopyKeyPress(press)
+            }
+            .onChange(of: store.selectedItemID) { _, newID in
+                if let newID {
+                    proxy.scrollTo(newID)
+                }
+                if quickLookURL != nil {
+                    quickLookURL = newID
+                }
+            }
+        }
+    }
+
+    private var gridContent: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: LibraryLayout.sectionSpacing) {
+                ForEach(store.dateGroups) { group in
+                    VStack(alignment: .leading, spacing: 10) {
+                        LibraryDateSectionHeader(
+                            title: group.title,
+                            count: group.items.count
+                        )
+
+                        LazyVGrid(columns: columns, spacing: LibraryLayout.gridSpacing) {
+                            ForEach(group.items) { item in
+                                LibraryGridItem(
+                                    item: item,
+                                    isSelected: store.selectedItemID == item.id,
+                                    isPinned: store.isPinned(item),
+                                    thumbnailCache: store.thumbnailCache,
+                                    onSelect: { selectItem(item) },
+                                    onOpen: { store.open(item) },
+                                    onCopy: { store.copy(item) },
+                                    onPin: { store.pin(item) },
+                                    onReveal: { store.reveal(item) },
+                                    onTrash: { store.trash(item, undoManager: undoManager) }
+                                )
+                                .id(item.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .onGeometryChange(for: Double.self) { geometry in
+                geometry.size.width
+            } action: { newWidth in
+                gridWidth = newWidth
+            }
+            .padding(LibraryLayout.gridPadding)
+        }
+        .focusable()
+        .focused($isContentFocused)
+        .focusEffectDisabled()
+        .onAppear {
+            // Focus the grid only on first appearance; later rebuilds (search results returning
+            // or clearing) must not steal focus from the search field.
+            guard !didSetInitialFocus else { return }
+            didSetInitialFocus = true
+            if store.searchText.isEmpty {
+                isContentFocused = true
+            }
+        }
+        .onKeyPress(.leftArrow) { moveSelectionHorizontally(by: -1) }
+        .onKeyPress(.rightArrow) { moveSelectionHorizontally(by: 1) }
+        .onKeyPress(.upArrow) { moveSelectionVertically(byRowDelta: -1) }
+        .onKeyPress(.downArrow) { moveSelectionVertically(byRowDelta: 1) }
+    }
+
+    private var listContent: some View {
+        LibraryListView(
+            items: store.filteredItems,
+            selectedItemID: $store.selectedItemID,
+            isFocused: $isContentFocused,
+            pinnedURLs: store.pinnedURLs,
+            thumbnailCache: store.thumbnailCache,
+            onOpen: store.open,
+            onCopy: store.copy,
+            onPin: store.pin,
+            onReveal: store.reveal,
+            onTrash: { store.trash($0, undoManager: undoManager) }
+        )
     }
 
     private func captureArea() {
@@ -189,6 +221,29 @@ struct LibraryContentView: View {
             return .ignored
         }
         store.copy(item)
+        return .handled
+    }
+
+    private func handleDeleteKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        let modifiers = press.modifiers.subtracting(.capsLock)
+        guard modifiers.isEmpty || modifiers == .command,
+              let item = store.selectedItem else {
+            return .ignored
+        }
+        store.trash(item, undoManager: undoManager)
+        return .handled
+    }
+
+    private func handleUndoKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers.subtracting(.capsLock) == .command,
+              store.canUndoTrash else {
+            return .ignored
+        }
+        if let undoManager, undoManager.canUndo {
+            undoManager.undo()
+        } else {
+            store.undoLastTrash(undoManager: undoManager)
+        }
         return .handled
     }
 }

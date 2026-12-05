@@ -11,6 +11,7 @@ struct LibraryGridItem: View {
     let onCopy: () -> Void
     let onPin: () -> Void
     let onReveal: () -> Void
+    let onTrash: () -> Void
 
     @State private var thumbnail: CGImage?
     @State private var didFail = false
@@ -60,7 +61,8 @@ struct LibraryGridItem: View {
                     isPinned: isPinned,
                     onCopy: onCopy,
                     onPin: onPin,
-                    onReveal: onReveal
+                    onReveal: onReveal,
+                    onTrash: onTrash
                 )
                 .padding(8)
                 .opacity(isHovered ? 1 : 0)
@@ -124,6 +126,8 @@ struct LibraryGridItem: View {
             Button("Pin", systemImage: "pin", action: onPin)
             Divider()
             Button("Reveal in Finder", systemImage: "folder", action: onReveal)
+            Divider()
+            Button("Move to Trash", systemImage: "trash", role: .destructive, action: onTrash)
         }
         .task(id: item.cacheKey) {
             await loadThumbnail()
@@ -136,6 +140,7 @@ struct LibraryGridItem: View {
         .accessibilityAction(named: "Copy", onCopy)
         .accessibilityAction(named: "Pin", onPin)
         .accessibilityAction(named: "Reveal in Finder", onReveal)
+        .accessibilityAction(named: "Move to Trash", onTrash)
     }
 
     private var accessibilityLabelText: String {

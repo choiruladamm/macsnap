@@ -12,6 +12,7 @@ struct LibraryListView: View {
     let onCopy: (CaptureItem) -> Void
     let onPin: (CaptureItem) -> Void
     let onReveal: (CaptureItem) -> Void
+    let onTrash: (CaptureItem) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -48,6 +49,7 @@ struct LibraryListView: View {
                 .accessibilityAction(named: "Copy") { onCopy(item) }
                 .accessibilityAction(named: "Pin") { onPin(item) }
                 .accessibilityAction(named: "Reveal in Finder") { onReveal(item) }
+                .accessibilityAction(named: "Move to Trash") { onTrash(item) }
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
             .focused(isFocused)
@@ -58,6 +60,8 @@ struct LibraryListView: View {
                     Button("Pin", systemImage: "pin") { onPin(item) }
                     Divider()
                     Button("Reveal in Finder", systemImage: "folder") { onReveal(item) }
+                    Divider()
+                    Button("Move to Trash", systemImage: "trash", role: .destructive) { onTrash(item) }
                 }
             } primaryAction: { selectedIDs in
                 if let item = item(for: selectedIDs) {

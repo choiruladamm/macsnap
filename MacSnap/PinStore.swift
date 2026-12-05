@@ -31,4 +31,13 @@ final class PinStore {
             panel.close()
         }
     }
+
+    /// Closes any open pins whose source image is in `urls` (standardized file URLs).
+    /// Closing pins of trashed captures prevents stale Copy / Reveal actions and keeps the Pinned filter accurate.
+    func closePanels(for urls: Set<URL>) {
+        guard !urls.isEmpty else { return }
+        for panel in Array(openPanels) where urls.contains(panel.imageURL.standardizedFileURL) {
+            panel.close()
+        }
+    }
 }

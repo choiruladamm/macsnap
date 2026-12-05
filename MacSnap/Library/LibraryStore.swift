@@ -14,6 +14,11 @@ final class LibraryStore {
     let thumbnailCache = ThumbnailCache()
     @ObservationIgnored private let barcodeCache = BarcodeCache.shared
 
+    private struct TrashUndoBatch {
+        let id = UUID()
+        let captures: [TrashedCapture]
+    }
+
     private(set) var items: [CaptureItem] = []
     private(set) var filteredItems: [CaptureItem] = []
     private(set) var filteredURLs: [URL] = []
@@ -21,11 +26,21 @@ final class LibraryStore {
     private(set) var countsByFilter: [LibraryFilter: Int] = [:]
     private(set) var pinnedURLs: Set<URL> = []
     private(set) var hasLoaded = false
+    private(set) var trashUndoCount = 0
+
+    private(set) var activeErrorMessage: String?
+    var isErrorPresented = false
 
     @ObservationIgnored private var activeReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingFileOperationTask: Task<Void, Never>?
     @ObservationIgnored private var barcodeScanTask: Task<Void, Never>?
     @ObservationIgnored private var barcodeScanKeys: Set<String> = []
     @ObservationIgnored private var lastReloadFinishedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var trashUndoStack: [TrashUndoBatch] = []
+
+    var canUndoTrash: Bool {
+        trashUndoCount > 0
+    }
 
     var selectedItemID: URL?
 
@@ -187,6 +202,140 @@ final class LibraryStore {
         NSWorkspace.shared.activateFileViewerSelecting([target])
     }
 
+    func trash(_ item: CaptureItem, undoManager: UndoManager? = nil) {
+        trash([item], undoManager: undoManager)
+    }
+
+    /// Moves `targetItems` (and any matching `.txt` OCR sidecars) to Trash and registers Undo.
+    func trash(_ targetItems: [CaptureItem], undoManager: UndoManager? = nil) {
+        guard !targetItems.isEmpty else { return }
+        let folder = folderURL
+        let nextSelectionID = adjacentSelectionID(afterRemoving: Set(targetItems.map(\.id)))
+
+        enqueueFileOperation { [weak self] in
+            let (trashed, errors) = await LibraryFileOperations.trash(targetItems)
+            guard let self, self.folderURL == folder else { return }
+
+            if !trashed.isEmpty {
+                let trashedIDs = Set(trashed.map(\.item.id))
+                let trashedStandardizedURLs = Set(trashed.map(\.item.standardizedURL))
+
+                PinStore.shared.closePanels(for: trashedStandardizedURLs)
+                self.items.removeAll { trashedIDs.contains($0.id) }
+                self.updateCounts()
+                self.updateFilteredItems()
+
+                if self.selectedItemID == nil,
+                   let nextSelectionID,
+                   self.filteredItems.contains(where: { $0.id == nextSelectionID }) {
+                    self.selectedItemID = nextSelectionID
+                }
+
+                let batch = TrashUndoBatch(captures: trashed)
+                self.trashUndoStack.append(batch)
+                self.trashUndoCount = self.trashUndoStack.count
+
+                let batchID = batch.id
+                undoManager?.registerUndo(withTarget: self) { target in
+                    target.restoreTrashBatch(id: batchID, undoManager: undoManager)
+                }
+                undoManager?.setActionName("Move to Trash")
+
+                self.lastReloadFinishedAt = .now
+                RecentCapturesStore.shared.scheduleRefresh()
+            }
+
+            if let firstError = errors.first {
+                self.presentError(firstError.localizedDescription)
+            }
+        }
+    }
+
+    func undoLastTrash(undoManager: UndoManager? = nil) {
+        guard let latest = trashUndoStack.last else { return }
+        restoreTrashBatch(id: latest.id, undoManager: undoManager)
+    }
+
+    func clearUndoHistory(undoManager: UndoManager? = nil) {
+        trashUndoStack.removeAll()
+        trashUndoCount = 0
+        undoManager?.removeAllActions(withTarget: self)
+    }
+
+    func dismissError() {
+        isErrorPresented = false
+        activeErrorMessage = nil
+    }
+
+    func presentError(_ message: String) {
+        activeErrorMessage = message
+        isErrorPresented = true
+    }
+
+    private func restoreTrashBatch(id batchID: UUID, undoManager: UndoManager?) {
+        guard let index = trashUndoStack.lastIndex(where: { $0.id == batchID }) else { return }
+        let batch = trashUndoStack.remove(at: index)
+        trashUndoCount = trashUndoStack.count
+        let folder = folderURL
+
+        enqueueFileOperation { [weak self] in
+            let (restored, errors) = await LibraryFileOperations.restore(batch.captures)
+            guard let self, self.folderURL == folder else { return }
+
+            if !restored.isEmpty {
+                let existingIDs = Set(self.items.map(\.id))
+                let restoredItems = restored.map(\.item).filter { !existingIDs.contains($0.id) }
+                self.items.append(contentsOf: restoredItems)
+                self.items.sort { lhs, rhs in
+                    if lhs.modificationDate != rhs.modificationDate {
+                        lhs.modificationDate > rhs.modificationDate
+                    } else {
+                        lhs.fileName > rhs.fileName
+                    }
+                }
+                self.updateCounts()
+                self.updateFilteredItems()
+
+                if let firstRestored = restored.first?.item,
+                   self.filteredItems.contains(where: { $0.id == firstRestored.id }) {
+                    self.selectedItemID = firstRestored.id
+                }
+
+                let redoItems = restored.map(\.item)
+                undoManager?.registerUndo(withTarget: self) { target in
+                    target.trash(redoItems, undoManager: undoManager)
+                }
+                undoManager?.setActionName("Move to Trash")
+
+                self.lastReloadFinishedAt = .now
+                RecentCapturesStore.shared.scheduleRefresh()
+            }
+
+            if let firstError = errors.first {
+                self.presentError(firstError.localizedDescription)
+            }
+        }
+    }
+
+    private func enqueueFileOperation(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = pendingFileOperationTask
+        let task = Task {
+            await previous?.value
+            await operation()
+        }
+        pendingFileOperationTask = task
+    }
+
+    private func adjacentSelectionID(afterRemoving removedIDs: Set<URL>) -> URL? {
+        guard let firstRemovedIndex = filteredItems.firstIndex(where: { removedIDs.contains($0.id) }) else {
+            return selectedItemID
+        }
+        if let nextItem = filteredItems[firstRemovedIndex...].first(where: { !removedIDs.contains($0.id) }) {
+            return nextItem.id
+        }
+        return filteredItems[..<firstRemovedIndex].last(where: { !removedIDs.contains($0.id) })?.id
+    }
+
     private func switchFolder(to newFolder: URL) {
         folderURL = newFolder
         activeReloadTask?.cancel()
@@ -194,6 +343,8 @@ final class LibraryStore {
         cancelBackgroundWork()
         thumbnailCache.removeAll()
         selectedItemID = nil
+        trashUndoStack.removeAll()
+        trashUndoCount = 0
         lastReloadFinishedAt = nil
         // Don't keep showing the previous folder's captures while the new scan runs.
         items = []

@@ -9,6 +9,7 @@ struct LibraryView: View {
     @State private var store = LibraryStore()
     @State private var quickLookURL: URL?
     @State private var hasScreenPermission = ScreenPermission.isGranted
+    @Environment(\.undoManager) private var undoManager
     @AppStorage(LibraryLayout.layoutModeStorageKey) private var layoutMode = LibraryLayoutMode.grid
     @AppStorage(LibraryLayout.thumbnailSizeStorageKey) private var thumbnailSize = LibraryLayout.defaultThumbnailSize
 
@@ -100,6 +101,14 @@ struct LibraryView: View {
         }
         .onDisappear {
             store.cancelBackgroundWork()
+            store.clearUndoHistory(undoManager: undoManager)
+        }
+        .alert("Couldn’t Complete Action", isPresented: $store.isErrorPresented) {
+            Button("OK", role: .cancel) {
+                store.dismissError()
+            }
+        } message: {
+            Text(store.activeErrorMessage ?? "")
         }
     }
 
