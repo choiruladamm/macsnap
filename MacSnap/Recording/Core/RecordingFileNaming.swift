@@ -11,6 +11,33 @@ nonisolated enum RecordingFileNaming {
     static let supportedVideoExtensions: Set<String> = ["mp4", "mov"]
     static let eventsSidecarSuffix = ".events.json"
     static let editProjectSidecarSuffix = ".macsnap-edit.json"
+    static let zoomedExportSuffix = " (zoomed)"
+
+    /// Returns a collision-free `<name> (zoomed).mp4` URL next to `masterVideoURL`.
+    ///
+    /// Never returns `masterVideoURL` and never overwrites an existing export.
+    static func zoomedExportURL(
+        for masterVideoURL: URL,
+        fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) }
+    ) -> URL {
+        let folder = masterVideoURL.deletingLastPathComponent()
+        let stem = masterVideoURL.deletingPathExtension().lastPathComponent
+        let baseStem = "\(stem)\(zoomedExportSuffix)"
+
+        let firstCandidate = folder.appending(path: "\(baseStem).\(videoFileExtension)")
+        if !fileExists(firstCandidate) {
+            return firstCandidate
+        }
+
+        var suffix = 2
+        while true {
+            let candidate = folder.appending(path: "\(baseStem) \(suffix).\(videoFileExtension)")
+            if !fileExists(candidate) {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
 
     static func fileName(for date: Date, collisionIndex: Int? = nil) -> String {
         let base = "MacSnap Recording \(timestampString(for: date))"
