@@ -135,7 +135,7 @@ struct RecordingEditorWorkspaceView: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Saved edits couldn’t be loaded — autosave is paused to keep the original file intact.")
+                    Text("Saved edits couldn’t be loaded. New edits won’t be saved until you choose Start Fresh.")
                         .font(.callout.weight(.medium))
                     Text(projectError)
                         .font(.caption)
