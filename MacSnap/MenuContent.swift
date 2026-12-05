@@ -79,7 +79,7 @@ struct MenuContent: View {
             "Stop Recording (\(recordingStore.formattedElapsedTime))"
         case .countdown:
             "Cancel Countdown"
-        case .selecting:
+        case .selecting, .starting:
             "Cancel Recording"
         case .stopping:
             "Saving Recording…"

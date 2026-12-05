@@ -4,6 +4,8 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import ScreenCaptureKit
+import Synchronization
 
 // Standalone verification harness for F8a recording core and Library video integration.
 // Run via: ./scripts/run-recording-core-tests.sh
@@ -203,6 +205,555 @@ private func testEventLogSchemaAndPrivacy() throws {
     check(keyEvents.count == 1, "Expected 1 keyDown event in JSON")
     if let keyObj = keyEvents.first {
         check(Set(keyObj.keys) == ["type", "t"], "keyDown event must ONLY contain 'type' and 't' keys, got: \(keyObj.keys)")
+    }
+}
+
+private func testEventLogSchemaVersionValidation() throws {
+    print("Running testEventLogSchemaVersionValidation...")
+
+    let futureVersionJSON = Data(#"{"schemaVersion": 99}"#.utf8)
+    do {
+        _ = try RecordingEventLog.decodeJSON(futureVersionJSON)
+        check(false, "Decoding schemaVersion 99 must throw RecordingEventLogError.unsupportedSchemaVersion")
+    } catch let error as RecordingEventLogError {
+        check(
+            error == .unsupportedSchemaVersion(found: 99, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected RecordingEventLogError for schemaVersion 99: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingEventLogError for schemaVersion 99, got: \(error)")
+    }
+
+    let zeroVersionJSON = Data(#"{"schemaVersion": 0}"#.utf8)
+    do {
+        _ = try RecordingEventLog.decodeJSON(zeroVersionJSON)
+        check(false, "Decoding schemaVersion 0 must throw RecordingEventLogError.unsupportedSchemaVersion")
+    } catch let error as RecordingEventLogError {
+        check(
+            error == .unsupportedSchemaVersion(found: 0, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected RecordingEventLogError for schemaVersion 0: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingEventLogError for schemaVersion 0, got: \(error)")
+    }
+
+    let initialGeometry = RecordingEventLog.SourceGeometrySnapshot(
+        t: 0,
+        sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+        displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    let validLog = RecordingEventLog(
+        createdAt: Date(timeIntervalSince1970: 1_796_500_000),
+        videoFileName: "MacSnap Recording 2026-12-06 at 01.20.00.mp4",
+        source: .init(mode: .screen, displayID: 1, windowID: nil, windowTitle: nil, applicationName: nil, initialGeometry: initialGeometry),
+        video: .init(width: 1280, height: 720, targetFrameRate: 60, duration: 1.0, scaleFactor: 2.0, showsSystemCursor: false),
+        audio: .init(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false),
+        keyTimingEnabled: false,
+        cursorSamples: [],
+        events: [],
+        geometryUpdates: [initialGeometry]
+    )
+    let validData = try validLog.encodeJSON()
+    let tamperedString = String(decoding: validData, as: UTF8.self)
+        .replacing(#""schemaVersion" : 1"#, with: #""schemaVersion" : 99"#)
+    do {
+        _ = try RecordingEventLog.decodeJSON(Data(tamperedString.utf8))
+        check(false, "Full payload with schemaVersion 99 must be rejected")
+    } catch let error as RecordingEventLogError {
+        check(
+            error == .unsupportedSchemaVersion(found: 99, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected error for tampered v99 payload: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingEventLogError for tampered payload, got: \(error)")
+    }
+}
+
+private func testSessionBridgeA3AndA4() async {
+    print("Running testSessionBridgeA3AndA4...")
+
+    // A4: waitForStart times out with ScreenRecordingSessionError.startTimedOut when no frames arrive
+    let timeoutBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    do {
+        try await timeoutBridge.waitForStart(timeout: .milliseconds(50))
+        check(false, "waitForStart must throw startTimedOut when recording never starts")
+    } catch let error as ScreenRecordingSessionError {
+        check(error == .startTimedOut, "Expected startTimedOut, got \(error)")
+    } catch {
+        check(false, "Expected ScreenRecordingSessionError.startTimedOut, got \(error)")
+    }
+
+    // A4: waitForStart responds immediately to Task cancellation
+    let cancelBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    let startWaitTask = Task {
+        try await cancelBridge.waitForStart(timeout: .seconds(5))
+    }
+    try? await Task.sleep(for: .milliseconds(25))
+    startWaitTask.cancel()
+    do {
+        try await startWaitTask.value
+        check(false, "Cancelled waitForStart must throw CancellationError")
+    } catch is CancellationError {
+        check(true, "Cancelled waitForStart threw CancellationError")
+    } catch {
+        check(false, "Expected CancellationError on cancel, got \(error)")
+    }
+
+    // A3: stream(_:didStopWithError:) must NOT satisfy waitForFinish before recordingOutputDidFinishRecording
+    let unexpectedCount = Mutex<Int>(0)
+    let a3Bridge = ScreenRecordingSessionBridge { _ in
+        unexpectedCount.withLock { $0 += 1 }
+    }
+    a3Bridge.handleRecordingDidStart()
+    a3Bridge.handleStreamDidStop(NSError(domain: "DisplayRemoved", code: -3808))
+
+    check(unexpectedCount.withLock { $0 } == 1, "Stream stop while active must notify unexpected failure once")
+    check(a3Bridge.hasStreamStopped, "Bridge must record hasStreamStopped == true")
+    check(!a3Bridge.hasRecordingOutputFinished, "Stream stop must NOT mark recording output finished yet")
+
+    let didReturnFromWait = Mutex<Bool>(false)
+    let finishWaitTask = Task {
+        await a3Bridge.waitForFinish(timeout: .seconds(2))
+        didReturnFromWait.withLock { $0 = true }
+    }
+    try? await Task.sleep(for: .milliseconds(45))
+    check(!didReturnFromWait.withLock { $0 }, "waitForFinish must stay pending until recordingOutputDidFinishRecording fires")
+
+    a3Bridge.handleRecordingDidFinish()
+    await finishWaitTask.value
+    check(didReturnFromWait.withLock { $0 }, "waitForFinish must complete once recordingOutputDidFinishRecording fires")
+    check(a3Bridge.hasRecordingOutputFinished, "Bridge must mark hasRecordingOutputFinished == true after finish callback")
+
+    // A3: waitForFinish falls back to timeout if recordingOutputDidFinishRecording never arrives
+    let stalledBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    stalledBridge.handleRecordingDidStart()
+    stalledBridge.handleStreamDidStop(NSError(domain: "DisplayRemoved", code: -3808))
+    let clock = ContinuousClock()
+    let waitStart = clock.now
+    await stalledBridge.waitForFinish(timeout: .milliseconds(60))
+    let waitElapsed = waitStart.duration(to: clock.now)
+    check(waitElapsed >= .milliseconds(45) && waitElapsed < .seconds(1), "waitForFinish timeout should resolve promptly after ~60ms, got \(waitElapsed)")
+    check(!stalledBridge.hasRecordingOutputFinished, "Timeout must not claim recordingOutputDidFinishRecording fired")
+
+    // A3: recordingOutput(_:didFailWithError:) immediately completes finish wait
+    let outputFailBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    outputFailBridge.handleRecordingDidStart()
+    outputFailBridge.handleRecordingDidFail(NSError(domain: "WriterFailed", code: 42))
+    check(outputFailBridge.hasRecordingOutputFinished, "Recording output failure marks output finished")
+    await outputFailBridge.waitForFinish(timeout: .seconds(2))
+    check(true, "waitForFinish returned immediately after recording output failure")
+}
+
+private final class StubRecordingSession: RecordingSession {
+    var startCallCount = 0
+    var stopCallCount = 0
+    let onStart: () async throws -> Void
+    let onStop: () async -> RecordingSessionStopResult
+
+    init(
+        onStart: @escaping () async throws -> Void,
+        onStop: @escaping () async -> RecordingSessionStopResult
+    ) {
+        self.onStart = onStart
+        self.onStop = onStop
+    }
+
+    func start() async throws {
+        startCallCount += 1
+        try await onStart()
+    }
+
+    func stop() async -> RecordingSessionStopResult {
+        stopCallCount += 1
+        return await onStop()
+    }
+}
+
+private func makeStubTarget(mode: RecordingSourceMode = .screen) -> RecordingSourceTarget {
+    let initialGeometry = RecordingEventLog.SourceGeometrySnapshot(
+        t: 0,
+        sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+        displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    return RecordingSourceTarget(
+        mode: mode,
+        filter: SCContentFilter(),
+        sourceMetadata: .init(
+            mode: mode,
+            displayID: 1,
+            windowID: nil,
+            windowTitle: nil,
+            applicationName: nil,
+            initialGeometry: initialGeometry
+        ),
+        streamSourceRect: nil,
+        videoWidth: 640,
+        videoHeight: 360,
+        scaleFactor: 2.0,
+        primaryDisplayHeight: 900,
+        initialSourceFrameCG: CGRect(x: 0, y: 0, width: 640, height: 360),
+        displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        overlayAnchorRectAppKit: CGRect(x: 0, y: 0, width: 640, height: 360),
+        trackedWindowID: nil
+    )
+}
+
+private func testCoordinatorA1A2A4StateMachine() async throws {
+    print("Running testCoordinatorA1A2A4StateMachine...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-coordinator-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // --- A2a: stop() during microphone permission prompt cancels start attempt cleanly ---
+    do {
+        var micContinuation: CheckedContinuation<Bool, Never>?
+        var micEntered = false
+        var sessionCreatedCount = 0
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { true },
+            requestMicrophoneAccess: {
+                await withCheckedContinuation { continuation in
+                    micEntered = true
+                    micContinuation = continuation
+                }
+            },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, _, _, _, _, _ in
+                sessionCreatedCount += 1
+                return StubRecordingSession(
+                    onStart: {},
+                    onStop: { RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil)) }
+                )
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        let startTask = Task { await coordinator.start(.screen) }
+        while !micEntered {
+            await Task.yield()
+        }
+        check(coordinator.state == .starting(.screen), "A2a: state should be .starting during mic permission prompt")
+
+        await coordinator.stop()
+        check(coordinator.state == .idle, "A2a: stop during mic prompt should immediately return to .idle")
+
+        micContinuation?.resume(returning: true)
+        await startTask.value
+
+        check(coordinator.state == .idle, "A2a: state must remain .idle after mic prompt resolves")
+        check(sessionCreatedCount == 0, "A2a: session must not be created after stop during mic prompt")
+        check(postedNotifications.isEmpty, "A2a: no error notifications expected on user cancel")
+    }
+
+    // --- A2b: stop() during session.start() cancels start, stops session, deletes partial file ---
+    do {
+        var capturedVideoURL: URL?
+        var sessionStartEntered = false
+        var sessionCreatedCount = 0
+        var monitorStopped = false
+        var createdSession: StubRecordingSession?
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                sessionCreatedCount += 1
+                capturedVideoURL = outputURL
+                let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+                let session = StubRecordingSession(
+                    onStart: {
+                        try Data("partial".utf8).write(to: outputURL)
+                        sessionStartEntered = true
+                        try await bridge.waitForStart(timeout: .seconds(5))
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in
+                .init(stop: { monitorStopped = true }, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        let startTask = Task { await coordinator.start(.screen) }
+        while !sessionStartEntered {
+            await Task.yield()
+        }
+
+        check(coordinator.state == .starting(.screen), "A2b: state must be .starting while awaiting session.start()")
+        check(coordinator.activeRecordingURL == capturedVideoURL, "A2b: activeRecordingURL must be set while starting")
+
+        // Second start hotkey while starting must be ignored
+        await coordinator.start(.screen)
+        check(sessionCreatedCount == 1, "A2b: second start() while .starting must not create a second session")
+
+        await coordinator.stop()
+        await startTask.value
+
+        check(coordinator.state == .idle, "A2b: coordinator must be .idle after stop during starting")
+        check(createdSession?.stopCallCount == 1, "A2b: session.stop() must be called to tear down stream")
+        check(monitorStopped, "A2b: event monitor must be stopped")
+        check(coordinator.activeRecordingURL == nil, "A2b: activeRecordingURL must be cleared")
+        if let url = capturedVideoURL {
+            check(!fm.fileExists(atPath: url.path(percentEncoded: false)), "A2b: partial file must be deleted")
+        }
+        check(postedNotifications.isEmpty, "A2b: cancelled start must not post an error notification")
+    }
+
+    // --- A2c: stop() while session.start() returns normally (non-cooperative start race) ---
+    do {
+        var capturedVideoURL: URL?
+        var sessionStartEntered = false
+        var startContinuation: CheckedContinuation<Void, Never>?
+        var monitorStopped = false
+        var createdSession: StubRecordingSession?
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                capturedVideoURL = outputURL
+                let session = StubRecordingSession(
+                    onStart: {
+                        try Data("partial-race".utf8).write(to: outputURL)
+                        sessionStartEntered = true
+                        await withCheckedContinuation { continuation in
+                            startContinuation = continuation
+                        }
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in
+                .init(stop: { monitorStopped = true }, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        let startTask = Task { await coordinator.start(.screen) }
+        while !sessionStartEntered {
+            await Task.yield()
+        }
+
+        let stopTask = Task { await coordinator.stop() }
+        while coordinator.state != .stopping {
+            await Task.yield()
+        }
+        // Release session.start() returning normally after stop() already cancelled the attempt
+        startContinuation?.resume()
+
+        await stopTask.value
+        await startTask.value
+
+        check(coordinator.state == .idle, "A2c: non-cooperative session.start() must not transition to .recording after stop()")
+        check(createdSession?.stopCallCount == 1, "A2c: session.stop() must still be called when attempt was cancelled")
+        check(monitorStopped, "A2c: event monitor must be stopped")
+        check(coordinator.activeRecordingURL == nil, "A2c: activeRecordingURL must be cleared")
+        if let url = capturedVideoURL {
+            check(!fm.fileExists(atPath: url.path(percentEncoded: false)), "A2c: partial file must be deleted")
+        }
+        check(postedNotifications.isEmpty, "A2c: no error notification expected after user cancel")
+    }
+
+    // --- A4: coordinator handles start timeout, stops session, deletes partial file, surfaces error ---
+    do {
+        var capturedVideoURL: URL?
+        var monitorStopped = false
+        var createdSession: StubRecordingSession?
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                capturedVideoURL = outputURL
+                let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+                let session = StubRecordingSession(
+                    onStart: {
+                        try Data("no-frames".utf8).write(to: outputURL)
+                        try await bridge.waitForStart(timeout: .milliseconds(50))
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in
+                .init(stop: { monitorStopped = true }, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+
+        check(coordinator.state == .idle, "A4: state must return to .idle on start timeout")
+        check((createdSession?.stopCallCount ?? 0) >= 1, "A4: session.stop() must be invoked on start timeout")
+        check(monitorStopped, "A4: event monitor must be stopped on start timeout")
+        check(coordinator.activeRecordingURL == nil, "A4: activeRecordingURL must be cleared on start timeout")
+        if let url = capturedVideoURL {
+            check(!fm.fileExists(atPath: url.path(percentEncoded: false)), "A4: partial file must be deleted on start timeout")
+        }
+        check(postedNotifications.count == 1, "A4: timeout must surface user-facing error notification")
+        if let first = postedNotifications.first {
+            check(first.0 == "Recording couldn’t start", "A4: unexpected error title: \(first.0)")
+            check(first.1.localizedStandardContains("frames"), "A4: error body should mention missing frames: \(first.1)")
+        }
+    }
+
+    // --- A1: finishForTermination finalizes recording + writes events.json, and enforces timeout when stalled ---
+    do {
+        var capturedVideoURL: URL?
+        var createdSession: StubRecordingSession?
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                capturedVideoURL = outputURL
+                let session = StubRecordingSession(
+                    onStart: {},
+                    onStop: {
+                        try? await generateSyntheticMP4(at: outputURL, width: 320, height: 180, fps: 30, frameCount: 15)
+                        return RecordingSessionStopResult(
+                            timing: .init(
+                                firstVideoFramePTS: 100.0,
+                                fallbackStartHostTime: 100.0,
+                                lastVideoFramePTS: 100.5,
+                                recordedDuration: 0.5
+                            )
+                        )
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { _, _ in }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+        check(coordinator.state.isRecording, "A1: coordinator should enter .recording state")
+        check(coordinator.needsAsyncTerminationCleanup, "A1: active recording requires async termination cleanup")
+
+        await coordinator.finishForTermination(timeout: .seconds(3))
+
+        check(coordinator.state == .idle, "A1: coordinator must reach .idle after graceful termination")
+        check(createdSession?.stopCallCount == 1, "A1: session.stop() must be called during termination")
+        check(coordinator.activeRecordingURL == nil, "A1: activeRecordingURL must be cleared after termination")
+        if let videoURL = capturedVideoURL {
+            let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: videoURL)
+            check(fm.fileExists(atPath: videoURL.path(percentEncoded: false)), "A1: finalized .mp4 should exist")
+            check(fm.fileExists(atPath: sidecarURL.path(percentEncoded: false)), "A1: .events.json sidecar must be written on termination")
+            if let data = try? Data(contentsOf: sidecarURL),
+               let decoded = try? RecordingEventLog.decodeJSON(data) {
+                check(decoded.schemaVersion == 1, "A1: sidecar schemaVersion should be 1")
+                check(decoded.videoFileName == videoURL.lastPathComponent, "A1: sidecar should reference finalized mp4")
+            } else {
+                check(false, "A1: written .events.json sidecar should decode cleanly")
+            }
+        }
+    }
+
+    do {
+        var releaseStop: CheckedContinuation<Void, Never>?
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, _, _, _, _, _ in
+                StubRecordingSession(
+                    onStart: {},
+                    onStop: {
+                        await withCheckedContinuation { continuation in
+                            releaseStop = continuation
+                        }
+                        return RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { _, _ in }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+        let clock = ContinuousClock()
+        let startInstant = clock.now
+        await coordinator.finishForTermination(timeout: .milliseconds(80))
+        let elapsed = startInstant.duration(to: clock.now)
+        check(elapsed >= .milliseconds(60) && elapsed < .seconds(1), "A1: stalled termination must return at timeout (~80ms), got \(elapsed)")
+        releaseStop?.resume()
+        coordinator.stopImmediatelyForTermination()
     }
 }
 
@@ -453,6 +1004,14 @@ private func testSyntheticVideoAndLibraryIntegration() async throws {
     let pngURL = tempDir.appending(path: "MacSnap 2026-12-06 at 01.00.00.png")
     try writeTinyPNG(at: pngURL)
 
+    // Verify LibraryScanner excludes an in-progress recording URL until finished
+    let activeRecordingURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 01.30.00.mp4")
+    try Data("in-progress".utf8).write(to: activeRecordingURL)
+    let scannedWithExclusion = await LibraryScanner.scan(folder: tempDir, excluding: [activeRecordingURL])
+    check(scannedWithExclusion.count == 2, "LibraryScanner must skip excluded active recording URL (got \(scannedWithExclusion.count))")
+    check(!scannedWithExclusion.contains(where: { $0.url.lastPathComponent == activeRecordingURL.lastPathComponent }), "Excluded active recording must not appear in Library scan")
+    try fm.removeItem(at: activeRecordingURL)
+
     let scanned = await LibraryScanner.scan(folder: tempDir)
     check(scanned.count == 2, "Expected 2 scanned items (1 MP4 + 1 PNG), got \(scanned.count)")
 
@@ -509,9 +1068,12 @@ struct RecordingCoreTestRunner {
     static func main() async {
         do {
             try testEventLogSchemaAndPrivacy()
+            try testEventLogSchemaVersionValidation()
             testCoordinateMapping()
             testTimestampAlignmentAndWriter()
             testFileNaming()
+            await testSessionBridgeA3AndA4()
+            try await testCoordinatorA1A2A4StateMachine()
             try await testSyntheticVideoAndLibraryIntegration()
         } catch {
             failedCount += 1

@@ -160,8 +160,13 @@ final class LibraryStore {
         }
 
         let folder = folderURL
+        let excludedURLs: Set<URL> = if let activeURL = RecordingCoordinator.shared.activeRecordingURL {
+            [activeURL]
+        } else {
+            []
+        }
         let task = Task { @concurrent [weak self] in
-            let scanned = await LibraryScanner.scan(folder: folder)
+            let scanned = await LibraryScanner.scan(folder: folder, excluding: excludedURLs)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, !Task.isCancelled, self.folderURL == folder else { return }

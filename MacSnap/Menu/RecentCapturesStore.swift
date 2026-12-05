@@ -100,9 +100,15 @@ final class RecentCapturesStore {
             cachedAppearanceStyle = appearanceStyle
         }
         let existingThumbnailKeys = Set(thumbnailCache.keys)
+        let excludedURLs: Set<URL> = if let activeURL = RecordingCoordinator.shared.activeRecordingURL {
+            [activeURL]
+        } else {
+            []
+        }
 
         let (scanned, newThumbnails) = await Self.scanAndRender(
             folder: folder,
+            excludedURLs: excludedURLs,
             existingThumbnailKeys: existingThumbnailKeys,
             borderColor: borderColor,
             increaseContrast: appearanceStyle.increaseContrast
@@ -171,11 +177,12 @@ final class RecentCapturesStore {
     @concurrent
     private static func scanAndRender(
         folder: URL,
+        excludedURLs: Set<URL>,
         existingThumbnailKeys: Set<String>,
         borderColor: CGColor,
         increaseContrast: Bool
     ) async -> ([CaptureItem], [String: CGImage]) {
-        let scanned = await LibraryScanner.scan(folder: folder, limit: maxItems)
+        let scanned = await LibraryScanner.scan(folder: folder, limit: maxItems, excluding: excludedURLs)
         guard !Task.isCancelled else { return ([], [:]) }
 
         var rendered: [String: CGImage] = [:]

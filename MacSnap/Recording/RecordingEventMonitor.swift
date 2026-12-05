@@ -149,11 +149,11 @@ final class RecordingEventMonitor {
         }
 
         // Record ONLY event timing — never read characters, key codes, or modifier flags.
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
-            self?.handleKeyDownTimingOnly()
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleKeyDownTimingOnly(event: event)
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleKeyDownTimingOnly()
+            self?.handleKeyDownTimingOnly(event: event)
             return event
         }
         keyTimingEnabled = (globalKeyMonitor != nil || localKeyMonitor != nil)
@@ -161,7 +161,7 @@ final class RecordingEventMonitor {
 
     private func handleMouseEvent(_ event: NSEvent) {
         guard isRunning else { return }
-        let hostTime = RecordingTimelineClock.currentHostTimeSeconds()
+        let hostTime = Self.hostTime(for: event)
         let mapped = mapper.mapAppKitPoint(NSEvent.mouseLocation)
 
         switch event.type {
@@ -190,8 +190,19 @@ final class RecordingEventMonitor {
         }
     }
 
-    private func handleKeyDownTimingOnly() {
+    private func handleKeyDownTimingOnly(event: NSEvent) {
         guard isRunning else { return }
-        writer.appendKeyDownTiming(hostTime: RecordingTimelineClock.currentHostTimeSeconds())
+        writer.appendKeyDownTiming(hostTime: Self.hostTime(for: event))
+    }
+
+    /// Uses the HID event's own uptime timestamp when valid (same monotonic clock domain as
+    /// `CMClockGetHostTimeClock()`), falling back to the current host clock for synthetic events.
+    private static func hostTime(for event: NSEvent) -> Double {
+        let now = RecordingTimelineClock.currentHostTimeSeconds()
+        let timestamp = event.timestamp
+        if timestamp.isFinite, timestamp > 0, abs(timestamp - now) < 10.0 {
+            return timestamp
+        }
+        return now
     }
 }

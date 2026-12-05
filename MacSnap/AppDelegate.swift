@@ -2,6 +2,8 @@ import AppKit
 import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private var isAwaitingRecordingTermination = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -10,6 +12,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         SaveFolderStore.shared.postPendingFallbackNotificationIfNeeded()
         Hotkeys.register()
         RecentCapturesStore.shared.startObserving()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isAwaitingRecordingTermination {
+            return .terminateLater
+        }
+        guard RecordingCoordinator.shared.needsAsyncTerminationCleanup else {
+            RecordingCoordinator.shared.stopImmediatelyForTermination()
+            return .terminateNow
+        }
+        isAwaitingRecordingTermination = true
+        Task {
+            await RecordingCoordinator.shared.finishForTermination(timeout: .seconds(5))
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -13,6 +13,12 @@ swiftc \
   -target arm64-apple-macosx15.0 \
   -sdk "$SDK_PATH" \
   -parse-as-library \
+  "$ROOT_DIR/MacSnap/AppPreferences.swift" \
+  "$ROOT_DIR/MacSnap/Notifier.swift" \
+  "$ROOT_DIR/MacSnap/SaveFolderValidationError.swift" \
+  "$ROOT_DIR/MacSnap/SaveFolder.swift" \
+  "$ROOT_DIR/MacSnap/SaveFolderStore.swift" \
+  "$ROOT_DIR/MacSnap/ScreenPermission.swift" \
   "$ROOT_DIR/MacSnap/BarcodeReader.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingSourceMode.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameRate.swift" \
@@ -21,6 +27,17 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCoordinateMapper.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineClock.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLogWriter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/InputMonitoringPermission.swift" \
+  "$ROOT_DIR/MacSnap/Recording/MicrophonePermission.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingSourceTarget.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingSourceResolver.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingAreaOverlayController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingWindowPickerController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingCountdownController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingEventMonitor.swift" \
+  "$ROOT_DIR/MacSnap/Recording/ScreenRecordingSession.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureKind.swift" \
   "$ROOT_DIR/MacSnap/Library/DetectedBarcode.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureItem.swift" \

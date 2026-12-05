@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import Observation
 import OSLog
+import Synchronization
 
 /// Coordinates the full F8a screen recording lifecycle: source selection, countdown,
 /// `SCStream` + `SCRecordingOutput` capture, event monitoring, elapsed timer, and `.events.json` export.
@@ -13,23 +14,124 @@ final class RecordingCoordinator {
     private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "recording")
     private static let countdownDurationSeconds = 3
 
+    struct EventMonitorHandle {
+        let stop: () -> Void
+        let isKeyTimingEnabled: () -> Bool
+    }
+
+    struct Dependencies {
+        var hasScreenPermission: () -> Bool
+        var requestScreenPermission: () -> Void
+        var selectTarget: ((RecordingSourceMode) async throws -> RecordingSourceTarget?)?
+        var recordSystemAudio: () -> Bool
+        var recordMicrophone: () -> Bool
+        var requestMicrophoneAccess: () async -> Bool
+        var isCountdownEnabled: () -> Bool
+        var recordingFrameRate: () -> RecordingFrameRate
+        var showCaptureNotification: () -> Bool
+        var prepareSaveFolder: () -> URL
+        var makeSession: (
+            _ target: RecordingSourceTarget,
+            _ outputURL: URL,
+            _ frameRate: RecordingFrameRate,
+            _ captureSystemAudio: Bool,
+            _ captureMicrophone: Bool,
+            _ onUnexpectedFailure: @escaping @Sendable (Error) -> Void
+        ) throws -> any RecordingSession
+        var startEventMonitor: (
+            _ mapper: RecordingCoordinateMapper,
+            _ writer: RecordingEventLogWriter,
+            _ target: RecordingSourceTarget
+        ) -> EventMonitorHandle
+        var postNotification: (_ title: String, _ body: String) -> Void
+
+        static var live: Dependencies {
+            Dependencies(
+                hasScreenPermission: { ScreenPermission.isGranted },
+                requestScreenPermission: { ScreenPermission.requestIfNeeded() },
+                selectTarget: nil,
+                recordSystemAudio: { AppPreferences.recordSystemAudio },
+                recordMicrophone: { AppPreferences.recordMicrophone },
+                requestMicrophoneAccess: { await MicrophonePermission.requestAccessIfNeeded() },
+                isCountdownEnabled: { AppPreferences.recordingCountdownEnabled },
+                recordingFrameRate: { AppPreferences.recordingFrameRate },
+                showCaptureNotification: { AppPreferences.showCaptureNotification },
+                prepareSaveFolder: { SaveFolder.prepareForCapture() },
+                makeSession: { target, outputURL, frameRate, captureSystemAudio, captureMicrophone, onUnexpectedFailure in
+                    try ScreenRecordingSession(
+                        target: target,
+                        outputURL: outputURL,
+                        frameRate: frameRate,
+                        captureSystemAudio: captureSystemAudio,
+                        captureMicrophone: captureMicrophone,
+                        onUnexpectedFailure: onUnexpectedFailure
+                    )
+                },
+                startEventMonitor: { mapper, writer, target in
+                    let monitor = RecordingEventMonitor(
+                        mapper: mapper,
+                        writer: writer,
+                        trackedWindowID: target.trackedWindowID,
+                        displayBoundsCG: target.displayBoundsCG,
+                        scaleFactor: target.scaleFactor
+                    )
+                    monitor.start()
+                    return EventMonitorHandle(
+                        stop: { monitor.stop() },
+                        isKeyTimingEnabled: { monitor.keyTimingEnabled }
+                    )
+                },
+                postNotification: { title, body in
+                    Notifier.post(title, body: body)
+                }
+            )
+        }
+    }
+
     private(set) var state: RecordingState = .idle
     private(set) var elapsedSeconds = 0
+    /// URL of the `.mp4` currently being recorded or finalized, excluded from Library scans until complete.
+    private(set) var activeRecordingURL: URL?
 
+    @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored private var areaOverlay: RecordingAreaOverlayController?
     @ObservationIgnored private var windowPicker: RecordingWindowPickerController?
     @ObservationIgnored private var countdownController: RecordingCountdownController?
-    @ObservationIgnored private var activeSession: ScreenRecordingSession?
+    @ObservationIgnored private var activeSession: (any RecordingSession)?
     @ObservationIgnored private var activeContext: ActiveRecordingContext?
     @ObservationIgnored private var elapsedTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var nextAttemptID: UInt64 = 0
+    @ObservationIgnored private var activeAttemptID: UInt64?
+    @ObservationIgnored private var activeStartSessionTask: Task<Void, Error>?
+    @ObservationIgnored private var isStartingSession = false
+    @ObservationIgnored private var startCleanupWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var activeFinishTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingUnexpectedFailure: Error?
+
+    init(dependencies: Dependencies = .live) {
+        self.dependencies = dependencies
+    }
 
     private struct ActiveRecordingContext {
+        let attemptID: UInt64
         let videoURL: URL
         let target: RecordingSourceTarget
         let frameRate: RecordingFrameRate
         let audioMetadata: RecordingEventLog.AudioMetadata
         let eventWriter: RecordingEventLogWriter
-        let eventMonitor: RecordingEventMonitor
+        let eventMonitor: EventMonitorHandle
+    }
+
+    /// True when quitting the app must asynchronously finalize or tear down a live capture session.
+    var needsAsyncTerminationCleanup: Bool {
+        switch state {
+        case .recording, .stopping:
+            true
+        case .starting:
+            isStartingSession
+        case .idle, .selecting, .countdown:
+            false
+        }
     }
 
     var formattedElapsedTime: String {
@@ -50,50 +152,66 @@ final class RecordingCoordinator {
             return
         }
 
-        guard ScreenPermission.isGranted else {
-            ScreenPermission.requestIfNeeded()
+        guard dependencies.hasScreenPermission() else {
+            dependencies.requestScreenPermission()
             return
         }
 
+        let attemptID = beginAttempt()
         state = .selecting(mode)
         let target: RecordingSourceTarget?
         do {
-            target = try await selectTarget(for: mode)
+            target = try await resolveTarget(for: mode)
         } catch {
+            guard isAttemptActive(attemptID) else { return }
+            clearAttemptIfActive(attemptID)
             state = .idle
             Self.logger.error("Failed to resolve recording source: \(error.localizedDescription, privacy: .public)")
-            Notifier.post("Recording couldn’t start", body: error.localizedDescription)
+            dependencies.postNotification("Recording couldn’t start", error.localizedDescription)
             return
         }
 
-        guard let target, state == .selecting(mode) else {
-            if state == .selecting(mode) {
+        guard isAttemptActive(attemptID), let target else {
+            if isAttemptActive(attemptID) {
+                clearAttemptIfActive(attemptID)
                 state = .idle
             }
             return
         }
 
-        let captureSystemAudio = AppPreferences.recordSystemAudio
-        let microphoneRequested = AppPreferences.recordMicrophone
-        let captureMicrophone = await resolveMicrophoneCapture(requested: microphoneRequested)
+        state = .starting(mode)
+        let captureSystemAudio = dependencies.recordSystemAudio()
+        let microphoneRequested = dependencies.recordMicrophone()
+        let captureMicrophone = await resolveMicrophoneCapture(requested: microphoneRequested, attemptID: attemptID)
 
-        if AppPreferences.recordingCountdownEnabled {
+        guard isAttemptActive(attemptID) else { return }
+
+        if dependencies.isCountdownEnabled() {
             let countdown = RecordingCountdownController()
             countdownController = countdown
             let completed = await countdown.run(
                 seconds: Self.countdownDurationSeconds,
                 centeredIn: target.overlayAnchorRectAppKit
             ) { [weak self] remaining in
-                self?.state = .countdown(remaining: remaining, mode: mode)
+                guard let self, self.isAttemptActive(attemptID) else { return }
+                self.state = .countdown(remaining: remaining, mode: mode)
             }
-            countdownController = nil
-            guard completed else {
-                state = .idle
+            if countdownController === countdown {
+                countdownController = nil
+            }
+            guard completed, isAttemptActive(attemptID) else {
+                if isAttemptActive(attemptID) {
+                    clearAttemptIfActive(attemptID)
+                    state = .idle
+                }
                 return
             }
         }
 
+        guard isAttemptActive(attemptID) else { return }
+
         await beginRecording(
+            attemptID: attemptID,
             target: target,
             captureSystemAudio: captureSystemAudio,
             microphoneRequested: microphoneRequested,
@@ -103,33 +221,131 @@ final class RecordingCoordinator {
 
     func stop() async {
         switch state {
-        case .idle, .stopping:
+        case .idle:
             return
         case .selecting:
+            activeAttemptID = nil
             areaOverlay?.cancel()
             windowPicker?.cancel()
             state = .idle
-            return
         case .countdown:
+            activeAttemptID = nil
             countdownController?.cancel()
             state = .idle
-            return
+        case .starting:
+            activeAttemptID = nil
+            if isStartingSession {
+                state = .stopping
+                activeStartSessionTask?.cancel()
+                await waitForStartCleanupIfNeeded()
+            } else {
+                state = .idle
+            }
         case .recording:
             await finishActiveRecording(failureMessage: nil)
+        case .stopping:
+            if let activeFinishTask {
+                await activeFinishTask.value
+            } else if isStartingSession {
+                await waitForStartCleanupIfNeeded()
+            }
+        }
+    }
+
+    /// Gracefully finishes an active recording (or tears down an in-progress start) before app exit,
+    /// bounded by `timeout` so termination never hangs if capture finalization stalls.
+    func finishForTermination(timeout: Duration = .seconds(5)) async {
+        guard needsAsyncTerminationCleanup else {
+            stopImmediatelyForTermination()
+            return
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let pending = Mutex<CheckedContinuation<Void, Never>?>(continuation)
+            let resumeOnce: @Sendable () -> Void = {
+                pending.withLock { slot in
+                    let cont = slot
+                    slot = nil
+                    return cont
+                }?.resume()
+            }
+
+            let timeoutTask = Task { @concurrent in
+                try? await Task.sleep(for: timeout)
+                resumeOnce()
+            }
+
+            Task {
+                await self.stop()
+                timeoutTask.cancel()
+                resumeOnce()
+            }
         }
     }
 
     func stopImmediatelyForTermination() {
+        activeAttemptID = nil
+        pendingUnexpectedFailure = nil
         areaOverlay?.cancel()
         windowPicker?.cancel()
         countdownController?.cancel()
+        activeStartSessionTask?.cancel()
+        activeStartSessionTask = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         activeContext?.eventMonitor.stop()
         activeContext = nil
         activeSession = nil
+        activeRecordingURL = nil
+        isStartingSession = false
+        resumeStartCleanupWaiters()
         state = .idle
         elapsedSeconds = 0
+    }
+
+    private func beginAttempt() -> UInt64 {
+        nextAttemptID &+= 1
+        activeAttemptID = nextAttemptID
+        pendingUnexpectedFailure = nil
+        return nextAttemptID
+    }
+
+    private func isAttemptActive(_ attemptID: UInt64) -> Bool {
+        activeAttemptID == attemptID
+    }
+
+    private func clearAttemptIfActive(_ attemptID: UInt64) {
+        if activeAttemptID == attemptID {
+            activeAttemptID = nil
+        }
+    }
+
+    private func clearActiveRecordingURLIfMatching(_ url: URL) {
+        if activeRecordingURL == url {
+            activeRecordingURL = nil
+        }
+    }
+
+    private func waitForStartCleanupIfNeeded() async {
+        guard isStartingSession else { return }
+        await withCheckedContinuation { continuation in
+            startCleanupWaiters.append(continuation)
+        }
+    }
+
+    private func resumeStartCleanupWaiters() {
+        let waiters = startCleanupWaiters
+        startCleanupWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func resolveTarget(for mode: RecordingSourceMode) async throws -> RecordingSourceTarget? {
+        if let customSelect = dependencies.selectTarget {
+            return try await customSelect(mode)
+        }
+        return try await selectTarget(for: mode)
     }
 
     private func selectTarget(for mode: RecordingSourceMode) async throws -> RecordingSourceTarget? {
@@ -140,7 +356,9 @@ final class RecordingCoordinator {
             let overlay = RecordingAreaOverlayController()
             areaOverlay = overlay
             let selection = await overlay.selectArea()
-            areaOverlay = nil
+            if areaOverlay === overlay {
+                areaOverlay = nil
+            }
             guard let selection else { return nil }
             return try await RecordingSourceResolver.resolveAreaTarget(
                 areaAppKit: selection.rectAppKit,
@@ -155,33 +373,39 @@ final class RecordingCoordinator {
             let picker = RecordingWindowPickerController()
             windowPicker = picker
             let selectedWindowID = await picker.selectWindow(from: windows, primaryDisplayHeight: primaryHeight)
-            windowPicker = nil
+            if windowPicker === picker {
+                windowPicker = nil
+            }
             guard let selectedWindowID else { return nil }
             return try await RecordingSourceResolver.resolveWindowTarget(windowID: selectedWindowID)
         }
     }
 
-    private func resolveMicrophoneCapture(requested: Bool) async -> Bool {
+    private func resolveMicrophoneCapture(requested: Bool, attemptID: UInt64) async -> Bool {
         guard requested else { return false }
-        let granted = await MicrophonePermission.requestAccessIfNeeded()
-        if !granted {
-            Notifier.post(
+        let granted = await dependencies.requestMicrophoneAccess()
+        if !granted, isAttemptActive(attemptID) {
+            dependencies.postNotification(
                 "Recording without microphone",
-                body: "Microphone permission is off. Enable MacSnap in System Settings → Privacy & Security → Microphone."
+                "Microphone permission is off. Enable MacSnap in System Settings → Privacy & Security → Microphone."
             )
         }
         return granted
     }
 
     private func beginRecording(
+        attemptID: UInt64,
         target: RecordingSourceTarget,
         captureSystemAudio: Bool,
         microphoneRequested: Bool,
         captureMicrophone: Bool
     ) async {
-        let folderURL = SaveFolder.prepareForCapture()
+        guard isAttemptActive(attemptID) else { return }
+        state = .starting(target.mode)
+
+        let folderURL = dependencies.prepareSaveFolder()
         let videoURL = RecordingFileNaming.uniqueVideoURL(in: folderURL, for: .now)
-        let frameRate = AppPreferences.recordingFrameRate
+        let frameRate = dependencies.recordingFrameRate()
         let audioMetadata = RecordingEventLog.AudioMetadata(
             systemAudioCaptured: captureSystemAudio,
             microphoneRequested: microphoneRequested,
@@ -195,90 +419,154 @@ final class RecordingCoordinator {
             videoHeight: target.videoHeight
         )
         let eventWriter = RecordingEventLogWriter()
-        let eventMonitor = RecordingEventMonitor(
-            mapper: mapper,
-            writer: eventWriter,
-            trackedWindowID: target.trackedWindowID,
-            displayBoundsCG: target.displayBoundsCG,
-            scaleFactor: target.scaleFactor
-        )
+
+        activeRecordingURL = videoURL
+        isStartingSession = true
+        var eventMonitor: EventMonitorHandle?
+        var createdSession: (any RecordingSession)?
+
+        defer {
+            isStartingSession = false
+            resumeStartCleanupWaiters()
+        }
 
         do {
-            let session = try ScreenRecordingSession(
-                target: target,
-                outputURL: videoURL,
-                frameRate: frameRate,
-                captureSystemAudio: captureSystemAudio,
-                captureMicrophone: captureMicrophone
+            let session = try dependencies.makeSession(
+                target,
+                videoURL,
+                frameRate,
+                captureSystemAudio,
+                captureMicrophone
             ) { [weak self] error in
                 Task { @MainActor in
-                    await self?.handleUnexpectedStreamFailure(error)
+                    await self?.handleUnexpectedStreamFailure(error, attemptID: attemptID)
                 }
             }
+            createdSession = session
 
-            eventMonitor.start()
-            try await session.start()
+            let monitor = dependencies.startEventMonitor(mapper, eventWriter, target)
+            eventMonitor = monitor
+
+            let startTask = Task {
+                try await session.start()
+            }
+            activeStartSessionTask = startTask
+            try await startTask.value
+            activeStartSessionTask = nil
+
+            guard isAttemptActive(attemptID) else {
+                monitor.stop()
+                _ = await session.stop()
+                try? FileManager.default.removeItem(at: videoURL)
+                clearActiveRecordingURLIfMatching(videoURL)
+                if activeAttemptID == nil {
+                    elapsedSeconds = 0
+                    state = .idle
+                }
+                return
+            }
 
             activeSession = session
             activeContext = ActiveRecordingContext(
+                attemptID: attemptID,
                 videoURL: videoURL,
                 target: target,
                 frameRate: frameRate,
                 audioMetadata: audioMetadata,
                 eventWriter: eventWriter,
-                eventMonitor: eventMonitor
+                eventMonitor: monitor
             )
             elapsedSeconds = 0
             state = .recording(startedAt: .now, mode: target.mode)
             startElapsedTimer()
+
+            if let pendingError = pendingUnexpectedFailure {
+                pendingUnexpectedFailure = nil
+                isStartingSession = false
+                resumeStartCleanupWaiters()
+                await finishActiveRecording(failureMessage: pendingError.localizedDescription)
+            }
         } catch {
-            eventMonitor.stop()
+            activeStartSessionTask = nil
+            eventMonitor?.stop()
+            if let createdSession {
+                _ = await createdSession.stop()
+            }
             try? FileManager.default.removeItem(at: videoURL)
-            state = .idle
-            elapsedSeconds = 0
-            Self.logger.error("Failed to start screen recording: \(error.localizedDescription, privacy: .public)")
-            Notifier.post("Recording couldn’t start", body: error.localizedDescription)
+            clearActiveRecordingURLIfMatching(videoURL)
+
+            let wasCancelledByStop = !isAttemptActive(attemptID)
+            clearAttemptIfActive(attemptID)
+            if activeAttemptID == nil {
+                elapsedSeconds = 0
+                state = .idle
+            }
+
+            if !wasCancelledByStop {
+                Self.logger.error("Failed to start screen recording: \(error.localizedDescription, privacy: .public)")
+                dependencies.postNotification("Recording couldn’t start", error.localizedDescription)
+            }
         }
     }
 
-    private func handleUnexpectedStreamFailure(_ error: Error) async {
+    private func handleUnexpectedStreamFailure(_ error: Error, attemptID: UInt64) async {
+        guard isAttemptActive(attemptID) else { return }
+        if state.isStarting {
+            pendingUnexpectedFailure = error
+            return
+        }
         guard state.isRecording else { return }
         Self.logger.error("Screen recording interrupted: \(error.localizedDescription, privacy: .public)")
         await finishActiveRecording(failureMessage: error.localizedDescription)
     }
 
     private func finishActiveRecording(failureMessage: String?) async {
+        if let existingFinishTask = activeFinishTask {
+            await existingFinishTask.value
+            return
+        }
+
         guard let session = activeSession, let context = activeContext else {
+            activeAttemptID = nil
+            activeRecordingURL = nil
             state = .idle
             elapsedSeconds = 0
             return
         }
 
+        let finishTask = Task {
+            await performFinish(session: session, context: context, failureMessage: failureMessage)
+        }
+        activeFinishTask = finishTask
+        await finishTask.value
+        if activeFinishTask == finishTask {
+            activeFinishTask = nil
+        }
+    }
+
+    private func performFinish(
+        session: any RecordingSession,
+        context: ActiveRecordingContext,
+        failureMessage: String?
+    ) async {
         state = .stopping
+        activeSession = nil
+        activeContext = nil
+        clearAttemptIfActive(context.attemptID)
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         context.eventMonitor.stop()
 
         let stopHostTime = RecordingTimelineClock.currentHostTimeSeconds()
-        var sessionTiming = RecordingSessionTiming(
-            firstVideoFramePTS: nil,
-            fallbackStartHostTime: nil,
-            lastVideoFramePTS: nil,
-            recordedDuration: nil
-        )
+        let stopResult = await session.stop()
+        let sessionTiming = stopResult.timing
         var stopErrorMessage = failureMessage
-
-        do {
-            sessionTiming = try await session.stop()
-        } catch {
+        if let error = stopResult.error {
             Self.logger.error("Error stopping recording session: \(error.localizedDescription, privacy: .public)")
             if stopErrorMessage == nil {
                 stopErrorMessage = error.localizedDescription
             }
         }
-
-        activeSession = nil
-        activeContext = nil
 
         let videoSize = (try? context.videoURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let videoExists = FileManager.default.fileExists(atPath: context.videoURL.path(percentEncoded: false)) && videoSize > 0
@@ -304,7 +592,7 @@ final class RecordingCoordinator {
                 targetFrameRate: context.frameRate.rawValue,
                 scaleFactor: context.target.scaleFactor,
                 audio: context.audioMetadata,
-                keyTimingEnabled: context.eventMonitor.keyTimingEnabled,
+                keyTimingEnabled: context.eventMonitor.isKeyTimingEnabled(),
                 encodedDuration: finalDuration,
                 stopHostTime: stopHostTime
             )
@@ -316,16 +604,20 @@ final class RecordingCoordinator {
                 Self.logger.error("Failed to write event log sidecar: \(error.localizedDescription, privacy: .public)")
             }
 
+            clearActiveRecordingURLIfMatching(context.videoURL)
             NotificationCenter.default.post(name: Self.didFinishRecordingNotification, object: context.videoURL)
 
             if let stopErrorMessage {
-                Notifier.post("Recording stopped early", body: "\(stopErrorMessage) · Saved \(context.videoURL.lastPathComponent)")
-            } else if AppPreferences.showCaptureNotification {
+                dependencies.postNotification("Recording stopped early", "\(stopErrorMessage) · Saved \(context.videoURL.lastPathComponent)")
+            } else if dependencies.showCaptureNotification() {
                 let folderDisplayPath = SaveFolder.displayPath(for: context.videoURL.deletingLastPathComponent())
-                Notifier.post("Recording saved", body: "\(context.videoURL.lastPathComponent) · \(folderDisplayPath)")
+                dependencies.postNotification("Recording saved", "\(context.videoURL.lastPathComponent) · \(folderDisplayPath)")
             }
-        } else if let stopErrorMessage {
-            Notifier.post("Recording failed", body: stopErrorMessage)
+        } else {
+            clearActiveRecordingURLIfMatching(context.videoURL)
+            if let stopErrorMessage {
+                dependencies.postNotification("Recording failed", stopErrorMessage)
+            }
         }
 
         elapsedSeconds = 0
