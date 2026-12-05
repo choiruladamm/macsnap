@@ -123,6 +123,7 @@ final class RecordingCoordinator {
         areaOverlay?.cancel()
         windowPicker?.cancel()
         countdownController?.cancel()
+        RecordingPostStopController.shared.cancelIfRunning()
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         activeContext?.eventMonitor.stop()
@@ -324,6 +325,12 @@ final class RecordingCoordinator {
                 let folderDisplayPath = SaveFolder.displayPath(for: context.videoURL.deletingLastPathComponent())
                 Notifier.post("Recording saved", body: "\(context.videoURL.lastPathComponent) · \(folderDisplayPath)")
             }
+
+            RecordingPostStopController.shared.present(
+                masterVideoURL: context.videoURL,
+                eventLog: log,
+                autoStartExport: AppPreferences.recordingAutoExportOnStop
+            )
         } else if let stopErrorMessage {
             Notifier.post("Recording failed", body: stopErrorMessage)
         }

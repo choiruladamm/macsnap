@@ -10,7 +10,15 @@ enum AppPreferences {
     static let recordMicrophoneKey = "recordMicrophone"
     static let recordingCountdownKey = "recordingCountdownEnabled"
     static let recordingFrameRateKey = "recordingFrameRate"
-    static let recordingCursorHighlightPlaceholderKey = "recordingCursorHighlightLater"
+    static let recordingZoomLevelKey = "recordingZoomLevel"
+    static let recordingZoomSensitivityKey = "recordingZoomSensitivity"
+    static let recordingCursorSizeKey = "recordingCursorSize"
+    static let recordingClickHighlightKey = "recordingClickHighlight"
+    static let recordingHideIdleCursorKey = "recordingHideIdleCursor"
+    static let recordingAutoExportKey = "recordingAutoExportOnStop"
+    static let recordingExportCodecKey = "recordingExportCodec"
+    static let recordingExportResolutionKey = "recordingExportResolution"
+    static let recordingFrameStyleEnabledKey = "recordingFrameStyleEnabled"
 
     static let defaultCopyToClipboard = true
     static let defaultPlayCaptureSound = true
@@ -19,7 +27,15 @@ enum AppPreferences {
     static let defaultRecordMicrophone = false
     static let defaultRecordingCountdown = true
     static let defaultRecordingFrameRate = RecordingFrameRate.fps60
-    static let defaultRecordingCursorHighlightPlaceholder = false
+    static let defaultRecordingZoomLevel = ZoomPlannerConfig.defaultZoomLevel
+    static let defaultRecordingZoomSensitivity = ZoomSensitivity.medium
+    static let defaultRecordingCursorSize = RecordingCursorSize.large
+    static let defaultRecordingClickHighlight = true
+    static let defaultRecordingHideIdleCursor = true
+    static let defaultRecordingAutoExport = false
+    static let defaultRecordingExportCodec = RecordingExportCodec.h264
+    static let defaultRecordingExportResolution = RecordingExportResolution.source
+    static let defaultRecordingFrameStyleEnabled = false
 
     static var copyToClipboard: Bool {
         bool(forKey: copyToClipboardKey, default: defaultCopyToClipboard)
@@ -48,6 +64,64 @@ enum AppPreferences {
     static var recordingFrameRate: RecordingFrameRate {
         let raw = UserDefaults.standard.integer(forKey: recordingFrameRateKey)
         return RecordingFrameRate(rawValue: raw) ?? defaultRecordingFrameRate
+    }
+
+    static var recordingZoomLevel: Double {
+        let value = UserDefaults.standard.object(forKey: recordingZoomLevelKey) as? Double ?? defaultRecordingZoomLevel
+        return min(max(value, ZoomPlannerConfig.minZoomLevel), ZoomPlannerConfig.maxZoomLevel)
+    }
+
+    static var recordingZoomSensitivity: ZoomSensitivity {
+        let raw = UserDefaults.standard.string(forKey: recordingZoomSensitivityKey) ?? ""
+        return ZoomSensitivity(rawValue: raw) ?? defaultRecordingZoomSensitivity
+    }
+
+    static var recordingCursorSize: RecordingCursorSize {
+        let raw = UserDefaults.standard.string(forKey: recordingCursorSizeKey) ?? ""
+        return RecordingCursorSize(rawValue: raw) ?? defaultRecordingCursorSize
+    }
+
+    static var recordingClickHighlight: Bool {
+        bool(forKey: recordingClickHighlightKey, default: defaultRecordingClickHighlight)
+    }
+
+    static var recordingHideIdleCursor: Bool {
+        bool(forKey: recordingHideIdleCursorKey, default: defaultRecordingHideIdleCursor)
+    }
+
+    static var recordingAutoExportOnStop: Bool {
+        bool(forKey: recordingAutoExportKey, default: defaultRecordingAutoExport)
+    }
+
+    static var recordingExportCodec: RecordingExportCodec {
+        let raw = UserDefaults.standard.string(forKey: recordingExportCodecKey) ?? ""
+        return RecordingExportCodec(rawValue: raw) ?? defaultRecordingExportCodec
+    }
+
+    static var recordingExportResolution: RecordingExportResolution {
+        let raw = UserDefaults.standard.string(forKey: recordingExportResolutionKey) ?? ""
+        return RecordingExportResolution(rawValue: raw) ?? defaultRecordingExportResolution
+    }
+
+    static var recordingFrameStyleEnabled: Bool {
+        bool(forKey: recordingFrameStyleEnabledKey, default: defaultRecordingFrameStyleEnabled)
+    }
+
+    static var recordingExportConfig: RecordingExportConfig {
+        RecordingExportConfig(
+            codec: recordingExportCodec,
+            resolution: recordingExportResolution,
+            autoZoomEnabled: true,
+            plannerConfig: .forSensitivity(recordingZoomSensitivity, zoomLevel: recordingZoomLevel),
+            cursorStyle: RecordingCursorStyle(
+                size: recordingCursorSize,
+                showClickHighlight: recordingClickHighlight,
+                hideWhenIdle: recordingHideIdleCursor,
+                idleHideDelaySeconds: RecordingCursorStyle.default.idleHideDelaySeconds,
+                smoothingEnabled: true
+            ),
+            frameStyle: recordingFrameStyleEnabled ? .framedDefault : .none
+        )
     }
 
     static var saveFolderPath: String? {

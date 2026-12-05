@@ -1,7 +1,7 @@
 import AVFoundation
 import SwiftUI
 
-/// Recording settings tab covering Audio, Capture options, and Cursor & Event logging preferences.
+/// Recording settings tab covering Audio, Capture, Auto-Zoom & Export, and Cursor & Events preferences.
 struct RecordingSettingsView: View {
     @AppStorage(AppPreferences.recordSystemAudioKey)
     private var recordSystemAudio = AppPreferences.defaultRecordSystemAudio
@@ -15,8 +15,32 @@ struct RecordingSettingsView: View {
     @AppStorage(AppPreferences.recordingFrameRateKey)
     private var frameRateRawValue = AppPreferences.defaultRecordingFrameRate.rawValue
 
-    @AppStorage(AppPreferences.recordingCursorHighlightPlaceholderKey)
-    private var cursorHighlightPlaceholder = AppPreferences.defaultRecordingCursorHighlightPlaceholder
+    @AppStorage(AppPreferences.recordingZoomLevelKey)
+    private var zoomLevel = AppPreferences.defaultRecordingZoomLevel
+
+    @AppStorage(AppPreferences.recordingZoomSensitivityKey)
+    private var zoomSensitivityRawValue = AppPreferences.defaultRecordingZoomSensitivity.rawValue
+
+    @AppStorage(AppPreferences.recordingAutoExportKey)
+    private var autoExportOnStop = AppPreferences.defaultRecordingAutoExport
+
+    @AppStorage(AppPreferences.recordingExportCodecKey)
+    private var exportCodecRawValue = AppPreferences.defaultRecordingExportCodec.rawValue
+
+    @AppStorage(AppPreferences.recordingExportResolutionKey)
+    private var exportResolutionRawValue = AppPreferences.defaultRecordingExportResolution.rawValue
+
+    @AppStorage(AppPreferences.recordingFrameStyleEnabledKey)
+    private var frameStyleEnabled = AppPreferences.defaultRecordingFrameStyleEnabled
+
+    @AppStorage(AppPreferences.recordingCursorSizeKey)
+    private var cursorSizeRawValue = AppPreferences.defaultRecordingCursorSize.rawValue
+
+    @AppStorage(AppPreferences.recordingClickHighlightKey)
+    private var clickHighlight = AppPreferences.defaultRecordingClickHighlight
+
+    @AppStorage(AppPreferences.recordingHideIdleCursorKey)
+    private var hideIdleCursor = AppPreferences.defaultRecordingHideIdleCursor
 
     @State private var microphoneStatus = MicrophonePermission.authorizationStatus
     @State private var hasInputMonitoring = InputMonitoringPermission.isGranted
@@ -63,12 +87,78 @@ struct RecordingSettingsView: View {
                 }
             }
 
-            Section("Cursor & Events") {
-                Toggle(isOn: $cursorHighlightPlaceholder) {
-                    Text("Show cursor highlight")
-                    Text("Coming soon with auto-zoom export")
+            Section("Auto-Zoom & Export") {
+                LabeledContent {
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: $zoomLevel,
+                            in: ZoomPlannerConfig.minZoomLevel...2.5,
+                            step: 0.1
+                        ) {
+                            Text("Zoom level")
+                        }
+                        .labelsHidden()
+                        .frame(width: 140)
+
+                        Text("\(zoomLevel, format: .number.precision(.fractionLength(1)))×")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                } label: {
+                    Text("Zoom level")
+                    Text("Default magnification when clicking or typing")
                 }
-                .disabled(true)
+
+                Picker("Sensitivity", selection: $zoomSensitivityRawValue) {
+                    ForEach(ZoomSensitivity.allCases) { sensitivity in
+                        Text(sensitivity.title).tag(sensitivity.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("Format", selection: $exportCodecRawValue) {
+                    ForEach(RecordingExportCodec.allCases) { codec in
+                        Text(codec.title).tag(codec.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("Resolution", selection: $exportResolutionRawValue) {
+                    ForEach(RecordingExportResolution.allCases) { resolution in
+                        Text(resolution.title).tag(resolution.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Toggle(isOn: $frameStyleEnabled) {
+                    Text("Background frame & shadow")
+                    Text("Add subtle padding, rounded corners, and a gradient backdrop")
+                }
+
+                Toggle(isOn: $autoExportOnStop) {
+                    Text("Auto-export after stopping")
+                    Text("Automatically export a zoomed copy while keeping the raw master")
+                }
+            }
+
+            Section("Cursor & Events") {
+                Picker("Cursor size", selection: $cursorSizeRawValue) {
+                    ForEach(RecordingCursorSize.allCases) { size in
+                        Text(size.title).tag(size.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Toggle(isOn: $clickHighlight) {
+                    Text("Show click highlight")
+                    Text("Draw an animated ripple around mouse clicks")
+                }
+
+                Toggle(isOn: $hideIdleCursor) {
+                    Text("Hide cursor when idle")
+                    Text("Fade out the redrawn pointer when the mouse stops moving")
+                }
 
                 LabeledContent {
                     if hasInputMonitoring {
@@ -84,9 +174,7 @@ struct RecordingSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
-        .frame(width: SettingsLayout.windowWidth)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: SettingsLayout.windowWidth, height: 560)
         .task {
             refreshPermissions()
             await observeAppActivation()
