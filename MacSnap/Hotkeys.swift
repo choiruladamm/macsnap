@@ -6,6 +6,7 @@ enum Hotkeys {
         .captureArea, .captureWindow, .captureScreen,
         .grabText, .grabTextFromClipboard,
         .pinLastCapture, .closeAllPins,
+        .toggleShelf,
     ]
 
     private static var menuGeneration = 0
@@ -31,6 +32,9 @@ enum Hotkeys {
         }
         KeyboardShortcuts.onKeyUp(for: .closeAllPins) {
             PinPanel.closeAll()
+        }
+        KeyboardShortcuts.onKeyUp(for: .toggleShelf) {
+            ShelfPanel.toggle()
         }
         pauseWhileMenusAreOpen()
     }

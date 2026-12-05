@@ -20,6 +20,10 @@ struct ShortcutsSettingsView: View {
                 KeyboardShortcuts.Recorder("Pin Last Capture", name: .pinLastCapture)
                 KeyboardShortcuts.Recorder("Close All Pins", name: .closeAllPins)
             }
+
+            Section("Shelf") {
+                KeyboardShortcuts.Recorder("Toggle Shelf", name: .toggleShelf)
+            }
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
