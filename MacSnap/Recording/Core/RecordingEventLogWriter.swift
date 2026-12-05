@@ -1,0 +1,245 @@
+import CoreGraphics
+import Foundation
+
+/// Accumulates raw host-time pointer samples, input events, and geometry updates during a recording,
+/// then normalizes timestamps onto the video timeline and writes `<name>.events.json` atomically.
+nonisolated final class RecordingEventLogWriter {
+    struct RawCursorSample: Equatable, Sendable {
+        let hostTime: Double
+        let x: Double
+        let y: Double
+        let inside: Bool
+    }
+
+    enum RawInputEvent: Equatable, Sendable {
+        case mouseDown(hostTime: Double, x: Double, y: Double, button: RecordingEventLog.MouseButton, clickCount: Int, inside: Bool)
+        case mouseUp(hostTime: Double, x: Double, y: Double, button: RecordingEventLog.MouseButton, inside: Bool)
+        case scroll(hostTime: Double, x: Double, y: Double, deltaX: Double, deltaY: Double, isPrecise: Bool, inside: Bool)
+        case keyDown(hostTime: Double)
+
+        var hostTime: Double {
+            switch self {
+            case let .mouseDown(hostTime, _, _, _, _, _),
+                 let .mouseUp(hostTime, _, _, _, _),
+                 let .scroll(hostTime, _, _, _, _, _, _),
+                 let .keyDown(hostTime):
+                hostTime
+            }
+        }
+    }
+
+    struct RawGeometrySnapshot: Equatable, Sendable {
+        let hostTime: Double
+        let sourceRect: RecordingEventLog.EventRect
+        let displayBounds: RecordingEventLog.EventRect
+        let scaleFactor: Double
+    }
+
+    private(set) var clock = RecordingTimelineClock()
+    private var rawCursorSamples: [RawCursorSample] = []
+    private var rawEvents: [RawInputEvent] = []
+    private var rawGeometryUpdates: [RawGeometrySnapshot] = []
+
+    /// Minimum tolerance before frame 0 so clicks that coincide with the exact start instant are clamped to 0.0
+    /// while stale pre-start events are dropped.
+    private static let preStartClampWindowSeconds = 0.05
+
+    func setFallbackStart(hostTime: Double) {
+        clock.setFallbackStart(hostTime: hostTime)
+    }
+
+    func recordVideoFrame(ptsSeconds: Double) {
+        clock.recordVideoFrame(ptsSeconds: ptsSeconds)
+    }
+
+    func appendCursorSample(hostTime: Double, mappedPoint: RecordingCoordinateMapper.MappedPoint) {
+        rawCursorSamples.append(
+            RawCursorSample(
+                hostTime: hostTime,
+                x: mappedPoint.x,
+                y: mappedPoint.y,
+                inside: mappedPoint.insideFrame
+            )
+        )
+    }
+
+    func appendMouseDown(
+        hostTime: Double,
+        mappedPoint: RecordingCoordinateMapper.MappedPoint,
+        button: RecordingEventLog.MouseButton,
+        clickCount: Int
+    ) {
+        rawEvents.append(
+            .mouseDown(
+                hostTime: hostTime,
+                x: mappedPoint.x,
+                y: mappedPoint.y,
+                button: button,
+                clickCount: max(1, clickCount),
+                inside: mappedPoint.insideFrame
+            )
+        )
+    }
+
+    func appendMouseUp(
+        hostTime: Double,
+        mappedPoint: RecordingCoordinateMapper.MappedPoint,
+        button: RecordingEventLog.MouseButton
+    ) {
+        rawEvents.append(
+            .mouseUp(
+                hostTime: hostTime,
+                x: mappedPoint.x,
+                y: mappedPoint.y,
+                button: button,
+                inside: mappedPoint.insideFrame
+            )
+        )
+    }
+
+    func appendScroll(
+        hostTime: Double,
+        mappedPoint: RecordingCoordinateMapper.MappedPoint,
+        deltaX: Double,
+        deltaY: Double,
+        isPrecise: Bool
+    ) {
+        rawEvents.append(
+            .scroll(
+                hostTime: hostTime,
+                x: mappedPoint.x,
+                y: mappedPoint.y,
+                deltaX: deltaX,
+                deltaY: deltaY,
+                isPrecise: isPrecise,
+                inside: mappedPoint.insideFrame
+            )
+        )
+    }
+
+    /// Records ONLY the key-down timestamp; never accepts characters, key codes, or modifiers.
+    func appendKeyDownTiming(hostTime: Double) {
+        rawEvents.append(.keyDown(hostTime: hostTime))
+    }
+
+    func appendGeometryUpdate(
+        hostTime: Double,
+        sourceRectCG: CGRect,
+        displayBoundsCG: CGRect,
+        scaleFactor: Double
+    ) {
+        let candidate = RawGeometrySnapshot(
+            hostTime: hostTime,
+            sourceRect: RecordingEventLog.EventRect(sourceRectCG),
+            displayBounds: RecordingEventLog.EventRect(displayBoundsCG),
+            scaleFactor: scaleFactor
+        )
+        if let last = rawGeometryUpdates.last,
+           last.sourceRect == candidate.sourceRect,
+           last.displayBounds == candidate.displayBounds,
+           last.scaleFactor == candidate.scaleFactor {
+            return
+        }
+        rawGeometryUpdates.append(candidate)
+    }
+
+    /// Finalizes all captured samples and events against the video clock into a `RecordingEventLog`.
+    func buildLog(
+        createdAt: Date = .now,
+        videoFileName: String,
+        source: RecordingEventLog.SourceMetadata,
+        videoWidth: Int,
+        videoHeight: Int,
+        targetFrameRate: Int,
+        scaleFactor: Double,
+        audio: RecordingEventLog.AudioMetadata,
+        keyTimingEnabled: Bool,
+        encodedDuration: Double?,
+        stopHostTime: Double
+    ) -> RecordingEventLog {
+        let duration = clock.resolvedDuration(encodedDuration: encodedDuration, stopHostTime: stopHostTime)
+        let anchor = clock.resolvedAnchorHostTime
+
+        let cursorSamples: [RecordingEventLog.CursorSample] = rawCursorSamples.compactMap { sample in
+            guard let t = alignedTimestamp(for: sample.hostTime, anchor: anchor, maxDuration: duration) else {
+                return nil
+            }
+            return RecordingEventLog.CursorSample(t: t, x: sample.x, y: sample.y, inside: sample.inside)
+        }
+
+        let events: [RecordingEventLog.InputEvent] = rawEvents.compactMap { event in
+            guard let t = alignedTimestamp(for: event.hostTime, anchor: anchor, maxDuration: duration) else {
+                return nil
+            }
+            return switch event {
+            case let .mouseDown(_, x, y, button, clickCount, inside):
+                .mouseDown(t: t, x: x, y: y, button: button, clickCount: clickCount, inside: inside)
+            case let .mouseUp(_, x, y, button, inside):
+                .mouseUp(t: t, x: x, y: y, button: button, inside: inside)
+            case let .scroll(_, x, y, deltaX, deltaY, isPrecise, inside):
+                .scroll(t: t, x: x, y: y, deltaX: deltaX, deltaY: deltaY, isPrecise: isPrecise, inside: inside)
+            case .keyDown:
+                .keyDown(t: t)
+            }
+        }
+
+        var geometryUpdates: [RecordingEventLog.SourceGeometrySnapshot] = [source.initialGeometry]
+        for update in rawGeometryUpdates {
+            guard let t = alignedTimestamp(for: update.hostTime, anchor: anchor, maxDuration: duration) else {
+                continue
+            }
+            let snapshot = RecordingEventLog.SourceGeometrySnapshot(
+                t: t,
+                sourceRect: update.sourceRect,
+                displayBounds: update.displayBounds,
+                scaleFactor: update.scaleFactor
+            )
+            if let last = geometryUpdates.last,
+               last.sourceRect == snapshot.sourceRect,
+               last.displayBounds == snapshot.displayBounds,
+               last.scaleFactor == snapshot.scaleFactor {
+                continue
+            }
+            geometryUpdates.append(snapshot)
+        }
+
+        return RecordingEventLog(
+            schemaVersion: RecordingEventLog.currentSchemaVersion,
+            createdAt: createdAt,
+            videoFileName: videoFileName,
+            source: source,
+            video: RecordingEventLog.VideoMetadata(
+                width: videoWidth,
+                height: videoHeight,
+                targetFrameRate: targetFrameRate,
+                duration: duration,
+                scaleFactor: scaleFactor,
+                showsSystemCursor: false
+            ),
+            audio: audio,
+            keyTimingEnabled: keyTimingEnabled,
+            cursorSamples: cursorSamples,
+            events: events,
+            geometryUpdates: geometryUpdates
+        )
+    }
+
+    /// Writes `log` atomically to `destinationURL`.
+    static func write(_ log: RecordingEventLog, to destinationURL: URL) throws {
+        let data = try log.encodeJSON()
+        try data.write(to: destinationURL, options: .atomic)
+    }
+
+    private func alignedTimestamp(for hostTime: Double, anchor: Double?, maxDuration: Double) -> Double? {
+        guard let anchor, hostTime.isFinite else { return nil }
+        let delta = hostTime - anchor
+        if delta < -Self.preStartClampWindowSeconds {
+            return nil
+        }
+        let clampedStart = max(0, delta)
+        if maxDuration > 0, clampedStart > maxDuration {
+            return maxDuration
+        }
+        return clampedStart
+    }
+}
