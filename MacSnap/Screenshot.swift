@@ -1,14 +1,14 @@
 import Foundation
 
 enum Screenshot {
-    /// Captures to the save folder and copies the PNG to the clipboard.
+    /// Captures to the save folder and, by default, copies the PNG to the clipboard.
     /// Returns nil when the user cancels (Esc), leaving no file behind.
     @discardableResult
-    static func capture(_ mode: CaptureMode) async -> URL? {
+    static func capture(_ mode: CaptureMode, copyToClipboard: Bool = true) async -> URL? {
         let url = SaveFolder.url.appending(path: fileName(for: .now))
         let status = await run("/usr/sbin/screencapture", mode.arguments + [url.path])
         guard status == 0, FileManager.default.fileExists(atPath: url.path) else { return nil }
-        Clipboard.copyPNG(at: url)
+        if copyToClipboard { Clipboard.copyPNG(at: url) }
         return url
     }
 

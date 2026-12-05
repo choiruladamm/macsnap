@@ -1,15 +1,32 @@
 import AppKit
+import UserNotifications
 
-/// Handles `macsnap://<command>` URLs, e.g. `open macsnap://capture-area`.
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    /// Handles `macsnap://<command>` URLs, e.g. `open macsnap://capture-area`.
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             switch url.host() {
             case "capture-area": Task { await Screenshot.capture(.area) }
             case "capture-window": Task { await Screenshot.capture(.window) }
             case "capture-screen": Task { await Screenshot.capture(.screen) }
+            case "grab-text": Task { await GrabText.fromArea() }
+            case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
             default: print("MacSnap: unknown URL \(url)")
             }
         }
+    }
+
+    /// A menu bar app counts as frontmost, so ask for banners explicitly.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
     }
 }
