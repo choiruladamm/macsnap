@@ -30,6 +30,12 @@ final class LibraryStore {
 
     private(set) var activeErrorMessage: String?
     var isErrorPresented = false
+    private(set) var renamingItemID: URL?
+    var renameDraft = ""
+
+    var isRenaming: Bool {
+        renamingItemID != nil
+    }
 
     @ObservationIgnored private var activeReloadTask: Task<Void, Never>?
     @ObservationIgnored private var pendingFileOperationTask: Task<Void, Never>?
@@ -350,6 +356,62 @@ final class LibraryStore {
         NSWorkspace.shared.activateFileViewerSelecting([target])
     }
 
+    func beginRenaming(_ item: CaptureItem) {
+        setSelection([item.id], primary: item.id, anchor: item.id)
+        renamingItemID = item.id
+        renameDraft = item.fileNameStem
+    }
+
+    func cancelRenaming() {
+        renamingItemID = nil
+        renameDraft = ""
+    }
+
+    func commitRename() {
+        guard let targetID = renamingItemID,
+              let item = items.first(where: { $0.id == targetID }) else {
+            cancelRenaming()
+            return
+        }
+        let draft = renameDraft
+        renamingItemID = nil
+        renameDraft = ""
+
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let folder = folderURL
+        enqueueFileOperation { [weak self] in
+            do {
+                let renamed = try await LibraryFileOperations.rename(item, to: draft)
+                guard let self, self.folderURL == folder else { return }
+                guard renamed.id != item.id else { return }
+
+                self.barcodeCache.migrate(from: item, to: renamed)
+                if let index = self.items.firstIndex(where: { $0.id == item.id }) {
+                    self.items[index] = renamed
+                }
+                PinStore.shared.updateImageURL(from: item.url, to: renamed.url)
+
+                var nextSelection = self.selectedItemIDs
+                if nextSelection.remove(item.id) != nil {
+                    nextSelection.insert(renamed.id)
+                }
+                let nextPrimary = self.primarySelectedItemID == item.id ? renamed.id : self.primarySelectedItemID
+                let nextAnchor = self.selectionAnchorID == item.id ? renamed.id : self.selectionAnchorID
+                self.setSelection(nextSelection, primary: nextPrimary, anchor: nextAnchor)
+
+                self.updateCounts()
+                self.updateFilteredItems()
+                self.lastReloadFinishedAt = .now
+                RecentCapturesStore.shared.scheduleRefresh()
+            } catch {
+                guard let self, self.folderURL == folder else { return }
+                self.presentError(error.localizedDescription)
+            }
+        }
+    }
+
     func trash(_ item: CaptureItem, undoManager: UndoManager? = nil) {
         trash([item], undoManager: undoManager)
     }
@@ -495,6 +557,7 @@ final class LibraryStore {
         activeReloadTask = nil
         cancelBackgroundWork()
         thumbnailCache.removeAll()
+        cancelRenaming()
         setSelection([], primary: nil, anchor: nil)
         trashUndoStack.removeAll()
         trashUndoCount = 0
@@ -704,6 +767,9 @@ final class LibraryStore {
             : []
 
         let visibleIDs = Set(filteredURLs)
+        if let renamingItemID, !visibleIDs.contains(renamingItemID) {
+            cancelRenaming()
+        }
         let retainedIDs = selectedItemIDs.intersection(visibleIDs)
         if retainedIDs != selectedItemIDs {
             let nextPrimary = primarySelectedItemID.flatMap { retainedIDs.contains($0) ? $0 : nil }

@@ -6,6 +6,70 @@ enum LibraryFileOperations {
         pngURL.deletingPathExtension().appendingPathExtension("txt")
     }
 
+    /// Normalizes a user-entered rename string into a safe filename stem (without `.png`).
+    nonisolated static func normalizedPNGStem(from rawName: String) throws -> String {
+        var trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasSuffix(".png") {
+            trimmed = String(trimmed.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains(":"),
+              !trimmed.contains("\0") else {
+            throw LibraryFileError.invalidRenameName
+        }
+        return trimmed
+    }
+
+    /// Renames a capture PNG and its `.txt` sidecar together, refusing collisions and preserving `.png`.
+    @concurrent
+    static func rename(_ item: CaptureItem, to rawName: String) async throws -> CaptureItem {
+        let stem = try normalizedPNGStem(from: rawName)
+        let targetFileName = "\(stem).png"
+        if targetFileName == item.fileName {
+            return item
+        }
+
+        let fm = FileManager.default
+        let folder = item.url.deletingLastPathComponent()
+        let destinationPNG = folder.appending(path: targetFileName)
+        let isCaseOnlyRename = targetFileName.lowercased() == item.fileName.lowercased()
+
+        if !isCaseOnlyRename, fm.fileExists(atPath: destinationPNG.path(percentEncoded: false)) {
+            throw LibraryFileError.renameDestinationExists(fileName: targetFileName)
+        }
+
+        let sourceSidecar = sidecarURL(for: item.url)
+        let hasSidecar = fm.fileExists(atPath: sourceSidecar.path(percentEncoded: false))
+        let destinationSidecar = sidecarURL(for: destinationPNG)
+
+        if hasSidecar,
+           !isCaseOnlyRename,
+           fm.fileExists(atPath: destinationSidecar.path(percentEncoded: false)) {
+            throw LibraryFileError.renameDestinationExists(fileName: destinationSidecar.lastPathComponent)
+        }
+
+        do {
+            try fm.moveItem(at: item.url, to: destinationPNG)
+        } catch {
+            throw LibraryFileError.renameFailed(fileName: item.fileName, reason: error.localizedDescription)
+        }
+
+        if hasSidecar {
+            do {
+                try fm.moveItem(at: sourceSidecar, to: destinationSidecar)
+            } catch {
+                // Roll back the PNG move so search and disk stay consistent.
+                try? fm.moveItem(at: destinationPNG, to: item.url)
+                throw LibraryFileError.renameFailed(fileName: item.fileName, reason: error.localizedDescription)
+            }
+        }
+
+        return item.renamed(to: destinationPNG)
+    }
+
     @concurrent
     static func trash(_ items: [CaptureItem]) async -> (trashed: [TrashedCapture], errors: [LibraryFileError]) {
         let fm = FileManager.default

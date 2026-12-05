@@ -96,6 +96,14 @@ struct LibraryContentView: View {
             .onKeyPress(characters: CharacterSet(charactersIn: "aA"), phases: .down) { press in
                 handleSelectAllKeyPress(press)
             }
+            .onKeyPress(characters: CharacterSet(charactersIn: "rR"), phases: .down) { press in
+                handleRenameKeyPress(press)
+            }
+            .onChange(of: store.isRenaming) { wasRenaming, isRenaming in
+                if wasRenaming, !isRenaming, store.searchText.isEmpty {
+                    Task { isContentFocused = true }
+                }
+            }
             .onChange(of: store.primarySelectedItemID) { _, newID in
                 if let newID {
                     proxy.scrollTo(newID)
@@ -183,6 +191,8 @@ struct LibraryContentView: View {
                     item: item,
                     isSelected: store.selectedItemIDs.contains(item.id),
                     isPinned: store.isPinned(item),
+                    isRenaming: store.renamingItemID == item.id,
+                    renameDraft: $store.renameDraft,
                     showsFileSize: store.sortOrder == .size,
                     actionTargets: store.actionTargets(for: item),
                     thumbnailCache: store.thumbnailCache,
@@ -190,6 +200,9 @@ struct LibraryContentView: View {
                     onOpen: { store.open($0) },
                     onCopy: { store.copy($0) },
                     onPin: { store.pin($0) },
+                    onRename: { store.beginRenaming($0) },
+                    onCommitRename: { store.commitRename() },
+                    onCancelRename: { store.cancelRenaming() },
                     onReveal: { store.reveal($0) },
                     onTrash: { store.trash($0, undoManager: undoManager) }
                 )
@@ -204,11 +217,16 @@ struct LibraryContentView: View {
             selectedItemIDs: $store.selectedItemIDs,
             isFocused: $isContentFocused,
             pinnedURLs: store.pinnedURLs,
+            renamingItemID: store.renamingItemID,
+            renameDraft: $store.renameDraft,
             showsFileSize: store.sortOrder == .size,
             thumbnailCache: store.thumbnailCache,
             onOpen: { store.open($0) },
             onCopy: { store.copy($0) },
             onPin: { store.pin($0) },
+            onRename: { store.beginRenaming($0) },
+            onCommitRename: { store.commitRename() },
+            onCancelRename: { store.cancelRenaming() },
             onReveal: { store.reveal($0) },
             onTrash: { store.trash($0, undoManager: undoManager) }
         )
@@ -219,21 +237,27 @@ struct LibraryContentView: View {
     }
 
     private func selectItem(_ item: CaptureItem, modifiers: NSEvent.ModifierFlags) {
+        if store.isRenaming {
+            store.commitRename()
+        }
         store.handleClick(on: item, modifiers: modifiers)
         isContentFocused = true
     }
 
     private func moveSelectionHorizontally(by delta: Int, extending: Bool) -> KeyPress.Result {
+        guard !store.isRenaming else { return .ignored }
         store.moveSelectionHorizontally(by: delta, extending: extending)
         return .handled
     }
 
     private func moveSelectionVertically(byRowDelta rowDelta: Int, extending: Bool) -> KeyPress.Result {
+        guard !store.isRenaming else { return .ignored }
         store.moveSelectionVertically(byRowDelta: rowDelta, columns: activeColumnCount, extending: extending)
         return .handled
     }
 
     private func openSelectedItems() -> KeyPress.Result {
+        guard !store.isRenaming else { return .ignored }
         let targets = store.selectedItems
         guard !targets.isEmpty else { return .ignored }
         store.open(targets)
@@ -241,6 +265,7 @@ struct LibraryContentView: View {
     }
 
     private func toggleQuickLook() -> KeyPress.Result {
+        guard !store.isRenaming else { return .ignored }
         if quickLookURL != nil {
             quickLookURL = nil
             return .handled
@@ -251,13 +276,15 @@ struct LibraryContentView: View {
     }
 
     private func dismissQuickLook() -> KeyPress.Result {
+        guard !store.isRenaming else { return .ignored }
         guard quickLookURL != nil else { return .ignored }
         quickLookURL = nil
         return .handled
     }
 
     private func handleCopyKeyPress(_ press: KeyPress) -> KeyPress.Result {
-        guard press.modifiers.subtracting(.capsLock) == .command else {
+        guard !store.isRenaming,
+              press.modifiers.subtracting(.capsLock) == .command else {
             return .ignored
         }
         let targets = store.selectedItems
@@ -267,7 +294,8 @@ struct LibraryContentView: View {
     }
 
     private func handleSelectAllKeyPress(_ press: KeyPress) -> KeyPress.Result {
-        guard press.modifiers.subtracting(.capsLock) == .command,
+        guard !store.isRenaming,
+              press.modifiers.subtracting(.capsLock) == .command,
               !store.filteredItems.isEmpty else {
             return .ignored
         }
@@ -275,7 +303,19 @@ struct LibraryContentView: View {
         return .handled
     }
 
+    private func handleRenameKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard !store.isRenaming,
+              press.modifiers.subtracting(.capsLock) == [.command, .shift],
+              store.selectedItemIDs.count == 1,
+              let item = store.primarySelectedItem else {
+            return .ignored
+        }
+        store.beginRenaming(item)
+        return .handled
+    }
+
     private func handleDeleteKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard !store.isRenaming else { return .ignored }
         let modifiers = press.modifiers.subtracting(.capsLock)
         guard modifiers.isEmpty || modifiers == .command else {
             return .ignored
@@ -287,7 +327,8 @@ struct LibraryContentView: View {
     }
 
     private func handleUndoKeyPress(_ press: KeyPress) -> KeyPress.Result {
-        guard press.modifiers.subtracting(.capsLock) == .command,
+        guard !store.isRenaming,
+              press.modifiers.subtracting(.capsLock) == .command,
               store.canUndoTrash else {
             return .ignored
         }

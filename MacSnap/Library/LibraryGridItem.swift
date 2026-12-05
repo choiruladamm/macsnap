@@ -5,6 +5,8 @@ struct LibraryGridItem: View {
     let item: CaptureItem
     let isSelected: Bool
     let isPinned: Bool
+    let isRenaming: Bool
+    @Binding var renameDraft: String
     let showsFileSize: Bool
     let actionTargets: [CaptureItem]
     let thumbnailCache: ThumbnailCache
@@ -12,6 +14,9 @@ struct LibraryGridItem: View {
     let onOpen: ([CaptureItem]) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
+    let onRename: (CaptureItem) -> Void
+    let onCommitRename: () -> Void
+    let onCancelRename: () -> Void
     let onReveal: ([CaptureItem]) -> Void
     let onTrash: ([CaptureItem]) -> Void
 
@@ -59,10 +64,19 @@ struct LibraryGridItem: View {
                 }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.displayTitle)
-                    .font(.callout)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if isRenaming {
+                    LibraryRenameField(
+                        text: $renameDraft,
+                        font: .callout,
+                        onCommit: onCommitRename,
+                        onCancel: onCancelRename
+                    )
+                } else {
+                    Text(item.displayTitle)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
 
                 HStack(spacing: 4) {
                     if item.kind != .image {
@@ -93,6 +107,7 @@ struct LibraryGridItem: View {
         }
         .contentShape(.rect)
         .onTapGesture {
+            guard !isRenaming else { return }
             onSelect(NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags)
         }
         .simultaneousGesture(
@@ -105,6 +120,7 @@ struct LibraryGridItem: View {
                 onOpen: onOpen,
                 onCopy: onCopy,
                 onPin: onPin,
+                onRename: onRename,
                 onReveal: onReveal,
                 onTrash: onTrash
             )
@@ -119,6 +135,7 @@ struct LibraryGridItem: View {
         .accessibilityAction(named: "Open") { onOpen(actionTargets) }
         .accessibilityAction(named: "Copy") { onCopy(actionTargets) }
         .accessibilityAction(named: "Pin") { onPin(actionTargets) }
+        .accessibilityAction(named: "Rename") { onRename(item) }
         .accessibilityAction(named: "Reveal in Finder") { onReveal(actionTargets) }
         .accessibilityAction(named: "Move to Trash") { onTrash(actionTargets) }
     }
@@ -177,6 +194,7 @@ struct LibraryGridItem: View {
     }
 
     private func handleDoubleClick() {
+        guard !isRenaming else { return }
         let modifiers = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
         // Ignore Command/Shift multi-select clicks that happen rapidly in succession.
         guard !modifiers.contains(.command), !modifiers.contains(.shift) else { return }

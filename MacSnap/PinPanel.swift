@@ -14,7 +14,7 @@ final class PinPanel: NSPanel {
     private static let escapeKeyCode: UInt16 = 53
     private static let hudVisibleDuration: Duration = .seconds(1)
 
-    let imageURL: URL
+    private(set) var imageURL: URL
     private let naturalSize: NSSize
     private let imageAspectRatio: Double
     private let minWidth: Double
@@ -154,6 +154,11 @@ final class PinPanel: NSPanel {
 
     func revealInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([imageURL])
+    }
+
+    func updateImageURL(_ newURL: URL) {
+        imageURL = newURL
+        title = newURL.lastPathComponent
     }
 
     func zoomToActualSize() {

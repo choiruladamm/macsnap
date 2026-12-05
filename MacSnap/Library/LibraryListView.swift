@@ -7,11 +7,16 @@ struct LibraryListView: View {
     @Binding var selectedItemIDs: Set<URL>
     var isFocused: FocusState<Bool>.Binding
     let pinnedURLs: Set<URL>
+    let renamingItemID: URL?
+    @Binding var renameDraft: String
     let showsFileSize: Bool
     let thumbnailCache: ThumbnailCache
     let onOpen: ([CaptureItem]) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
+    let onRename: (CaptureItem) -> Void
+    let onCommitRename: () -> Void
+    let onCancelRename: () -> Void
     let onReveal: ([CaptureItem]) -> Void
     let onTrash: ([CaptureItem]) -> Void
 
@@ -43,14 +48,19 @@ struct LibraryListView: View {
                     item: item,
                     isSelected: selectedItemIDs.contains(item.id),
                     isPinned: pinnedURLs.contains(item.standardizedURL),
+                    isRenaming: renamingItemID == item.id,
+                    renameDraft: $renameDraft,
                     showsFileSize: showsFileSize,
-                    thumbnailCache: thumbnailCache
+                    thumbnailCache: thumbnailCache,
+                    onCommitRename: onCommitRename,
+                    onCancelRename: onCancelRename
                 )
                 .tag(item.id)
                 .accessibilityAction(.default) { onOpen(targets) }
                 .accessibilityAction(named: "Open") { onOpen(targets) }
                 .accessibilityAction(named: "Copy") { onCopy(targets) }
                 .accessibilityAction(named: "Pin") { onPin(targets) }
+                .accessibilityAction(named: "Rename") { onRename(item) }
                 .accessibilityAction(named: "Reveal in Finder") { onReveal(targets) }
                 .accessibilityAction(named: "Move to Trash") { onTrash(targets) }
             }
@@ -62,10 +72,12 @@ struct LibraryListView: View {
                     onOpen: onOpen,
                     onCopy: onCopy,
                     onPin: onPin,
+                    onRename: onRename,
                     onReveal: onReveal,
                     onTrash: onTrash
                 )
             } primaryAction: { selectedIDs in
+                guard renamingItemID == nil else { return }
                 let targets = resolvedItems(for: selectedIDs)
                 if !targets.isEmpty {
                     onOpen(targets)

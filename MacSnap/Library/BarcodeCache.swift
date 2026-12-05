@@ -15,6 +15,12 @@ final class BarcodeCache {
         entries[item.cacheKey] = barcode
     }
 
+    func migrate(from oldItem: CaptureItem, to newItem: CaptureItem) {
+        if let existing = entries.removeValue(forKey: oldItem.cacheKey) {
+            entries[newItem.cacheKey] = existing
+        }
+    }
+
     func prune(keeping validKeys: Set<String>) {
         entries = entries.filter { validKeys.contains($0.key) }
     }

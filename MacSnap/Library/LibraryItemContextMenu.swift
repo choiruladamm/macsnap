@@ -6,6 +6,7 @@ struct LibraryItemContextMenu: View {
     let onOpen: ([CaptureItem]) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
+    let onRename: (CaptureItem) -> Void
     let onReveal: ([CaptureItem]) -> Void
     let onTrash: ([CaptureItem]) -> Void
 
@@ -31,6 +32,11 @@ struct LibraryItemContextMenu: View {
                 systemImage: "pin"
             ) {
                 onPin(items)
+            }
+            if !isBulk, let single = items.first {
+                Button("Rename", systemImage: "pencil") {
+                    onRename(single)
+                }
             }
             Divider()
             Button(

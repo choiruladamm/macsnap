@@ -6,6 +6,9 @@ nonisolated enum LibraryFileError: LocalizedError, Sendable {
     case restoreSourceMissing(fileName: String)
     case restoreDestinationExists(fileName: String)
     case restoreFailed(fileName: String, reason: String)
+    case invalidRenameName
+    case renameDestinationExists(fileName: String)
+    case renameFailed(fileName: String, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +20,12 @@ nonisolated enum LibraryFileError: LocalizedError, Sendable {
             "Couldn’t restore “\(fileName)” because a file with that name already exists."
         case let .restoreFailed(fileName, reason):
             "Couldn’t restore “\(fileName)”: \(reason)"
+        case .invalidRenameName:
+            "Enter a valid capture name without “/” or “:”."
+        case let .renameDestinationExists(fileName):
+            "Couldn’t rename because “\(fileName)” already exists."
+        case let .renameFailed(fileName, reason):
+            "Couldn’t rename “\(fileName)”: \(reason)"
         }
     }
 }
