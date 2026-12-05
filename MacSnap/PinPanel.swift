@@ -12,11 +12,14 @@ final class PinPanel: NSPanel {
     private static let minOpacity = 0.2
     private static let maxOpacity = 1.0
     private static let escapeKeyCode: UInt16 = 53
+    private static let hudVisibleDuration: Duration = .seconds(1)
 
-    private static var openPanels: Set<PinPanel> = []
-
+    private let imageURL: URL
+    private let naturalSize: NSSize
     private let imageAspectRatio: Double
     private let minWidth: Double
+    private var pinContentView: PinContentView?
+    private var hudHideTask: Task<Void, Never>?
 
     /// Opens a floating pin window for the image at `url`.
     static func show(imageAt url: URL) {
@@ -25,8 +28,8 @@ final class PinPanel: NSPanel {
             return
         }
 
-        let panel = PinPanel(image: image, title: url.lastPathComponent)
-        openPanels.insert(panel)
+        let panel = PinPanel(image: image, url: url)
+        PinStore.shared.add(panel)
         panel.orderFrontRegardless()
     }
 
@@ -39,14 +42,21 @@ final class PinPanel: NSPanel {
         show(imageAt: url)
     }
 
-    private init(image: NSImage, title: String) {
+    /// Closes every currently open pin window.
+    static func closeAll() {
+        PinStore.shared.closeAll()
+    }
+
+    private init(image: NSImage, url: URL) {
         let naturalSize = image.size
         let ratio = Double(naturalSize.width) / Double(naturalSize.height)
         let screen = Self.targetScreen()
         let initialSize = Self.initialSize(for: naturalSize, on: screen)
-        let origin = Self.initialOrigin(for: initialSize, on: screen, existingCount: Self.openPanels.count)
+        let origin = Self.initialOrigin(for: initialSize, on: screen, existingCount: PinStore.shared.count)
         let minSide = min(Self.minSideLength, min(Double(naturalSize.width), Double(naturalSize.height)))
 
+        self.imageURL = url
+        self.naturalSize = naturalSize
         self.imageAspectRatio = ratio
         self.minWidth = ratio >= 1 ? minSide * ratio : minSide
 
@@ -57,28 +67,30 @@ final class PinPanel: NSPanel {
             defer: false
         )
 
-        self.title = title
+        title = url.lastPathComponent
         level = .floating
         // Keep pins visible across Spaces and above full-screen apps.
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         // NSPanel hides when the app deactivates by default; keep pins visible when switching apps.
         hidesOnDeactivate = false
-        // Ownership lives in `openPanels` under ARC.
+        // Ownership lives in `PinStore.shared` under ARC.
         isReleasedWhenClosed = false
-        isMovableByWindowBackground = true
         backgroundColor = .clear
         isOpaque = false
         hasShadow = true
 
-        let imageView = NSImageView(frame: NSRect(origin: .zero, size: initialSize))
-        imageView.image = image
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.autoresizingMask = [.width, .height]
-        imageView.setAccessibilityLabel("Pinned capture \(title)")
-        contentView = imageView
+        let pinView = PinContentView(
+            frame: NSRect(origin: .zero, size: initialSize),
+            image: image,
+            title: url.lastPathComponent,
+            panel: self
+        )
+        pinView.autoresizingMask = [.width, .height]
+        contentView = pinView
+        pinContentView = pinView
     }
 
-    // Borderless panels refuse key status by default; allow key focus so Esc closes the focused pin.
+    // Borderless panels refuse key status by default; allow key focus so Esc and ⌘W close the focused pin.
     override var canBecomeKey: Bool { true }
 
     override var canBecomeMain: Bool { false }
@@ -92,7 +104,11 @@ final class PinPanel: NSPanel {
     }
 
     override func mouseDown(with event: NSEvent) {
-        performDrag(with: event)
+        if event.clickCount == 2 {
+            close()
+        } else {
+            performDrag(with: event)
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -102,14 +118,19 @@ final class PinPanel: NSPanel {
         guard delta != 0 else { return }
 
         if event.modifierFlags.contains(.command) {
-            adjustOpacity(by: delta)
+            setOpacity(Double(alphaValue) + delta * Self.opacityStep)
         } else {
             zoom(by: delta)
         }
     }
 
-    override func cancelOperation(_ sender: Any?) {
-        close()
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
+            close()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -121,13 +142,34 @@ final class PinPanel: NSPanel {
     }
 
     override func close() {
+        hudHideTask?.cancel()
+        hudHideTask = nil
         super.close()
-        Self.openPanels.remove(self)
+        PinStore.shared.remove(self)
     }
 
-    private func adjustOpacity(by delta: Double) {
-        let updated = Double(alphaValue) + delta * Self.opacityStep
-        alphaValue = min(max(updated, Self.minOpacity), Self.maxOpacity)
+    func copyImage() {
+        Clipboard.copyPNG(at: imageURL)
+    }
+
+    func revealInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([imageURL])
+    }
+
+    func zoomToActualSize() {
+        resizeCentered(to: naturalSize)
+        showZoomHUD()
+    }
+
+    func zoomToFit() {
+        let fitSize = Self.initialSize(for: naturalSize, on: screen ?? Self.targetScreen())
+        resizeCentered(to: fitSize)
+        showZoomHUD()
+    }
+
+    func setOpacity(_ opacity: Double) {
+        alphaValue = min(max(opacity, Self.minOpacity), Self.maxOpacity)
+        showOpacityHUD()
     }
 
     private func zoom(by delta: Double) {
@@ -142,14 +184,39 @@ final class PinPanel: NSPanel {
         )
         let clampedWidth = min(max(Double(frame.width) * factor, minWidth), maxWidth)
         let clampedHeight = clampedWidth / imageAspectRatio
+        resizeCentered(to: NSSize(width: clampedWidth, height: clampedHeight))
+        showZoomHUD()
+    }
+
+    private func resizeCentered(to size: NSSize) {
         let newOrigin = NSPoint(
-            x: Double(frame.midX) - clampedWidth / 2,
-            y: Double(frame.midY) - clampedHeight / 2
+            x: Double(frame.midX) - Double(size.width) / 2,
+            y: Double(frame.midY) - Double(size.height) / 2
         )
-        setFrame(
-            NSRect(origin: newOrigin, size: NSSize(width: clampedWidth, height: clampedHeight)),
-            display: true
-        )
+        setFrame(NSRect(origin: newOrigin, size: size), display: true)
+        invalidateShadow()
+    }
+
+    private func showZoomHUD() {
+        let percent = Int((Double(frame.width) / Double(naturalSize.width) * 100).rounded())
+        showHUD("\(percent)%")
+    }
+
+    private func showOpacityHUD() {
+        let percent = Int((Double(alphaValue) * 100).rounded())
+        showHUD("Opacity \(percent)%")
+    }
+
+    private func showHUD(_ text: String) {
+        hudHideTask?.cancel()
+        pinContentView?.showHUD(text)
+        hudHideTask = Task { @concurrent [weak self] in
+            try? await Task.sleep(for: Self.hudVisibleDuration)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.pinContentView?.hideHUD()
+            }
+        }
     }
 
     private static func targetScreen() -> NSScreen? {
