@@ -1,7 +1,11 @@
 import AppKit
+import Observation
 import UserNotifications
 
+@Observable
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private(set) var libraryOpenRequest = 0
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -20,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "grab-text": Task { await GrabText.fromArea() }
             case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
             case "pin-last": PinPanel.showLastCapture()
+            case "library": libraryOpenRequest += 1
             default: print("MacSnap: unknown URL \(url)")
             }
         }
