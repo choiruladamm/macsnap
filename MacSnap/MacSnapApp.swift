@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct MacSnapApp: App {
+    @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
+
     init() {
         SaveFolder.ensureExists()
         ScreenPermission.requestIfNeeded()
