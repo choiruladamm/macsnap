@@ -20,5 +20,8 @@ enum Hotkeys {
         KeyboardShortcuts.onKeyUp(for: .pinLastCapture) {
             PinPanel.showLastCapture()
         }
+        KeyboardShortcuts.onKeyUp(for: .closeAllPins) {
+            PinPanel.closeAll()
+        }
     }
 }

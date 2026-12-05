@@ -7,4 +7,5 @@ extension KeyboardShortcuts.Name {
     static let grabText = Self("grabText", initial: .init(.t, modifiers: [.option, .shift]))
     static let grabTextFromClipboard = Self("grabTextFromClipboard")
     static let pinLastCapture = Self("pinLastCapture", initial: .init(.p, modifiers: [.option, .shift]))
+    static let closeAllPins = Self("closeAllPins")
 }

@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct MenuContent: View {
+    let pinStore: PinStore
+
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
 
@@ -17,6 +19,8 @@ struct MenuContent: View {
         Divider()
 
         Button("Pin Last Capture", action: PinPanel.showLastCapture)
+        Button(closeAllPinsTitle, action: PinPanel.closeAll)
+            .disabled(pinStore.count == 0)
 
         Divider()
 
@@ -43,6 +47,10 @@ struct MenuContent: View {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q")
+    }
+
+    private var closeAllPinsTitle: String {
+        pinStore.count > 0 ? "Close All Pins (\(pinStore.count))" : "Close All Pins"
     }
 
     private func capture(_ mode: CaptureMode) {
