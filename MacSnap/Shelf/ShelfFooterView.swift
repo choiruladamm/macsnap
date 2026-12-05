@@ -30,7 +30,7 @@ struct ShelfFooterView: View {
                     .contentShape(.circle)
             }
 
-            Button("Clear All", systemImage: "trash", role: .destructive, action: onClear)
+            Button("Clear Shelf", systemImage: "xmark.circle", action: onClear)
                 .buttonStyle(.borderless)
                 .controlSize(.small)
                 .foregroundStyle(.secondary)

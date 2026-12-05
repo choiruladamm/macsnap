@@ -18,7 +18,6 @@ nonisolated enum ShelfLayout {
     static let itemCornerRadius = 10.0
     static let thumbnailSize = 40.0
     static let thumbnailCornerRadius = 7.0
-    static let thumbnailPixelSize = 96.0
 
     static let dragDistanceThreshold = 3.0
     static let maxStackPreviewItems = 4

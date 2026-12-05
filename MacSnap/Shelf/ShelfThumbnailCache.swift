@@ -39,7 +39,7 @@ final class ShelfThumbnailCache {
         let targetScale = max(1.0, scale)
         if let cgImage = await Self.generateQuickLookCGImage(
             for: item.url,
-            pointSize: ShelfLayout.thumbnailPixelSize,
+            pointSize: ShelfLayout.thumbnailSize,
             scale: targetScale
         ) {
             guard !Task.isCancelled else { return fallbackIcon }

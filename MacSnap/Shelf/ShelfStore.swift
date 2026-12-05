@@ -126,33 +126,6 @@ final class ShelfStore {
         }
     }
 
-    /// Returns a file-URL `NSItemProvider` for `item` if the file still exists on disk.
-    func itemProvider(for item: ShelfItem) -> NSItemProvider? {
-        guard fileExists(item.url.path) else {
-            markMissing(id: item.id)
-            return nil
-        }
-        let provider = NSItemProvider(object: item.url as NSURL)
-        provider.suggestedName = item.fileName
-        return provider
-    }
-
-    /// Returns file-URL `NSItemProvider`s for every currently existing file in `targetItems`.
-    func itemProviders(for targetItems: [ShelfItem]) -> [NSItemProvider] {
-        refreshAvailability()
-        return targetItems.compactMap { item -> NSItemProvider? in
-            guard fileExists(item.url.path) else { return nil }
-            let provider = NSItemProvider(object: item.url as NSURL)
-            provider.suggestedName = item.fileName
-            return provider
-        }
-    }
-
-    /// Returns file-URL `NSItemProvider`s for all currently existing items held on the shelf.
-    func allItemProviders() -> [NSItemProvider] {
-        itemProviders(for: items)
-    }
-
     /// Validates file existence and returns the file URLs eligible to drag out.
     func validDragURLs(for targetItems: [ShelfItem]) -> [URL] {
         refreshAvailability()

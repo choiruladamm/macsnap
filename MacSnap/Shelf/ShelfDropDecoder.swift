@@ -16,17 +16,6 @@ enum ShelfDropDecoder {
         return urls
     }
 
-    /// Decodes file URLs directly from an AppKit dragging pasteboard.
-    static func extractFileURLs(from pasteboard: NSPasteboard) -> [URL] {
-        let options: [NSPasteboard.ReadingOptionKey: Any] = [
-            .urlReadingFileURLsOnly: true,
-        ]
-        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] else {
-            return []
-        }
-        return urls.filter(\.isFileURL).map(\.standardizedFileURL)
-    }
-
     /// Loads a single local file URL from `provider`, supporting `Data`, `URL`, `NSURL`, and `String` encodings.
     static func loadFileURL(from provider: NSItemProvider) async -> URL? {
         guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else {

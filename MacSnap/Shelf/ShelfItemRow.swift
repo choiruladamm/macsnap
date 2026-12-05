@@ -116,7 +116,7 @@ struct ShelfItemRow: View {
         if item.isMissing {
             return nil
         }
-        return thumbnail ?? thumbnailCache.cachedImage(for: item) ?? thumbnailCache.dragImage(for: item)
+        return thumbnail ?? thumbnailCache.cachedImage(for: item)
     }
 
     private var accessibilityLabelText: String {
