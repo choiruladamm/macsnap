@@ -202,11 +202,14 @@ nonisolated enum RecordingExporter {
         if let explicitOutputURL {
             var isDirectory: ObjCBool = false
             let path = explicitOutputURL.path(percentEncoded: false)
-            if fm.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue {
-                try? fm.removeItem(at: explicitOutputURL)
-            }
+            let replacesExistingFile = fm.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
             do {
-                try moveItem(tempURL, explicitOutputURL)
+                if replacesExistingFile {
+                    // Atomic swap: the existing file survives if the replace fails.
+                    _ = try fm.replaceItemAt(explicitOutputURL, withItemAt: tempURL)
+                } else {
+                    try moveItem(tempURL, explicitOutputURL)
+                }
                 return explicitOutputURL
             } catch {
                 try? fm.removeItem(at: tempURL)

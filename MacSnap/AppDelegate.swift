@@ -24,7 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         isAwaitingRecordingTermination = true
         Task {
-            await RecordingCoordinator.shared.finishForTermination(timeout: .seconds(5))
+            // Longer than ScreenRecordingSession.finishTimeout (5 s) so events.json is written after a slow finalize.
+            await RecordingCoordinator.shared.finishForTermination(timeout: .seconds(8))
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
