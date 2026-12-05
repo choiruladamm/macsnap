@@ -5,6 +5,7 @@ import SwiftUI
 struct LibraryListView: View {
     let items: [CaptureItem]
     @Binding var selectedItemID: URL?
+    var isFocused: FocusState<Bool>.Binding
     let pinnedURLs: Set<URL>
     let thumbnailCache: ThumbnailCache
     let onOpen: (CaptureItem) -> Void
@@ -49,6 +50,7 @@ struct LibraryListView: View {
                 .accessibilityAction(named: "Reveal in Finder") { onReveal(item) }
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
+            .focused(isFocused)
             .contextMenu(forSelectionType: URL.self) { selectedIDs in
                 if let item = item(for: selectedIDs) {
                     Button("Open", systemImage: "arrow.up.forward.square") { onOpen(item) }

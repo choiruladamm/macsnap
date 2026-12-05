@@ -93,6 +93,7 @@ struct LibraryContentView: View {
                             LibraryListView(
                                 items: store.filteredItems,
                                 selectedItemID: $store.selectedItemID,
+                                isFocused: $isContentFocused,
                                 pinnedURLs: store.pinnedURLs,
                                 thumbnailCache: store.thumbnailCache,
                                 onOpen: store.open,
@@ -100,6 +101,14 @@ struct LibraryContentView: View {
                                 onPin: store.pin,
                                 onReveal: store.reveal
                             )
+                        }
+                    }
+                    .onChange(of: layoutMode) {
+                        // Switching Grid/List rebuilds the content; hand focus to the new view, not the search field.
+                        // Wait one runloop turn so the new view exists before focusing it.
+                        guard store.searchText.isEmpty else { return }
+                        Task {
+                            isContentFocused = true
                         }
                     }
                     .onKeyPress(.return) { openSelectedItem() }

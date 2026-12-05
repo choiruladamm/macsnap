@@ -42,7 +42,6 @@ struct LibraryView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .accessibilityLabel("View Mode")
                     .help("Switch between Grid and List view")
                 }
 
