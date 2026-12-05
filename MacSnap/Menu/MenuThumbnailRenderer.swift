@@ -1,16 +1,49 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
 
-/// Renders compact rounded thumbnails off the main actor for menu bar items.
+/// Renders compact rounded thumbnails off the main actor for menu bar items,
+/// using the system separator color resolved for the current appearance.
 enum MenuThumbnailRenderer {
+    struct AppearanceStyle: Equatable, Sendable {
+        let appearanceName: NSAppearance.Name
+        let increaseContrast: Bool
+    }
+
     nonisolated static let pointWidth = 32.0
     nonisolated static let pointHeight = 22.0
     private nonisolated static let scale = 2.0
     private nonisolated static let cornerRadius = 4.0
 
+    static func currentAppearanceStyle() -> AppearanceStyle {
+        let appearance = NSApplication.shared.effectiveAppearance
+        let matched = appearance.bestMatch(from: [
+            .aqua,
+            .darkAqua,
+            .accessibilityHighContrastAqua,
+            .accessibilityHighContrastDarkAqua,
+        ]) ?? appearance.name
+        return AppearanceStyle(
+            appearanceName: matched,
+            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        )
+    }
+
+    static func resolvedBorderColor() -> CGColor {
+        var color = NSColor.separatorColor.cgColor
+        NSApplication.shared.effectiveAppearance.performAsCurrentDrawingAppearance {
+            color = NSColor.separatorColor.cgColor
+        }
+        return color
+    }
+
     @concurrent
-    static func render(url: URL) async -> CGImage? {
+    static func render(
+        url: URL,
+        borderColor: CGColor,
+        increaseContrast: Bool = false
+    ) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
 
         let pixelWidth = Int(pointWidth * scale)
@@ -52,18 +85,20 @@ enum MenuThumbnailRenderer {
         )
         context.draw(image, in: aspectFillRect)
 
-        // Subtle neutral hairline so light captures stay distinct on light menus and dark on dark menus.
+        // Semantic separator hairline resolved for the menu's effective appearance and contrast setting.
         context.resetClip()
-        let strokeRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let borderWidth = increaseContrast ? 2.0 : 1.0
+        let inset = borderWidth / 2.0
+        let strokeRect = bounds.insetBy(dx: inset, dy: inset)
         let strokePath = CGPath(
             roundedRect: strokeRect,
-            cornerWidth: max(radius - 0.5, 0),
-            cornerHeight: max(radius - 0.5, 0),
+            cornerWidth: max(radius - inset, 0),
+            cornerHeight: max(radius - inset, 0),
             transform: nil
         )
         context.addPath(strokePath)
-        context.setStrokeColor(CGColor(gray: 0.5, alpha: 0.3))
-        context.setLineWidth(1)
+        context.setStrokeColor(borderColor)
+        context.setLineWidth(borderWidth)
         context.strokePath()
 
         return context.makeImage()

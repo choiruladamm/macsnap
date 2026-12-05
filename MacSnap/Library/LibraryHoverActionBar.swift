@@ -7,12 +7,20 @@ struct LibraryHoverActionBar: View {
     let onPin: () -> Void
     let onReveal: () -> Void
 
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     var body: some View {
         if #available(macOS 26, *) {
             actionButtons
                 .padding(.horizontal, 4)
                 .padding(.vertical, 3)
                 .glassEffect(.regular.interactive(), in: .capsule)
+                .overlay {
+                    if colorSchemeContrast == .increased {
+                        Capsule()
+                            .strokeBorder(.separator, lineWidth: 1.5)
+                    }
+                }
         } else {
             actionButtons
                 .padding(.horizontal, 4)
@@ -20,7 +28,7 @@ struct LibraryHoverActionBar: View {
                 .background(.regularMaterial, in: .capsule)
                 .overlay {
                     Capsule()
-                        .strokeBorder(.separator)
+                        .strokeBorder(.separator, lineWidth: colorSchemeContrast == .increased ? 1.5 : 1)
                 }
                 .shadow(color: .black.opacity(0.22), radius: 4, y: 1)
         }
@@ -28,12 +36,12 @@ struct LibraryHoverActionBar: View {
 
     private var actionButtons: some View {
         HStack(spacing: 2) {
-            Button("Copy", systemImage: "doc.on.doc", action: onCopy)
+            Button("Copy Image", systemImage: "doc.on.doc", action: onCopy)
                 .help("Copy Image")
                 .frame(width: 26, height: 26)
                 .contentShape(.circle)
 
-            Button("Pin", systemImage: isPinned ? "pin.fill" : "pin", action: onPin)
+            Button("Pin Capture", systemImage: isPinned ? "pin.fill" : "pin", action: onPin)
                 .help("Pin Floating Capture")
                 .frame(width: 26, height: 26)
                 .contentShape(.circle)

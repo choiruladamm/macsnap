@@ -20,6 +20,7 @@ final class RecentCapturesStore {
 
     @ObservationIgnored private let barcodeCache = BarcodeCache.shared
     @ObservationIgnored private var thumbnailCache: [String: NSImage] = [:]
+    @ObservationIgnored private var cachedAppearanceStyle: MenuThumbnailRenderer.AppearanceStyle?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var observerTasks: [Task<Void, Never>] = []
 
@@ -43,6 +44,13 @@ final class RecentCapturesStore {
                     self?.scheduleRefresh()
                 }
             },
+            Task { [weak self] in
+                for await _ in NSWorkspace.shared.notificationCenter.notifications(
+                    named: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification
+                ) {
+                    self?.scheduleRefresh()
+                }
+            },
         ]
 
         scheduleRefresh()
@@ -57,11 +65,19 @@ final class RecentCapturesStore {
 
     func refresh() async {
         let folder = folderURL
+        let appearanceStyle = MenuThumbnailRenderer.currentAppearanceStyle()
+        let borderColor = MenuThumbnailRenderer.resolvedBorderColor()
+        if appearanceStyle != cachedAppearanceStyle {
+            thumbnailCache.removeAll()
+            cachedAppearanceStyle = appearanceStyle
+        }
         let existingThumbnailKeys = Set(thumbnailCache.keys)
 
         let (scanned, newThumbnails) = await Self.scanAndRender(
             folder: folder,
-            existingThumbnailKeys: existingThumbnailKeys
+            existingThumbnailKeys: existingThumbnailKeys,
+            borderColor: borderColor,
+            increaseContrast: appearanceStyle.increaseContrast
         )
         guard !Task.isCancelled else { return }
 
@@ -125,7 +141,9 @@ final class RecentCapturesStore {
     @concurrent
     private static func scanAndRender(
         folder: URL,
-        existingThumbnailKeys: Set<String>
+        existingThumbnailKeys: Set<String>,
+        borderColor: CGColor,
+        increaseContrast: Bool
     ) async -> ([CaptureItem], [String: CGImage]) {
         let scanned = await LibraryScanner.scan(folder: folder, limit: maxItems)
         guard !Task.isCancelled else { return ([], [:]) }
@@ -134,7 +152,11 @@ final class RecentCapturesStore {
         await withTaskGroup(of: (String, CGImage?).self) { group in
             for item in scanned where !existingThumbnailKeys.contains(item.cacheKey) {
                 group.addTask {
-                    let image = await MenuThumbnailRenderer.render(url: item.url)
+                    let image = await MenuThumbnailRenderer.render(
+                        url: item.url,
+                        borderColor: borderColor,
+                        increaseContrast: increaseContrast
+                    )
                     return (item.cacheKey, image)
                 }
             }

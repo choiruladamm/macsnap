@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// Table-style list presentation for Library captures with a fixed column header bar.
+/// Native macOS list presentation for Library captures with a fixed column header bar
+/// and system-managed selection styling.
 struct LibraryListView: View {
     let items: [CaptureItem]
-    let selectedItemID: URL?
+    @Binding var selectedItemID: URL?
     let pinnedURLs: Set<URL>
     let thumbnailCache: ThumbnailCache
-    let onSelect: (CaptureItem) -> Void
     let onOpen: (CaptureItem) -> Void
     let onCopy: (CaptureItem) -> Void
     let onPin: (CaptureItem) -> Void
@@ -28,32 +28,45 @@ struct LibraryListView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 22)
+            .padding(.horizontal, 20)
             .padding(.vertical, 8)
             .accessibilityHidden(true)
 
             Divider()
 
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        LibraryListRow(
-                            item: item,
-                            isSelected: selectedItemID == item.id,
-                            isPinned: pinnedURLs.contains(item.standardizedURL),
-                            isAlternateRow: index.isMultiple(of: 2),
-                            thumbnailCache: thumbnailCache,
-                            onSelect: { onSelect(item) },
-                            onOpen: { onOpen(item) },
-                            onCopy: { onCopy(item) },
-                            onPin: { onPin(item) },
-                            onReveal: { onReveal(item) }
-                        )
-                        .id(item.id)
-                    }
+            List(items, selection: $selectedItemID) { item in
+                LibraryListRow(
+                    item: item,
+                    isSelected: selectedItemID == item.id,
+                    isPinned: pinnedURLs.contains(item.standardizedURL),
+                    thumbnailCache: thumbnailCache
+                )
+                .tag(item.id)
+                .accessibilityAction(.default) { onOpen(item) }
+                .accessibilityAction(named: "Open") { onOpen(item) }
+                .accessibilityAction(named: "Copy") { onCopy(item) }
+                .accessibilityAction(named: "Pin") { onPin(item) }
+                .accessibilityAction(named: "Reveal in Finder") { onReveal(item) }
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .contextMenu(forSelectionType: URL.self) { selectedIDs in
+                if let item = item(for: selectedIDs) {
+                    Button("Open", systemImage: "arrow.up.forward.square") { onOpen(item) }
+                    Button("Copy", systemImage: "doc.on.doc") { onCopy(item) }
+                    Button("Pin", systemImage: "pin") { onPin(item) }
+                    Divider()
+                    Button("Reveal in Finder", systemImage: "folder") { onReveal(item) }
                 }
-                .padding(.vertical, 8)
+            } primaryAction: { selectedIDs in
+                if let item = item(for: selectedIDs) {
+                    onOpen(item)
+                }
             }
         }
+    }
+
+    private func item(for selectedIDs: Set<URL>) -> CaptureItem? {
+        guard let id = selectedIDs.first else { return nil }
+        return items.first { $0.id == id }
     }
 }

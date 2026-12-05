@@ -7,6 +7,7 @@ struct LibraryView: View {
 
     @State private var store = LibraryStore()
     @State private var quickLookURL: URL?
+    @State private var hasScreenPermission = ScreenPermission.isGranted
     @AppStorage(LibraryLayout.layoutModeStorageKey) private var layoutMode = LibraryLayoutMode.grid
     @AppStorage(LibraryLayout.thumbnailSizeStorageKey) private var thumbnailSize = LibraryLayout.defaultThumbnailSize
 
@@ -26,6 +27,7 @@ struct LibraryView: View {
                 store: store,
                 layoutMode: layoutMode,
                 thumbnailSize: clampedThumbnailSize,
+                hasScreenPermission: hasScreenPermission,
                 quickLookURL: $quickLookURL
             )
             .navigationTitle(store.selectedFilter.title)
@@ -40,6 +42,7 @@ struct LibraryView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .accessibilityLabel("View Mode")
                     .help("Switch between Grid and List view")
                 }
 
@@ -71,6 +74,7 @@ struct LibraryView: View {
         .searchable(text: $store.searchText, prompt: "Search captures and text")
         .quickLookPreview($quickLookURL, in: store.filteredURLs)
         .task {
+            hasScreenPermission = ScreenPermission.isGranted
             await store.reload()
         }
         .task {
@@ -100,6 +104,7 @@ struct LibraryView: View {
 
     private func observeAppActivation() async {
         for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
+            hasScreenPermission = ScreenPermission.isGranted
             await store.reload()
         }
     }
