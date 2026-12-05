@@ -195,6 +195,11 @@ final class LibraryStore {
         thumbnailCache.removeAll()
         selectedItemID = nil
         lastReloadFinishedAt = nil
+        // Don't keep showing the previous folder's captures while the new scan runs.
+        items = []
+        hasLoaded = false
+        updateCounts()
+        updateFilteredItems()
     }
 
     private func applyScannedItems(_ scanned: [CaptureItem], for folder: URL) {

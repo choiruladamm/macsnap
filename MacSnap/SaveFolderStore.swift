@@ -13,6 +13,8 @@ final class SaveFolderStore {
     private(set) var statusMessage: String?
 
     @ObservationIgnored private var pendingFallbackNotificationBody: String?
+    /// Stored folder that last failed validation; warn once per failure, not on every refresh.
+    @ObservationIgnored private var lastFailedPath: String?
 
     var displayPath: String {
         SaveFolder.displayPath(for: url)
@@ -22,8 +24,9 @@ final class SaveFolderStore {
         url.path(percentEncoded: false)
     }
 
+    /// True when a custom folder is stored, even while captures temporarily fall back to the default.
     var isCustom: Bool {
-        !SaveFolder.isDefault(url)
+        AppPreferences.saveFolderPath != nil || !SaveFolder.isDefault(url)
     }
 
     init() {
@@ -58,6 +61,7 @@ final class SaveFolderStore {
         AppPreferences.setSaveFolderPath(standardized.path(percentEncoded: false))
         statusMessage = nil
         pendingFallbackNotificationBody = nil
+        lastFailedPath = nil
         applyActiveURL(standardized)
     }
 
@@ -66,6 +70,7 @@ final class SaveFolderStore {
         AppPreferences.setSaveFolderPath(nil)
         statusMessage = nil
         pendingFallbackNotificationBody = nil
+        lastFailedPath = nil
         SaveFolder.ensureDefaultDirectoryExists()
         applyActiveURL(SaveFolder.defaultURL)
     }
@@ -101,15 +106,19 @@ final class SaveFolderStore {
         }
 
         if let failure = SaveFolder.validateCustomFolder(candidateURL) {
+            // Keep the stored choice (e.g. an external drive that isn't mounted yet) and fall back
+            // for now; the next refresh switches back automatically once the folder is usable.
+            SaveFolder.ensureDefaultDirectoryExists()
+            applyActiveURL(SaveFolder.defaultURL)
+
+            guard lastFailedPath != storedPath else { return }
+            lastFailedPath = storedPath
+
             let failedPath = SaveFolder.displayPath(for: candidateURL)
             let fallbackPath = SaveFolder.defaultDisplayPath
-            let message = "Couldn’t use “\(failedPath)” because \(failure.reasonPhrase). Using \(fallbackPath) instead."
+            let message = "Couldn’t use “\(failedPath)” because \(failure.reasonPhrase). Using \(fallbackPath) until it’s available again."
             Self.logger.warning("\(message, privacy: .public)")
-
-            AppPreferences.setSaveFolderPath(nil)
-            SaveFolder.ensureDefaultDirectoryExists()
             statusMessage = message
-            applyActiveURL(SaveFolder.defaultURL)
 
             if postNotification {
                 pendingFallbackNotificationBody = nil
@@ -120,7 +129,10 @@ final class SaveFolderStore {
             return
         }
 
-        statusMessage = nil
+        if lastFailedPath != nil {
+            lastFailedPath = nil
+            statusMessage = nil
+        }
         pendingFallbackNotificationBody = nil
         applyActiveURL(candidateURL)
     }
