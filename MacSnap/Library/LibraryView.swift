@@ -45,7 +45,10 @@ struct LibraryView: View {
                     .focused($isGridFocused)
                     .focusEffectDisabled()
                     .onAppear {
-                        isGridFocused = true
+                        // The grid is rebuilt when results return mid-search; don't steal focus from the field.
+                        if store.searchText.isEmpty {
+                            isGridFocused = true
+                        }
                     }
                     .onKeyPress(.leftArrow) { moveSelectionHorizontally(by: -1) }
                     .onKeyPress(.rightArrow) { moveSelectionHorizontally(by: 1) }
