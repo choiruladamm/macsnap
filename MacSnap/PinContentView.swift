@@ -1,18 +1,17 @@
 import AppKit
 
-/// Hosts the pinned image, hairline border, hover close button, HUD pill, and context menu.
+/// Hosts the pinned image, semantic hairline border, hover glass close button, HUD pill, and context menu.
 final class PinContentView: NSView {
-    private static let cornerRadius = 8.0
-    private static let closeButtonInset = 10.0
-    private static let hudHorizontalMargin = 8.0
+    private static let cornerRadius = LibraryLayout.thumbnailCornerRadius
+    private static let closeButtonInset = 8.0
+    private static let hudHorizontalMargin = 12.0
     private static let hoverFadeInDuration = 0.15
     private static let hoverFadeOutDuration = 0.2
     private static let opacityPresets = [100, 75, 50]
 
     private weak var panel: PinPanel?
     private let imageView = NSImageView()
-    private let outerBorderLayer = CALayer()
-    private let innerBorderLayer = CALayer()
+    private let borderLayer = CALayer()
     private let hudView = PinHUDView()
     private lazy var closeButton = PinCloseButton(target: self, action: #selector(closePin))
 
@@ -34,17 +33,9 @@ final class PinContentView: NSView {
         imageView.setAccessibilityLabel("Pinned capture \(title)")
         addSubview(imageView)
 
-        outerBorderLayer.cornerRadius = Self.cornerRadius
-        outerBorderLayer.borderWidth = 1
-        outerBorderLayer.borderColor = NSColor.black.withAlphaComponent(0.28).cgColor
-        outerBorderLayer.zPosition = 10
-        layer?.addSublayer(outerBorderLayer)
-
-        innerBorderLayer.cornerRadius = Self.cornerRadius - 1
-        innerBorderLayer.borderWidth = 1
-        innerBorderLayer.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        innerBorderLayer.zPosition = 10
-        layer?.addSublayer(innerBorderLayer)
+        borderLayer.cornerRadius = Self.cornerRadius
+        borderLayer.zPosition = 10
+        layer?.addSublayer(borderLayer)
 
         closeButton.alphaValue = 0
         closeButton.isHidden = true
@@ -61,6 +52,15 @@ final class PinContentView: NSView {
             hudView.centerYAnchor.constraint(equalTo: centerYAnchor),
             hudView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -Self.hudHorizontalMargin),
         ])
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityDisplayOptionsDidChange),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+
+        updateBorderAppearance()
     }
 
     @available(*, unavailable)
@@ -72,9 +72,13 @@ final class PinContentView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        outerBorderLayer.frame = bounds
-        innerBorderLayer.frame = bounds.insetBy(dx: 1, dy: 1)
+        borderLayer.frame = bounds
         CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBorderAppearance()
     }
 
     override func updateTrackingAreas() {
@@ -99,7 +103,7 @@ final class PinContentView: NSView {
         let localPoint = convert(point, from: superview)
         guard bounds.contains(localPoint) else { return nil }
         if !closeButton.isHidden, closeButton.frame.contains(localPoint) {
-            return closeButton
+            return closeButton.hitTest(localPoint) ?? closeButton
         }
         return self
     }
@@ -116,37 +120,49 @@ final class PinContentView: NSView {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        menu.addItem(makeMenuItem("Copy", action: #selector(copyImage)))
-        menu.addItem(makeMenuItem("Reveal in Finder", action: #selector(revealInFinder)))
+        menu.addItem(makeMenuItem("Copy", systemImage: "doc.on.doc", action: #selector(copyImage)))
+        menu.addItem(makeMenuItem("Reveal in Finder", systemImage: "folder", action: #selector(revealInFinder)))
         menu.addItem(.separator())
 
         menu.addItem(.sectionHeader(title: "Zoom"))
-        menu.addItem(makeMenuItem("Actual Size (100%)", action: #selector(zoomActualSize)))
-        menu.addItem(makeMenuItem("Fit", action: #selector(zoomFit)))
+        menu.addItem(makeMenuItem("Actual Size (100%)", systemImage: "1.magnifyingglass", action: #selector(zoomActualSize)))
+        menu.addItem(makeMenuItem("Fit", systemImage: "arrow.down.right.and.arrow.up.left", action: #selector(zoomFit)))
         menu.addItem(.separator())
 
         menu.addItem(.sectionHeader(title: "Opacity"))
         let currentAlpha = Double(panel?.alphaValue ?? 1.0)
         for percent in Self.opacityPresets {
-            let item = makeMenuItem("\(percent)%", action: #selector(selectOpacity(_:)))
+            let item = makeMenuItem("\(percent)%", systemImage: nil, action: #selector(selectOpacity(_:)))
             item.tag = percent
             item.state = abs(currentAlpha - Double(percent) / 100.0) < 0.01 ? .on : .off
             menu.addItem(item)
         }
         menu.addItem(.separator())
 
-        menu.addItem(makeMenuItem("Close", action: #selector(closePin)))
-        menu.addItem(makeMenuItem("Close All Pins", action: #selector(closeAllPins)))
+        menu.addItem(makeMenuItem("Close", systemImage: "xmark", action: #selector(closePin)))
+        menu.addItem(makeMenuItem("Close All Pins", systemImage: "xmark.circle", action: #selector(closeAllPins)))
 
         return menu
     }
 
-    func showHUD(_ text: String) {
-        hudView.show(text: text)
+    func showHUD(_ text: String, symbolName: String, accessibilityLabel: String) {
+        hudView.show(text: text, symbolName: symbolName, accessibilityLabel: accessibilityLabel)
     }
 
     func hideHUD() {
         hudView.hide()
+    }
+
+    @objc private func accessibilityDisplayOptionsDidChange() {
+        updateBorderAppearance()
+    }
+
+    private func updateBorderAppearance() {
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            borderLayer.borderWidth = highContrast ? 1.5 : 1.0
+            borderLayer.borderColor = NSColor.separatorColor.cgColor
+        }
     }
 
     private func setHovered(_ hovered: Bool) {
@@ -174,9 +190,12 @@ final class PinContentView: NSView {
         }
     }
 
-    private func makeMenuItem(_ title: String, action: Selector) -> NSMenuItem {
+    private func makeMenuItem(_ title: String, systemImage: String?, action: Selector) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self
+        if let systemImage {
+            item.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: nil)
+        }
         return item
     }
 

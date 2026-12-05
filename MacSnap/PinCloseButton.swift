@@ -1,39 +1,85 @@
 import AppKit
 
-/// Small circular close button shown on hover in the top-left corner of a pin.
-final class PinCloseButton: NSButton {
-    static let diameter = 24.0
+/// Circular glass close button shown on hover in the top-left corner of a pin,
+/// matching the Library's glass capsule and SF Symbols visual language.
+final class PinCloseButton: NSView {
+    static let diameter = 26.0
 
-    private static let normalBackgroundAlpha = 0.62
-    private static let highlightedBackgroundAlpha = 0.82
-    private static let crossHalfExtent = 4.0
-    private static let crossLineWidth = 1.6
+    private static let symbolPointSize = 11.0
+
+    private let button = FirstMouseCloseButton()
+    private let fallbackBorderLayer = CALayer()
+    private let backdropView: NSView
 
     init(target: AnyObject?, action: Selector) {
+        if #available(macOS 26, *) {
+            let glassView = NSGlassEffectView()
+            glassView.style = .regular
+            glassView.cornerRadius = Self.diameter / 2
+            if #available(macOS 27, *) {
+                glassView.effectIsInteractive = true
+            }
+            self.backdropView = glassView
+        } else {
+            let effectView = NSVisualEffectView()
+            effectView.material = .hudWindow
+            effectView.blendingMode = .withinWindow
+            effectView.state = .active
+            effectView.wantsLayer = true
+            effectView.layer?.cornerRadius = Self.diameter / 2
+            effectView.layer?.masksToBounds = true
+            self.backdropView = effectView
+        }
+
         super.init(frame: NSRect(x: 0, y: 0, width: Self.diameter, height: Self.diameter))
         translatesAutoresizingMaskIntoConstraints = false
-        self.target = target
-        self.action = action
-
-        title = ""
-        isBordered = false
-        refusesFirstResponder = true
-        toolTip = "Close pin"
-
         wantsLayer = true
         layer?.zPosition = 20
 
-        setAccessibilityLabel("Close pin")
-        setAccessibilityIdentifier("pin-close-button")
+        backdropView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(backdropView)
+
+        configureButton(target: target, action: action)
+
+        if #available(macOS 26, *), let glassView = backdropView as? NSGlassEffectView {
+            glassView.contentView = button
+        } else {
+            backdropView.addSubview(button)
+        }
+
+        if let container = button.superview {
+            NSLayoutConstraint.activate([
+                button.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                button.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                button.topAnchor.constraint(equalTo: container.topAnchor),
+                button.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+        }
+
+        fallbackBorderLayer.cornerRadius = Self.diameter / 2
+        fallbackBorderLayer.zPosition = 10
+        layer?.addSublayer(fallbackBorderLayer)
+
+        NSLayoutConstraint.activate([
+            backdropView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdropView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            backdropView.topAnchor.constraint(equalTo: topAnchor),
+            backdropView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityDisplayOptionsDidChange),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+
+        updateAppearance()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
-    }
-
-    override var alignmentRectInsets: NSEdgeInsets {
-        NSEdgeInsetsZero
     }
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -42,36 +88,72 @@ final class PinCloseButton: NSButton {
         true
     }
 
-    override var isHighlighted: Bool {
-        didSet {
-            needsDisplay = true
-        }
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fallbackBorderLayer.frame = bounds
+        CATransaction.commit()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let circleRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let circle = NSBezierPath(ovalIn: circleRect)
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
 
-        let bgAlpha = isHighlighted ? Self.highlightedBackgroundAlpha : Self.normalBackgroundAlpha
-        NSColor.black.withAlphaComponent(bgAlpha).setFill()
-        circle.fill()
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = convert(point, from: superview)
+        guard bounds.contains(localPoint) else { return nil }
+        return button
+    }
 
-        NSColor.white.withAlphaComponent(0.25).setStroke()
-        circle.lineWidth = 0.5
-        circle.stroke()
+    private func configureButton(target: AnyObject?, action: Selector) {
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.target = target
+        button.action = action
+        button.title = ""
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.imagePosition = .imageOnly
+        button.refusesFirstResponder = true
+        button.toolTip = "Close pin"
+        button.contentTintColor = .labelColor
 
-        let midX = bounds.midX
-        let midY = bounds.midY
-        let half = Self.crossHalfExtent
-        let cross = NSBezierPath()
-        cross.move(to: NSPoint(x: midX - half, y: midY - half))
-        cross.line(to: NSPoint(x: midX + half, y: midY + half))
-        cross.move(to: NSPoint(x: midX - half, y: midY + half))
-        cross.line(to: NSPoint(x: midX + half, y: midY - half))
-        cross.lineWidth = Self.crossLineWidth
-        cross.lineCapStyle = .round
+        let config = NSImage.SymbolConfiguration(pointSize: Self.symbolPointSize, weight: .semibold)
+        let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close pin")?
+            .withSymbolConfiguration(config)
+        image?.isTemplate = true
+        button.image = image
 
-        NSColor.white.withAlphaComponent(0.95).setStroke()
-        cross.stroke()
+        button.setAccessibilityLabel("Close pin")
+        button.setAccessibilityIdentifier("pin-close-button")
+    }
+
+    @objc private func accessibilityDisplayOptionsDidChange() {
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let needsBorder: Bool
+        if #available(macOS 26, *) {
+            needsBorder = highContrast
+        } else {
+            needsBorder = true
+        }
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            fallbackBorderLayer.borderWidth = needsBorder ? (highContrast ? 1.5 : 1.0) : 0.0
+            fallbackBorderLayer.borderColor = needsBorder ? NSColor.separatorColor.cgColor : nil
+        }
+    }
+}
+
+/// Button subclass that triggers on first click inside a nonactivating floating panel without dragging the panel.
+private final class FirstMouseCloseButton: NSButton {
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 }

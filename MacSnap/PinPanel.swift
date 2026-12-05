@@ -36,7 +36,7 @@ final class PinPanel: NSPanel {
     /// Pins the newest PNG in the save folder, notifying if none exists.
     static func showLastCapture() {
         guard let url = SaveFolder.latestCapture() else {
-            Notifier.post("No captures to pin")
+            Notifier.post("No captures to pin", body: "Take a screenshot first, then pin it.")
             return
         }
         show(imageAt: url)
@@ -199,23 +199,21 @@ final class PinPanel: NSPanel {
 
     private func showZoomHUD() {
         let percent = Int((Double(frame.width) / Double(naturalSize.width) * 100).rounded())
-        showHUD("\(percent)%")
+        showHUD("\(percent)%", symbolName: "magnifyingglass", accessibilityLabel: "Zoom \(percent)%")
     }
 
     private func showOpacityHUD() {
         let percent = Int((Double(alphaValue) * 100).rounded())
-        showHUD("Opacity \(percent)%")
+        showHUD("Opacity \(percent)%", symbolName: "circle.lefthalf.filled", accessibilityLabel: "Opacity \(percent)%")
     }
 
-    private func showHUD(_ text: String) {
+    private func showHUD(_ text: String, symbolName: String, accessibilityLabel: String) {
         hudHideTask?.cancel()
-        pinContentView?.showHUD(text)
-        hudHideTask = Task { @concurrent [weak self] in
+        pinContentView?.showHUD(text, symbolName: symbolName, accessibilityLabel: accessibilityLabel)
+        hudHideTask = Task { [weak self] in
             try? await Task.sleep(for: Self.hudVisibleDuration)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.pinContentView?.hideHUD()
-            }
+            self?.pinContentView?.hideHUD()
         }
     }
 
