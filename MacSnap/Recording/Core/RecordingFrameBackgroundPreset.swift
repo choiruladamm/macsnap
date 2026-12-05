@@ -29,7 +29,10 @@ nonisolated enum RecordingFrameBackgroundPreset: String, CaseIterable, Identifia
         case .slate:
             .systemSlate
         case .ocean:
-            .systemBlue
+            .gradient(
+                topLeading: RecordingFrameStyle.RGBAColor(red: 0.16, green: 0.42, blue: 0.88),
+                bottomTrailing: RecordingFrameStyle.RGBAColor(red: 0.10, green: 0.22, blue: 0.56)
+            )
         case .indigo:
             .gradient(
                 topLeading: RecordingFrameStyle.RGBAColor(red: 0.25, green: 0.22, blue: 0.62),

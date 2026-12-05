@@ -24,8 +24,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
     var typingBurstMaxGapSeconds: Double
     /// How far back to look for a recent click when locating the caret area for a typing burst.
     var typingCaretLookbackSeconds: Double
-    /// Whether single clicks trigger zoom (low sensitivity can require double-click or nearby follow-up, or stay click-triggered with longer merge/min duration).
-    var minClicksToTrigger: Int
 
     static let `default` = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: defaultZoomLevel)
 
@@ -46,8 +44,7 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 minSegmentDurationSeconds: 1.2,
                 typingBurstMinKeyCount: 5,
                 typingBurstMaxGapSeconds: 0.9,
-                typingCaretLookbackSeconds: 15.0,
-                minClicksToTrigger: 1
+                typingCaretLookbackSeconds: 15.0
             )
         case .medium:
             return ZoomPlannerConfig(
@@ -60,8 +57,7 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 minSegmentDurationSeconds: 0.9,
                 typingBurstMinKeyCount: 3,
                 typingBurstMaxGapSeconds: 1.0,
-                typingCaretLookbackSeconds: 15.0,
-                minClicksToTrigger: 1
+                typingCaretLookbackSeconds: 15.0
             )
         case .high:
             return ZoomPlannerConfig(
@@ -74,8 +70,7 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 minSegmentDurationSeconds: 0.65,
                 typingBurstMinKeyCount: 2,
                 typingBurstMaxGapSeconds: 1.2,
-                typingCaretLookbackSeconds: 15.0,
-                minClicksToTrigger: 1
+                typingCaretLookbackSeconds: 15.0
             )
         }
     }

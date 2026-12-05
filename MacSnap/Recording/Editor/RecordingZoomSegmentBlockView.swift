@@ -22,7 +22,8 @@ struct RecordingZoomSegmentBlockView: View {
 
     private var blockWidth: Double {
         guard totalDuration > 0 else { return 0 }
-        return max(18.0, (segment.duration / totalDuration) * trackWidth)
+        let segmentLength = max(0.0, segment.endTime - segment.startTime)
+        return max(18.0, (segmentLength / totalDuration) * trackWidth)
     }
 
     private var leadingOffset: Double {

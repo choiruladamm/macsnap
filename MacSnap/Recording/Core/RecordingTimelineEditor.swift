@@ -58,7 +58,7 @@ nonisolated enum RecordingTimelineEditor {
         }
 
         let segment = segments[index]
-        let length = segment.duration
+        let length = max(0.0, segment.endTime - segment.startTime)
         let lowerBound = index > 0 ? segments[index - 1].endTime : 0.0
         let upperEnd = index + 1 < segments.count ? segments[index + 1].startTime : max(0.0, totalDuration)
         let maxStart = max(lowerBound, upperEnd - length)

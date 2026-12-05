@@ -1,6 +1,18 @@
 import CoreGraphics
 import Foundation
 
+/// Errors raised while decoding a persisted `RecordingEventLog`.
+nonisolated enum RecordingEventLogError: LocalizedError, Equatable, Sendable {
+    case unsupportedSchemaVersion(found: Int, maxSupported: Int)
+
+    var errorDescription: String? {
+        switch self {
+        case let .unsupportedSchemaVersion(found, maxSupported):
+            "Unsupported recording event log schema version \(found) (maximum supported: \(maxSupported))."
+        }
+    }
+}
+
 /// Versioned sidecar event log written alongside every F8a raw recording (`<name>.events.json`).
 ///
 /// ## Schema v1 (`schemaVersion == 1`)
@@ -12,7 +24,7 @@ import Foundation
 ///   with origin `(0, 0)` at the **top-left** of the encoded video frame and `(video.width, video.height)`
 ///   at the bottom-right. `inside` indicates whether the pointer was within the recorded video bounds.
 /// - **Source geometry**: `source.initialGeometry` and `geometryUpdates` record the source rectangle
-///   and display bounds in global CoreGraphics display points (top-left origin of primary display)
+///   and display bounds in global CoreGraphics display points (top-left primary origin)
 ///   plus the display's backing `scaleFactor`. Window recordings emit additional snapshots whenever
 ///   the recorded window moves or resizes.
 /// - **Privacy guarantee**: Keyboard events (`InputEvent.keyDown(t:)`) store **only** the video-timeline
@@ -30,6 +42,19 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
     let cursorSamples: [CursorSample]
     let events: [InputEvent]
     let geometryUpdates: [SourceGeometrySnapshot]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case createdAt
+        case videoFileName
+        case source
+        case video
+        case audio
+        case keyTimingEnabled
+        case cursorSamples
+        case events
+        case geometryUpdates
+    }
 
     init(
         schemaVersion: Int = RecordingEventLog.currentSchemaVersion,
@@ -53,6 +78,27 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         self.cursorSamples = cursorSamples
         self.events = events
         self.geometryUpdates = geometryUpdates
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        guard schemaVersion >= 1, schemaVersion <= Self.currentSchemaVersion else {
+            throw RecordingEventLogError.unsupportedSchemaVersion(
+                found: schemaVersion,
+                maxSupported: Self.currentSchemaVersion
+            )
+        }
+        self.schemaVersion = schemaVersion
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.videoFileName = try container.decode(String.self, forKey: .videoFileName)
+        self.source = try container.decode(SourceMetadata.self, forKey: .source)
+        self.video = try container.decode(VideoMetadata.self, forKey: .video)
+        self.audio = try container.decode(AudioMetadata.self, forKey: .audio)
+        self.keyTimingEnabled = try container.decode(Bool.self, forKey: .keyTimingEnabled)
+        self.cursorSamples = try container.decode([CursorSample].self, forKey: .cursorSamples)
+        self.events = try container.decode([InputEvent].self, forKey: .events)
+        self.geometryUpdates = try container.decode([SourceGeometrySnapshot].self, forKey: .geometryUpdates)
     }
 
     static func makeEncoder() -> JSONEncoder {

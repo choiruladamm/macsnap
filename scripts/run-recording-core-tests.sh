@@ -16,6 +16,12 @@ swiftc \
   -sdk "$SDK_PATH" \
   -plugin-path "$PLUGIN_PATH" \
   -parse-as-library \
+  "$ROOT_DIR/MacSnap/AppPreferences.swift" \
+  "$ROOT_DIR/MacSnap/Notifier.swift" \
+  "$ROOT_DIR/MacSnap/SaveFolderValidationError.swift" \
+  "$ROOT_DIR/MacSnap/SaveFolder.swift" \
+  "$ROOT_DIR/MacSnap/SaveFolderStore.swift" \
+  "$ROOT_DIR/MacSnap/ScreenPermission.swift" \
   "$ROOT_DIR/MacSnap/BarcodeReader.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingSourceMode.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameRate.swift" \
@@ -57,7 +63,24 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportResult.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExporter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingGIFExporter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPhase.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPanel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopModel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/InputMonitoringPermission.swift" \
+  "$ROOT_DIR/MacSnap/Recording/MicrophonePermission.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingSourceTarget.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingSourceResolver.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingAreaOverlayController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingWindowPickerController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingCountdownController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingEventMonitor.swift" \
+  "$ROOT_DIR/MacSnap/Recording/ScreenRecordingSession.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWindow.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorExportPhase.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineThumbnails.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingAudioWaveformGenerator.swift" \

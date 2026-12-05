@@ -327,7 +327,8 @@ struct RecordingTimelineView: View {
                         onSelect: {
                             model.selectSegment(segment.id)
                             if !segment.contains(time: model.currentTime) {
-                                model.seek(to: segment.startTime + min(0.3, segment.duration * 0.5), exact: true)
+                                let segmentLength = max(0.0, segment.endTime - segment.startTime)
+                                model.seek(to: segment.startTime + min(0.3, segmentLength * 0.5), exact: true)
                             }
                         },
                         onBeginDrag: {

@@ -15,12 +15,4 @@ nonisolated enum ZoomSensitivity: String, CaseIterable, Codable, Identifiable, S
         case .high: "High"
         }
     }
-
-    var summary: String {
-        switch self {
-        case .low: "Zooms only on deliberate clicks with tighter merging"
-        case .medium: "Balanced zoom timing for demos and walkthroughs"
-        case .high: "Responds quickly to clicks and short typing bursts"
-        }
-    }
 }

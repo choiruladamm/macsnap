@@ -19,8 +19,7 @@ enum LibraryFileOperations {
             trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !trimmed.isEmpty,
-              trimmed != ".",
-              trimmed != "..",
+              !trimmed.hasPrefix("."), // hidden files drop out of the Library scan
               !trimmed.contains("/"),
               !trimmed.contains(":"),
               !trimmed.contains("\0") else {
@@ -54,9 +53,10 @@ enum LibraryFileOperations {
             fm.fileExists(atPath: $0.0.path(percentEncoded: false))
         }
 
-        for pair in sidecarPairs {
-            if !isCaseOnlyRename, fm.fileExists(atPath: pair.destination.path(percentEncoded: false)) {
-                throw LibraryFileError.renameDestinationExists(fileName: pair.destination.lastPathComponent)
+        // Refuse even without a source sidecar: a leftover sidecar would attach to this capture.
+        for destinationSidecar in destinationSidecars {
+            if !isCaseOnlyRename, fm.fileExists(atPath: destinationSidecar.path(percentEncoded: false)) {
+                throw LibraryFileError.renameDestinationExists(fileName: destinationSidecar.lastPathComponent)
             }
         }
 

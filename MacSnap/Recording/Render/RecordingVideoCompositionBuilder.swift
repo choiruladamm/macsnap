@@ -17,7 +17,8 @@ nonisolated enum RecordingVideoCompositionBuilder {
         }
     }
 
-    /// Loads video track geometry, duration, and nominal frame rate from `asset`.
+    /// Loads video track geometry, duration, and nominal frame rate from `asset` off the main actor.
+    @concurrent
     static func loadVideoInfo(
         for asset: AVAsset
     ) async throws -> (track: AVAssetTrack, naturalSize: CGSize, duration: CMTime, frameRate: Double) {
@@ -74,6 +75,29 @@ nonisolated enum RecordingVideoCompositionBuilder {
         overrideSegments: [ZoomSegment]? = nil,
         config: RecordingExportConfig
     ) async throws -> (playerItem: AVPlayerItem, renderPlan: RecordingRenderPlan) {
+        let prepared = try await preparePreviewComposition(
+            videoURL: videoURL,
+            eventLog: eventLog,
+            overrideSegments: overrideSegments,
+            config: config
+        )
+        let videoComposition = makeVideoComposition(
+            videoTrackID: prepared.trackID,
+            duration: prepared.duration,
+            renderPlan: prepared.renderPlan
+        )
+        let playerItem = AVPlayerItem(asset: AVURLAsset(url: videoURL))
+        playerItem.videoComposition = videoComposition
+        return (playerItem, prepared.renderPlan)
+    }
+
+    @concurrent
+    private static func preparePreviewComposition(
+        videoURL: URL,
+        eventLog: RecordingEventLog?,
+        overrideSegments: [ZoomSegment]?,
+        config: RecordingExportConfig
+    ) async throws -> (trackID: CMPersistentTrackID, duration: CMTime, renderPlan: RecordingRenderPlan) {
         let asset = AVURLAsset(url: videoURL)
         let info = try await loadVideoInfo(for: asset)
         let renderPlan = RecordingRenderPlan.make(
@@ -84,13 +108,6 @@ nonisolated enum RecordingVideoCompositionBuilder {
             frameRate: info.frameRate,
             config: config
         )
-        let videoComposition = makeVideoComposition(
-            videoTrackID: info.track.trackID,
-            duration: info.duration,
-            renderPlan: renderPlan
-        )
-        let playerItem = AVPlayerItem(asset: asset)
-        playerItem.videoComposition = videoComposition
-        return (playerItem, renderPlan)
+        return (info.track.trackID, info.duration, renderPlan)
     }
 }

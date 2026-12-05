@@ -62,6 +62,13 @@ struct RecordingPostStopView: View {
             switch model.phase {
             case .ready:
                 VStack(alignment: .leading, spacing: 10) {
+                    if let warning = model.eventLogWarning {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     HStack(spacing: 12) {
                         Picker("Format", selection: $model.codec) {
                             ForEach(RecordingExportCodec.allCases) { codec in
@@ -90,12 +97,17 @@ struct RecordingPostStopView: View {
 
                         Spacer()
 
-                        Button(action: model.startExport) {
-                            Label("Export", systemImage: "sparkles")
+                        Button {
+                            model.startExport()
+                        } label: {
+                            Label(
+                                model.eventLogWarning == nil ? "Export" : "Export Without Them",
+                                systemImage: "sparkles"
+                            )
                         }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
-                        .help("Export with Auto-Zoom")
+                        .help(model.eventLogWarning == nil ? "Export with Auto-Zoom" : "Export without cursor or auto-zoom")
                     }
                 }
 
@@ -119,6 +131,7 @@ struct RecordingPostStopView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Cancel", role: .cancel, action: model.cancelExport)
+                            .keyboardShortcut(.cancelAction)
                     }
                 }
 
@@ -139,6 +152,13 @@ struct RecordingPostStopView: View {
                             .foregroundStyle(.green)
                     }
 
+                    if let warning = result.warning {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     HStack(spacing: 8) {
                         Button("Reveal in Finder", systemImage: "folder", action: model.revealExported)
                         Button("Open", systemImage: "play.fill", action: model.openExported)
@@ -146,6 +166,39 @@ struct RecordingPostStopView: View {
                         Button("Done", action: model.dismiss)
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut(.defaultAction)
+                    }
+                }
+
+            case let .eventLogError(message):
+                VStack(alignment: .leading, spacing: 10) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Cursor and zoom data couldn’t be read — export without them?")
+                                .font(.callout.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("The raw recording does not include a system cursor.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Keep Original", action: model.keepOriginal)
+                            .keyboardShortcut(.cancelAction)
+                        Spacer()
+                        Button("Export Without Them") {
+                            model.startExport(allowWithoutEventLog: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                     }
                 }
 
@@ -158,9 +211,13 @@ struct RecordingPostStopView: View {
 
                     HStack(spacing: 8) {
                         Button("Keep Original", action: model.keepOriginal)
+                            .keyboardShortcut(.cancelAction)
                         Spacer()
-                        Button("Try Again", action: model.startExport)
-                            .buttonStyle(.borderedProminent)
+                        Button("Try Again") {
+                            model.startExport()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                     }
                 }
             }
@@ -173,6 +230,7 @@ struct RecordingPostStopView: View {
                 .strokeBorder(.separator, lineWidth: 1)
         }
         .task {
+            model.prepareMetadata()
             model.loadThumbnail()
         }
     }

@@ -7,6 +7,7 @@ import CoreVideo
 import Darwin
 import Foundation
 import ImageIO
+import ScreenCaptureKit
 import SwiftUI
 import Synchronization
 import UniformTypeIdentifiers
@@ -580,6 +581,555 @@ private func testEventLogSchemaAndPrivacy() throws {
     check(keyEvents.count == 1, "Expected 1 keyDown event in JSON")
     if let keyObj = keyEvents.first {
         check(Set(keyObj.keys) == ["type", "t"], "keyDown event must ONLY contain 'type' and 't' keys, got: \(keyObj.keys)")
+    }
+}
+
+private func testEventLogSchemaVersionValidation() throws {
+    print("Running testEventLogSchemaVersionValidation...")
+
+    let futureVersionJSON = Data(#"{"schemaVersion": 99}"#.utf8)
+    do {
+        _ = try RecordingEventLog.decodeJSON(futureVersionJSON)
+        check(false, "Decoding schemaVersion 99 must throw RecordingEventLogError.unsupportedSchemaVersion")
+    } catch let error as RecordingEventLogError {
+        check(
+            error == .unsupportedSchemaVersion(found: 99, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected RecordingEventLogError for schemaVersion 99: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingEventLogError for schemaVersion 99, got: \(error)")
+    }
+
+    let zeroVersionJSON = Data(#"{"schemaVersion": 0}"#.utf8)
+    do {
+        _ = try RecordingEventLog.decodeJSON(zeroVersionJSON)
+        check(false, "Decoding schemaVersion 0 must throw RecordingEventLogError.unsupportedSchemaVersion")
+    } catch let error as RecordingEventLogError {
+        check(
+            error == .unsupportedSchemaVersion(found: 0, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected RecordingEventLogError for schemaVersion 0: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingEventLogError for schemaVersion 0, got: \(error)")
+    }
+
+    let initialGeometry = RecordingEventLog.SourceGeometrySnapshot(
+        t: 0,
+        sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+        displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    let validLog = RecordingEventLog(
+        createdAt: Date(timeIntervalSince1970: 1_796_500_000),
+        videoFileName: "MacSnap Recording 2026-12-06 at 01.20.00.mp4",
+        source: .init(mode: .screen, displayID: 1, windowID: nil, windowTitle: nil, applicationName: nil, initialGeometry: initialGeometry),
+        video: .init(width: 1280, height: 720, targetFrameRate: 60, duration: 1.0, scaleFactor: 2.0, showsSystemCursor: false),
+        audio: .init(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false),
+        keyTimingEnabled: false,
+        cursorSamples: [],
+        events: [],
+        geometryUpdates: [initialGeometry]
+    )
+    let validData = try validLog.encodeJSON()
+    let tamperedString = String(decoding: validData, as: UTF8.self)
+        .replacing(#""schemaVersion" : 1"#, with: #""schemaVersion" : 99"#)
+    do {
+        _ = try RecordingEventLog.decodeJSON(Data(tamperedString.utf8))
+        check(false, "Full payload with schemaVersion 99 must be rejected")
+    } catch let error as RecordingEventLogError {
+        check(
+            error == .unsupportedSchemaVersion(found: 99, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected error for tampered v99 payload: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingEventLogError for tampered payload, got: \(error)")
+    }
+}
+
+private func testSessionBridgeA3AndA4() async {
+    print("Running testSessionBridgeA3AndA4...")
+
+    // A4: waitForStart times out with ScreenRecordingSessionError.startTimedOut when no frames arrive
+    let timeoutBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    do {
+        try await timeoutBridge.waitForStart(timeout: .milliseconds(50))
+        check(false, "waitForStart must throw startTimedOut when recording never starts")
+    } catch let error as ScreenRecordingSessionError {
+        check(error == .startTimedOut, "Expected startTimedOut, got \(error)")
+    } catch {
+        check(false, "Expected ScreenRecordingSessionError.startTimedOut, got \(error)")
+    }
+
+    // A4: waitForStart responds immediately to Task cancellation
+    let cancelBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    let startWaitTask = Task {
+        try await cancelBridge.waitForStart(timeout: .seconds(5))
+    }
+    try? await Task.sleep(for: .milliseconds(25))
+    startWaitTask.cancel()
+    do {
+        try await startWaitTask.value
+        check(false, "Cancelled waitForStart must throw CancellationError")
+    } catch is CancellationError {
+        check(true, "Cancelled waitForStart threw CancellationError")
+    } catch {
+        check(false, "Expected CancellationError on cancel, got \(error)")
+    }
+
+    // A3: stream(_:didStopWithError:) must NOT satisfy waitForFinish before recordingOutputDidFinishRecording
+    let unexpectedCount = Mutex<Int>(0)
+    let a3Bridge = ScreenRecordingSessionBridge { _ in
+        unexpectedCount.withLock { $0 += 1 }
+    }
+    a3Bridge.handleRecordingDidStart()
+    a3Bridge.handleStreamDidStop(NSError(domain: "DisplayRemoved", code: -3808))
+
+    check(unexpectedCount.withLock { $0 } == 1, "Stream stop while active must notify unexpected failure once")
+    check(a3Bridge.hasStreamStopped, "Bridge must record hasStreamStopped == true")
+    check(!a3Bridge.hasRecordingOutputFinished, "Stream stop must NOT mark recording output finished yet")
+
+    let didReturnFromWait = Mutex<Bool>(false)
+    let finishWaitTask = Task {
+        await a3Bridge.waitForFinish(timeout: .seconds(2))
+        didReturnFromWait.withLock { $0 = true }
+    }
+    try? await Task.sleep(for: .milliseconds(45))
+    check(!didReturnFromWait.withLock { $0 }, "waitForFinish must stay pending until recordingOutputDidFinishRecording fires")
+
+    a3Bridge.handleRecordingDidFinish()
+    await finishWaitTask.value
+    check(didReturnFromWait.withLock { $0 }, "waitForFinish must complete once recordingOutputDidFinishRecording fires")
+    check(a3Bridge.hasRecordingOutputFinished, "Bridge must mark hasRecordingOutputFinished == true after finish callback")
+
+    // A3: waitForFinish falls back to timeout if recordingOutputDidFinishRecording never arrives
+    let stalledBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    stalledBridge.handleRecordingDidStart()
+    stalledBridge.handleStreamDidStop(NSError(domain: "DisplayRemoved", code: -3808))
+    let clock = ContinuousClock()
+    let waitStart = clock.now
+    await stalledBridge.waitForFinish(timeout: .milliseconds(60))
+    let waitElapsed = waitStart.duration(to: clock.now)
+    check(waitElapsed >= .milliseconds(45) && waitElapsed < .seconds(1), "waitForFinish timeout should resolve promptly after ~60ms, got \(waitElapsed)")
+    check(!stalledBridge.hasRecordingOutputFinished, "Timeout must not claim recordingOutputDidFinishRecording fired")
+
+    // A3: recordingOutput(_:didFailWithError:) immediately completes finish wait
+    let outputFailBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+    outputFailBridge.handleRecordingDidStart()
+    outputFailBridge.handleRecordingDidFail(NSError(domain: "WriterFailed", code: 42))
+    check(outputFailBridge.hasRecordingOutputFinished, "Recording output failure marks output finished")
+    await outputFailBridge.waitForFinish(timeout: .seconds(2))
+    check(true, "waitForFinish returned immediately after recording output failure")
+}
+
+private final class StubRecordingSession: RecordingSession {
+    var startCallCount = 0
+    var stopCallCount = 0
+    let onStart: () async throws -> Void
+    let onStop: () async -> RecordingSessionStopResult
+
+    init(
+        onStart: @escaping () async throws -> Void,
+        onStop: @escaping () async -> RecordingSessionStopResult
+    ) {
+        self.onStart = onStart
+        self.onStop = onStop
+    }
+
+    func start() async throws {
+        startCallCount += 1
+        try await onStart()
+    }
+
+    func stop() async -> RecordingSessionStopResult {
+        stopCallCount += 1
+        return await onStop()
+    }
+}
+
+private func makeStubTarget(mode: RecordingSourceMode = .screen) -> RecordingSourceTarget {
+    let initialGeometry = RecordingEventLog.SourceGeometrySnapshot(
+        t: 0,
+        sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+        displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    return RecordingSourceTarget(
+        mode: mode,
+        filter: SCContentFilter(),
+        sourceMetadata: .init(
+            mode: mode,
+            displayID: 1,
+            windowID: nil,
+            windowTitle: nil,
+            applicationName: nil,
+            initialGeometry: initialGeometry
+        ),
+        streamSourceRect: nil,
+        videoWidth: 640,
+        videoHeight: 360,
+        scaleFactor: 2.0,
+        primaryDisplayHeight: 900,
+        initialSourceFrameCG: CGRect(x: 0, y: 0, width: 640, height: 360),
+        displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        overlayAnchorRectAppKit: CGRect(x: 0, y: 0, width: 640, height: 360),
+        trackedWindowID: nil
+    )
+}
+
+private func testCoordinatorA1A2A4StateMachine() async throws {
+    print("Running testCoordinatorA1A2A4StateMachine...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-coordinator-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // --- A2a: stop() during microphone permission prompt cancels start attempt cleanly ---
+    do {
+        var micContinuation: CheckedContinuation<Bool, Never>?
+        var micEntered = false
+        var sessionCreatedCount = 0
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { true },
+            requestMicrophoneAccess: {
+                await withCheckedContinuation { continuation in
+                    micEntered = true
+                    micContinuation = continuation
+                }
+            },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, _, _, _, _, _ in
+                sessionCreatedCount += 1
+                return StubRecordingSession(
+                    onStart: {},
+                    onStop: { RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil)) }
+                )
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        let startTask = Task { await coordinator.start(.screen) }
+        while !micEntered {
+            await Task.yield()
+        }
+        check(coordinator.state == .starting(.screen), "A2a: state should be .starting during mic permission prompt")
+
+        await coordinator.stop()
+        check(coordinator.state == .idle, "A2a: stop during mic prompt should immediately return to .idle")
+
+        micContinuation?.resume(returning: true)
+        await startTask.value
+
+        check(coordinator.state == .idle, "A2a: state must remain .idle after mic prompt resolves")
+        check(sessionCreatedCount == 0, "A2a: session must not be created after stop during mic prompt")
+        check(postedNotifications.isEmpty, "A2a: no error notifications expected on user cancel")
+    }
+
+    // --- A2b: stop() during session.start() cancels start, stops session, deletes partial file ---
+    do {
+        var capturedVideoURL: URL?
+        var sessionStartEntered = false
+        var sessionCreatedCount = 0
+        var monitorStopped = false
+        var createdSession: StubRecordingSession?
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                sessionCreatedCount += 1
+                capturedVideoURL = outputURL
+                let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+                let session = StubRecordingSession(
+                    onStart: {
+                        try Data("partial".utf8).write(to: outputURL)
+                        sessionStartEntered = true
+                        try await bridge.waitForStart(timeout: .seconds(5))
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in
+                .init(stop: { monitorStopped = true }, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        let startTask = Task { await coordinator.start(.screen) }
+        while !sessionStartEntered {
+            await Task.yield()
+        }
+
+        check(coordinator.state == .starting(.screen), "A2b: state must be .starting while awaiting session.start()")
+        check(coordinator.activeRecordingURL == capturedVideoURL, "A2b: activeRecordingURL must be set while starting")
+
+        // Second start hotkey while starting must be ignored
+        await coordinator.start(.screen)
+        check(sessionCreatedCount == 1, "A2b: second start() while .starting must not create a second session")
+
+        await coordinator.stop()
+        await startTask.value
+
+        check(coordinator.state == .idle, "A2b: coordinator must be .idle after stop during starting")
+        check(createdSession?.stopCallCount == 1, "A2b: session.stop() must be called to tear down stream")
+        check(monitorStopped, "A2b: event monitor must be stopped")
+        check(coordinator.activeRecordingURL == nil, "A2b: activeRecordingURL must be cleared")
+        if let url = capturedVideoURL {
+            check(!fm.fileExists(atPath: url.path(percentEncoded: false)), "A2b: partial file must be deleted")
+        }
+        check(postedNotifications.isEmpty, "A2b: cancelled start must not post an error notification")
+    }
+
+    // --- A2c: stop() while session.start() returns normally (non-cooperative start race) ---
+    do {
+        var capturedVideoURL: URL?
+        var sessionStartEntered = false
+        var startContinuation: CheckedContinuation<Void, Never>?
+        var monitorStopped = false
+        var createdSession: StubRecordingSession?
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                capturedVideoURL = outputURL
+                let session = StubRecordingSession(
+                    onStart: {
+                        try Data("partial-race".utf8).write(to: outputURL)
+                        sessionStartEntered = true
+                        await withCheckedContinuation { continuation in
+                            startContinuation = continuation
+                        }
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in
+                .init(stop: { monitorStopped = true }, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        let startTask = Task { await coordinator.start(.screen) }
+        while !sessionStartEntered {
+            await Task.yield()
+        }
+
+        let stopTask = Task { await coordinator.stop() }
+        while coordinator.state != .stopping {
+            await Task.yield()
+        }
+        // Release session.start() returning normally after stop() already cancelled the attempt
+        startContinuation?.resume()
+
+        await stopTask.value
+        await startTask.value
+
+        check(coordinator.state == .idle, "A2c: non-cooperative session.start() must not transition to .recording after stop()")
+        check(createdSession?.stopCallCount == 1, "A2c: session.stop() must still be called when attempt was cancelled")
+        check(monitorStopped, "A2c: event monitor must be stopped")
+        check(coordinator.activeRecordingURL == nil, "A2c: activeRecordingURL must be cleared")
+        if let url = capturedVideoURL {
+            check(!fm.fileExists(atPath: url.path(percentEncoded: false)), "A2c: partial file must be deleted")
+        }
+        check(postedNotifications.isEmpty, "A2c: no error notification expected after user cancel")
+    }
+
+    // --- A4: coordinator handles start timeout, stops session, deletes partial file, surfaces error ---
+    do {
+        var capturedVideoURL: URL?
+        var monitorStopped = false
+        var createdSession: StubRecordingSession?
+        var postedNotifications: [(String, String)] = []
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                capturedVideoURL = outputURL
+                let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+                let session = StubRecordingSession(
+                    onStart: {
+                        try Data("no-frames".utf8).write(to: outputURL)
+                        try await bridge.waitForStart(timeout: .milliseconds(50))
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in
+                .init(stop: { monitorStopped = true }, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in postedNotifications.append((title, body)) }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+
+        check(coordinator.state == .idle, "A4: state must return to .idle on start timeout")
+        check((createdSession?.stopCallCount ?? 0) >= 1, "A4: session.stop() must be invoked on start timeout")
+        check(monitorStopped, "A4: event monitor must be stopped on start timeout")
+        check(coordinator.activeRecordingURL == nil, "A4: activeRecordingURL must be cleared on start timeout")
+        if let url = capturedVideoURL {
+            check(!fm.fileExists(atPath: url.path(percentEncoded: false)), "A4: partial file must be deleted on start timeout")
+        }
+        check(postedNotifications.count == 1, "A4: timeout must surface user-facing error notification")
+        if let first = postedNotifications.first {
+            check(first.0 == "Recording couldn’t start", "A4: unexpected error title: \(first.0)")
+            check(first.1.localizedStandardContains("frames"), "A4: error body should mention missing frames: \(first.1)")
+        }
+    }
+
+    // --- A1: finishForTermination finalizes recording + writes events.json, and enforces timeout when stalled ---
+    do {
+        var capturedVideoURL: URL?
+        var createdSession: StubRecordingSession?
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                capturedVideoURL = outputURL
+                let session = StubRecordingSession(
+                    onStart: {},
+                    onStop: {
+                        try? await generateSyntheticMP4(at: outputURL, width: 320, height: 180, fps: 30, frameCount: 15)
+                        return RecordingSessionStopResult(
+                            timing: .init(
+                                firstVideoFramePTS: 100.0,
+                                fallbackStartHostTime: 100.0,
+                                lastVideoFramePTS: 100.5,
+                                recordedDuration: 0.5
+                            )
+                        )
+                    }
+                )
+                createdSession = session
+                return session
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { _, _ in }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+        check(coordinator.state.isRecording, "A1: coordinator should enter .recording state")
+        check(coordinator.needsAsyncTerminationCleanup, "A1: active recording requires async termination cleanup")
+
+        await coordinator.finishForTermination(timeout: .seconds(3))
+
+        check(coordinator.state == .idle, "A1: coordinator must reach .idle after graceful termination")
+        check(createdSession?.stopCallCount == 1, "A1: session.stop() must be called during termination")
+        check(coordinator.activeRecordingURL == nil, "A1: activeRecordingURL must be cleared after termination")
+        if let videoURL = capturedVideoURL {
+            let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: videoURL)
+            check(fm.fileExists(atPath: videoURL.path(percentEncoded: false)), "A1: finalized .mp4 should exist")
+            check(fm.fileExists(atPath: sidecarURL.path(percentEncoded: false)), "A1: .events.json sidecar must be written on termination")
+            if let data = try? Data(contentsOf: sidecarURL),
+               let decoded = try? RecordingEventLog.decodeJSON(data) {
+                check(decoded.schemaVersion == 1, "A1: sidecar schemaVersion should be 1")
+                check(decoded.videoFileName == videoURL.lastPathComponent, "A1: sidecar should reference finalized mp4")
+            } else {
+                check(false, "A1: written .events.json sidecar should decode cleanly")
+            }
+        }
+    }
+
+    do {
+        var releaseStop: CheckedContinuation<Void, Never>?
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, _, _, _, _, _ in
+                StubRecordingSession(
+                    onStart: {},
+                    onStop: {
+                        await withCheckedContinuation { continuation in
+                            releaseStop = continuation
+                        }
+                        return RecordingSessionStopResult(timing: .init(firstVideoFramePTS: nil, fallbackStartHostTime: nil, lastVideoFramePTS: nil, recordedDuration: nil))
+                    }
+                )
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { _, _ in }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+        let clock = ContinuousClock()
+        let startInstant = clock.now
+        await coordinator.finishForTermination(timeout: .milliseconds(80))
+        let elapsed = startInstant.duration(to: clock.now)
+        check(elapsed >= .milliseconds(60) && elapsed < .seconds(1), "A1: stalled termination must return at timeout (~80ms), got \(elapsed)")
+        releaseStop?.resume()
+        coordinator.stopImmediatelyForTermination()
     }
 }
 
@@ -1390,6 +1940,374 @@ private func testBenchmark60s1080p60AndCancel() async throws {
     check(steadyGrowthMB < 120.0, "Steady-state memory growth across 60s export should stay bounded (< 120 MB, got \(steadyGrowthMB) MB)")
 }
 
+// MARK: - F8b Post-Stop Lifecycle, Move Cleanup, and Event Log Error Tests
+
+private func testPostStopPanelDetachesRunningExport() async throws {
+    print("Running testPostStopPanelDetachesRunningExport...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-poststop-detach-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let urlA = tempDir.appending(path: "Session A.mp4")
+    let urlB = tempDir.appending(path: "Session B.mp4")
+    let outA = tempDir.appending(path: "Session A (zoomed).mp4")
+
+    let firstEntered = Mutex<Bool>(false)
+    let firstCancelled = Mutex<Bool>(false)
+    let firstContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    let notifications = Mutex<[(String, String)]>([])
+
+    let runnerA: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+        onProgress(0.25)
+        firstEntered.withLock { $0 = true }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                firstContinuation.withLock { $0 = continuation }
+            }
+        } onCancel: {
+            firstCancelled.withLock { $0 = true }
+            firstContinuation.withLock { slot in
+                let cont = slot
+                slot = nil
+                return cont
+            }?.resume()
+        }
+        try Task.checkCancellation()
+        onProgress(1.0)
+        return RecordingExportResult(
+            outputURL: outA,
+            outputSize: CGSize(width: 1280, height: 720),
+            duration: 2.0,
+            segmentCount: 1
+        )
+    }
+
+    let controller = RecordingPostStopController(panelBuilder: { _ in nil })
+    controller.present(
+        masterVideoURL: urlA,
+        eventLog: nil,
+        autoStartExport: true,
+        defaultConfig: .default,
+        exportRunner: runnerA
+    ) { title, body in
+        notifications.withLock { $0.append((title, body)) }
+    }
+
+    while !firstEntered.withLock({ $0 }) {
+        await Task.yield()
+    }
+    check(controller.model?.phase.isExporting == true, "First recording should be actively exporting")
+
+    // Presenting recording B must detach recording A rather than cancelling it.
+    controller.present(
+        masterVideoURL: urlB,
+        eventLog: nil,
+        autoStartExport: false,
+        defaultConfig: .default
+    )
+
+    check(controller.model?.masterVideoURL == urlB, "Active panel model should switch to second recording")
+    check(controller.detachedExportCount == 1, "Running first export should be detached, not cancelled")
+    check(!firstCancelled.withLock({ $0 }), "Presenting second recording must not cancel running first export")
+
+    // Release first export and verify it completes detached and posts its notification.
+    firstContinuation.withLock { slot in
+        let cont = slot
+        slot = nil
+        return cont
+    }?.resume()
+
+    let deadline = ContinuousClock.now + .seconds(2)
+    while controller.detachedExportCount > 0 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    check(controller.detachedExportCount == 0, "Detached export should be released once finished")
+    check(controller.model?.masterVideoURL == urlB, "Second panel model must stay intact after detached export finishes")
+    let posted = notifications.withLock { $0 }
+    check(posted.contains(where: { $0.0 == "Auto-zoom export ready" && $0.1 == outA.lastPathComponent }),
+          "Detached export must post completion notification (got \(posted))")
+
+    controller.dismiss()
+}
+
+private func testPostStopStaleExportTaskCannotResetState() async throws {
+    print("Running testPostStopStaleExportTaskCannotResetState...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-poststop-gen-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Demo Clip.mp4")
+    let secondOutURL = tempDir.appending(path: "Demo Clip (zoomed).mp4")
+
+    let callCounter = Mutex<Int>(0)
+    let firstEntered = Mutex<Bool>(false)
+    let secondEntered = Mutex<Bool>(false)
+    let firstContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    let secondContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+
+    let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+        let invocation = callCounter.withLock { count -> Int in
+            count += 1
+            return count
+        }
+
+        if invocation == 1 {
+            firstEntered.withLock { $0 = true }
+            // Deliberately wait until resumed AFTER cancelExport() + second startExport().
+            await withCheckedContinuation { continuation in
+                firstContinuation.withLock { $0 = continuation }
+            }
+            onProgress(0.95)
+            throw RecordingExportError.cancelled
+        } else {
+            secondEntered.withLock { $0 = true }
+            onProgress(0.42)
+            await withCheckedContinuation { continuation in
+                secondContinuation.withLock { $0 = continuation }
+            }
+            onProgress(1.0)
+            return RecordingExportResult(
+                outputURL: secondOutURL,
+                outputSize: CGSize(width: 640, height: 360),
+                duration: 1.5,
+                segmentCount: 1
+            )
+        }
+    }
+
+    let model = RecordingPostStopModel(
+        masterVideoURL: masterURL,
+        eventLog: nil,
+        defaultConfig: .default,
+        exportRunner: runner,
+        notify: { _, _ in },
+        shouldShowCompletionNotification: { false },
+        onDismiss: {}
+    )
+
+    model.startExport()
+    while !firstEntered.withLock({ $0 }) {
+        await Task.yield()
+    }
+
+    model.cancelExport()
+    check(model.phase == .ready, "cancelExport should transition back to .ready")
+
+    model.startExport()
+    while !secondEntered.withLock({ $0 }) {
+        await Task.yield()
+    }
+    let progressDeadline = ContinuousClock.now + .seconds(1)
+    while model.phase != .exporting(progress: 0.42) && ContinuousClock.now < progressDeadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    check(model.phase == .exporting(progress: 0.42), "Second export should report progress 0.42, got \(model.phase)")
+
+    // Let the cancelled first export finish late: it must NOT reset phase or overwrite progress.
+    firstContinuation.withLock { slot in
+        let cont = slot
+        slot = nil
+        return cont
+    }?.resume()
+    try await Task.sleep(for: .milliseconds(40))
+
+    check(model.phase == .exporting(progress: 0.42),
+          "Stale cancelled export finishing late must not reset newer export state (got \(model.phase))")
+
+    // Now finish the second export and confirm it completes cleanly.
+    secondContinuation.withLock { slot in
+        let cont = slot
+        slot = nil
+        return cont
+    }?.resume()
+    let completeDeadline = ContinuousClock.now + .seconds(2)
+    while model.phase.isExporting && ContinuousClock.now < completeDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    if case let .completed(result) = model.phase {
+        check(result.outputURL == secondOutURL, "Second export should complete with its own result")
+    } else {
+        check(false, "Expected second export to reach .completed, got \(model.phase)")
+    }
+}
+
+private func testExporterMoveFailureCleanupAndRetry() async throws {
+    print("Running testExporterMoveFailureCleanupAndRetry...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-move-cleanup-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Short Clip.mp4")
+    try await generateSyntheticMP4(at: masterURL, width: 320, height: 180, fps: 30, frameCount: 15)
+    let log = makeTestLog(width: 320, height: 180, duration: 0.5, fps: 30)
+    try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: masterURL))
+
+    func tempFilesInFolder() -> [URL] {
+        (try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil))?
+            .filter { $0.lastPathComponent.hasPrefix(".macsnap-export-") } ?? []
+    }
+
+    // 1. Always-failing mover: throws exportFailed and deletes hidden temp file.
+    let failAttemptCount = Mutex<Int>(0)
+    do {
+        _ = try await RecordingExporter.export(
+            masterVideoURL: masterURL,
+            config: .default,
+            fileMover: .init { _, _ in
+                failAttemptCount.withLock { $0 += 1 }
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        )
+        check(false, "Export with always-failing moveItem must throw")
+    } catch RecordingExportError.exportFailed {
+        check(true, "Always-failing moveItem threw RecordingExportError.exportFailed")
+    } catch {
+        check(false, "Expected RecordingExportError.exportFailed, got \(error)")
+    }
+    check(failAttemptCount.withLock { $0 } > 1, "Auto-named export should retry with next free name before failing")
+    check(tempFilesInFolder().isEmpty, "Failed moveItem must remove hidden temp file (found \(tempFilesInFolder().count))")
+
+    // 2. Transient collision on attempt 1: retries with next free name and succeeds cleanly.
+    let retryAttemptCount = Mutex<Int>(0)
+    let retryResult = try await RecordingExporter.export(
+        masterVideoURL: masterURL,
+        config: .default,
+        fileMover: .init { src, dst in
+            let attempt = retryAttemptCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            try FileManager.default.moveItem(at: src, to: dst)
+        }
+    )
+    check(retryAttemptCount.withLock { $0 } == 2, "Transient collision should succeed on second attempt")
+    check(retryResult.outputURL.lastPathComponent == "Short Clip (zoomed) 2.mp4",
+          "Retry should pick next free name 'Short Clip (zoomed) 2.mp4', got \(retryResult.outputURL.lastPathComponent)")
+    check(fm.fileExists(atPath: retryResult.outputURL.path(percentEncoded: false)), "Retried export file must exist")
+    check(tempFilesInFolder().isEmpty, "Successful retry must leave no hidden temp files")
+
+    // 3. Explicit outputURL pre-created as a conflicting directory: fails cleanly and removes temp file.
+    let conflictingDirURL = tempDir.appending(path: "Conflicting Target.mp4", directoryHint: .isDirectory)
+    try fm.createDirectory(at: conflictingDirURL, withIntermediateDirectories: true)
+    do {
+        _ = try await RecordingExporter.export(
+            masterVideoURL: masterURL,
+            outputURL: conflictingDirURL,
+            config: .default
+        )
+        check(false, "Export onto a conflicting directory must throw")
+    } catch RecordingExportError.exportFailed {
+        check(true, "Export onto conflicting directory threw RecordingExportError.exportFailed")
+    } catch {
+        check(false, "Expected RecordingExportError.exportFailed for conflicting directory, got \(error)")
+    }
+    var isDir: ObjCBool = false
+    check(fm.fileExists(atPath: conflictingDirURL.path(percentEncoded: false), isDirectory: &isDir) && isDir.boolValue,
+          "Pre-existing conflicting directory must not be deleted")
+    check(tempFilesInFolder().isEmpty, "Conflicting directory failure must remove hidden temp file")
+}
+
+private func testExporterEventLogErrorsAndWarnings() async throws {
+    print("Running testExporterEventLogErrorsAndWarnings...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-events-errors-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Capture Clip.mp4")
+    try await generateSyntheticMP4(at: masterURL, width: 320, height: 180, fps: 30, frameCount: 15)
+    let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: masterURL)
+
+    // 1. Future schema version (v99) -> exporter must throw unsupportedSchemaVersion (not silently succeed).
+    try Data(#"{"schemaVersion": 99}"#.utf8).write(to: sidecarURL)
+    do {
+        _ = try await RecordingExporter.export(masterVideoURL: masterURL, config: .default)
+        check(false, "Future schemaVersion events.json must throw instead of silently exporting")
+    } catch let error as RecordingExportError {
+        check(
+            error == .eventLogUnsupportedSchemaVersion(found: 99, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected error for v99 sidecar: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingExportError for v99 sidecar, got \(error)")
+    }
+
+    // Post-stop model must surface .eventLogError on metadata prep AND on startExport().
+    let v99Model = RecordingPostStopModel(
+        masterVideoURL: masterURL,
+        eventLog: nil,
+        defaultConfig: .default,
+        notify: { _, _ in },
+        shouldShowCompletionNotification: { false },
+        onDismiss: {}
+    )
+    v99Model.prepareMetadata()
+    await v99Model.waitForPreparation()
+    if case let .eventLogError(message) = v99Model.phase {
+        check(message.localizedStandardContains("99"), "Post-stop panel should explain unsupported v99 schema: \(message)")
+    } else {
+        check(false, "Post-stop panel must enter .eventLogError for v99 sidecar, got \(v99Model.phase)")
+    }
+
+    // Explicit user opt-in ("Export Without Them") succeeds with warning populated.
+    v99Model.startExport(allowWithoutEventLog: true)
+    let optInDeadline = ContinuousClock.now + .seconds(15)
+    while v99Model.phase.isExporting && ContinuousClock.now < optInDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    if case let .completed(result) = v99Model.phase {
+        check(result.warning == RecordingExporter.unreadableEventLogFallbackWarning,
+              "Opt-in plain export should include unreadable-events warning")
+        check(fm.fileExists(atPath: result.outputURL.path(percentEncoded: false)), "Opt-in plain export file must exist")
+    } else {
+        check(false, "Opt-in plain export should complete, got \(v99Model.phase)")
+    }
+
+    // 2. Corrupt JSON in .events.json -> exporter throws eventLogUnreadable (not silent success).
+    try Data("{corrupt json".utf8).write(to: sidecarURL)
+    do {
+        _ = try await RecordingExporter.export(masterVideoURL: masterURL, config: .default)
+        check(false, "Corrupt events.json must throw instead of silently exporting")
+    } catch RecordingExportError.eventLogUnreadable {
+        check(true, "Corrupt events.json threw RecordingExportError.eventLogUnreadable")
+    } catch {
+        check(false, "Expected RecordingExportError.eventLogUnreadable for corrupt JSON, got \(error)")
+    }
+
+    // 3. Missing .events.json -> allowed to export plain, with a clear warning surfaced.
+    try fm.removeItem(at: sidecarURL)
+    let missingModel = RecordingPostStopModel(
+        masterVideoURL: masterURL,
+        eventLog: nil,
+        defaultConfig: .default,
+        notify: { _, _ in },
+        shouldShowCompletionNotification: { false },
+        onDismiss: {}
+    )
+    missingModel.prepareMetadata()
+    await missingModel.waitForPreparation()
+    check(missingModel.phase == .ready, "Missing sidecar should stay .ready with a warning")
+    check(missingModel.eventLogWarning != nil, "Missing sidecar must populate eventLogWarning")
+
+    let missingResult = try await RecordingExporter.export(masterVideoURL: masterURL, config: .default)
+    check(missingResult.warning == RecordingExporter.missingEventLogWarning,
+          "Missing sidecar export must return missingEventLogWarning")
+    check(fm.fileExists(atPath: missingResult.outputURL.path(percentEncoded: false)),
+          "Missing sidecar plain export must produce output file")
+}
+
 // MARK: - F8a Synthetic Video & Library Integration
 
 private func testSyntheticVideoAndLibraryIntegration() async throws {
@@ -1427,6 +2345,14 @@ private func testSyntheticVideoAndLibraryIntegration() async throws {
 
     let pngURL = tempDir.appending(path: "MacSnap 2026-12-06 at 01.00.00.png")
     try writeTinyPNG(at: pngURL)
+
+    // Verify LibraryScanner excludes an in-progress recording URL until finished
+    let activeRecordingURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 01.30.00.mp4")
+    try Data("in-progress".utf8).write(to: activeRecordingURL)
+    let scannedWithExclusion = await LibraryScanner.scan(folder: tempDir, excluding: [activeRecordingURL])
+    check(scannedWithExclusion.count == 2, "LibraryScanner must skip excluded active recording URL (got \(scannedWithExclusion.count))")
+    check(!scannedWithExclusion.contains(where: { $0.url.lastPathComponent == activeRecordingURL.lastPathComponent }), "Excluded active recording must not appear in Library scan")
+    try fm.removeItem(at: activeRecordingURL)
 
     let scanned = await LibraryScanner.scan(folder: tempDir)
     check(scanned.count == 2, "Expected 2 scanned items (1 MP4 + 1 PNG), got \(scanned.count)")
@@ -1533,7 +2459,7 @@ private func testEditorTrimAndSegmentOperations() {
     checkApprox(resizedStart.segments[1].startTime, segA.endTime, tolerance: 1e-4, "Resize start cannot overlap previous segment")
     let resizedStartTooShort = RecordingTimelineEditor.resizeSegmentStart(id: segB.id, to: 7.95, in: project, totalDuration: 10.0)
     checkApprox(
-        resizedStartTooShort.segments[1].duration,
+        resizedStartTooShort.segments[1].endTime - resizedStartTooShort.segments[1].startTime,
         RecordingTimelineEditor.minSegmentDuration,
         tolerance: 1e-4,
         "Resize start enforces minSegmentDuration"
@@ -2153,12 +3079,19 @@ struct RecordingCoreTestRunner {
 
         do {
             try testEventLogSchemaAndPrivacy()
+            try testEventLogSchemaVersionValidation()
             testCoordinateMapping()
             testTimestampAlignmentAndWriter()
             testFileNaming()
             try testZoomPlanner()
             testCameraSpringAndDeadZone()
             testCursorTimeline()
+            await testSessionBridgeA3AndA4()
+            try await testCoordinatorA1A2A4StateMachine()
+            try await testPostStopPanelDetachesRunningExport()
+            try await testPostStopStaleExportTaskCannotResetState()
+            try await testExporterMoveFailureCleanupAndRetry()
+            try await testExporterEventLogErrorsAndWarnings()
             try await testEndToEndAutoZoomExport(screenshotDir: screenshotDir)
             try await testSyntheticVideoAndLibraryIntegration()
             testEditorTrimAndSegmentOperations()

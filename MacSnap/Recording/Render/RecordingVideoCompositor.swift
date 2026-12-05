@@ -15,7 +15,7 @@ import Synchronization
 nonisolated final class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     // Safety invariant for `@unchecked Sendable`:
     // - `ciContext`, `colorSpace`, `frameRenderer`, and `renderQueue` are immutable thread-safe components.
-    // - `isCancelled` is guarded by `Synchronization.Mutex`.
+    // - `activeCancelCount` is guarded by `Synchronization.Mutex`.
     // - `renderContext` is accessed exclusively on `renderQueue`.
 
     private enum CompositorError: LocalizedError {
@@ -49,7 +49,7 @@ nonisolated final class RecordingVideoCompositor: NSObject, AVVideoCompositing, 
     private let ciContext: CIContext
     private let colorSpace: CGColorSpace
     private let frameRenderer = RecordingFrameRenderer()
-    private let cancelledState = Mutex<Bool>(false)
+    private let activeCancelCount = Mutex<Int>(0)
     private var renderContext: AVVideoCompositionRenderContext?
 
     override init() {
@@ -76,15 +76,13 @@ nonisolated final class RecordingVideoCompositor: NSObject, AVVideoCompositing, 
     }
 
     func startRequest(_ asyncVideoCompositionRequest: AVAsynchronousVideoCompositionRequest) {
-        cancelledState.withLock { $0 = false }
-
         renderQueue.async { [weak self] in
             autoreleasepool {
                 guard let self else {
                     asyncVideoCompositionRequest.finishCancelledRequest()
                     return
                 }
-                if self.cancelledState.withLock({ $0 }) {
+                if self.activeCancelCount.withLock({ $0 > 0 }) {
                     asyncVideoCompositionRequest.finishCancelledRequest()
                     return
                 }
@@ -132,10 +130,10 @@ nonisolated final class RecordingVideoCompositor: NSObject, AVVideoCompositing, 
     }
 
     func cancelAllPendingVideoCompositionRequests() {
-        cancelledState.withLock { $0 = true }
+        activeCancelCount.withLock { $0 += 1 }
         // Drain any already-enqueued blocks on renderQueue before allowing future requests.
         renderQueue.sync {
-            cancelledState.withLock { $0 = false }
+            activeCancelCount.withLock { $0 = max(0, $0 - 1) }
         }
     }
 }

@@ -45,8 +45,4 @@ nonisolated struct ZoomFocusPoint: Codable, Equatable, Hashable, Sendable {
     func distance(to other: ZoomFocusPoint) -> Double {
         hypot(x - other.x, y - other.y)
     }
-
-    func pixelPoint(for videoSize: CGSize) -> CGPoint {
-        CGPoint(x: x * Double(videoSize.width), y: y * Double(videoSize.height))
-    }
 }

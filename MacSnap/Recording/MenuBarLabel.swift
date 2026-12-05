@@ -16,6 +16,12 @@ struct MenuBarLabel: View {
                     .monospacedDigit()
             }
             .accessibilityLabel("Recording starts in \(remaining)")
+        case .starting:
+            HStack(spacing: 4) {
+                Image(systemName: "record.circle")
+                Text("Starting…")
+            }
+            .accessibilityLabel("Starting recording")
         case .recording:
             HStack(spacing: 4) {
                 Image(systemName: "record.circle.fill")

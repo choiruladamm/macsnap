@@ -6,7 +6,7 @@ import ImageIO
 /// along with dimensions, video duration, and optional `.txt` / `.events.json` sidecars.
 enum LibraryScanner {
     @concurrent
-    static func scan(folder: URL, limit: Int? = nil) async -> [CaptureItem] {
+    static func scan(folder: URL, limit: Int? = nil, excluding excludedURLs: Set<URL> = []) async -> [CaptureItem] {
         let keys: [URLResourceKey] = [
             .contentModificationDateKey,
             .creationDateKey,
@@ -22,6 +22,10 @@ enum LibraryScanner {
             return []
         }
 
+        let normalizedExcludedURLs = Set(
+            excludedURLs.map { $0.resolvingSymlinksInPath().standardizedFileURL }
+        )
+
         // Index sidecars from the same directory listing to avoid probing missing files.
         var ocrSidecarsByName: [String: URL] = [:]
         var eventLogSidecarsByName: Set<String> = []
@@ -29,6 +33,10 @@ enum LibraryScanner {
 
         for file in files {
             if Task.isCancelled { return [] }
+            if !normalizedExcludedURLs.isEmpty,
+               normalizedExcludedURLs.contains(file.resolvingSymlinksInPath().standardizedFileURL) {
+                continue
+            }
             let lowerName = file.lastPathComponent.lowercased()
             let ext = file.pathExtension.lowercased()
             if ext == "png" || RecordingFileNaming.supportedVideoExtensions.contains(ext) {
