@@ -28,6 +28,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "record-screen": Task { await RecordingCoordinator.shared.start(.screen) }
             case "stop-recording": Task { await RecordingCoordinator.shared.stop() }
             case "export-last-recording": RecordingPostStopController.shared.presentLatestRecordingInSaveFolder()
+            case RecordingEditorWindow.editLastHost:
+                RecordingEditorCoordinator.shared.prepareLatestRecordingInSaveFolder()
+                NSApplication.shared.activate()
+            case RecordingEditorWindow.id:
+                NSApplication.shared.activate()
             case "grab-text": Task { await GrabText.fromArea() }
             case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
             case "pin-last": PinPanel.showLastCapture()

@@ -10,6 +10,7 @@ struct LibraryView: View {
     @State private var quickLookURL: URL?
     @State private var hasScreenPermission = ScreenPermission.isGranted
     @Environment(\.undoManager) private var undoManager
+    @Environment(\.openWindow) private var openWindow
     @AppStorage(LibraryLayout.layoutModeStorageKey) private var layoutMode = LibraryLayoutMode.grid
     @AppStorage(LibraryLayout.thumbnailSizeStorageKey) private var thumbnailSize = LibraryLayout.defaultThumbnailSize
     @AppStorage(LibraryLayout.sortOrderStorageKey) private var sortOrder = LibrarySortOrder.dateNewest
@@ -34,7 +35,8 @@ struct LibraryView: View {
                 layoutMode: layoutMode,
                 thumbnailSize: clampedThumbnailSize,
                 hasScreenPermission: hasScreenPermission,
-                quickLookURL: $quickLookURL
+                quickLookURL: $quickLookURL,
+                onEditRecording: editRecording
             )
             .navigationTitle(store.selectedFilter.title)
             .navigationSubtitle(subtitleText)
@@ -93,6 +95,9 @@ struct LibraryView: View {
         .searchable(text: $store.searchText, prompt: "Search captures and text")
         .quickLookPreview($quickLookURL, in: store.filteredURLs)
         .task {
+            RecordingEditorCoordinator.shared.registerWindowOpener {
+                openWindow(id: RecordingEditorWindow.id)
+            }
             hasScreenPermission = ScreenPermission.isGranted
             await store.reload()
         }
@@ -169,5 +174,12 @@ struct LibraryView: View {
         for await _ in NotificationCenter.default.notifications(named: RecordingCoordinator.didFinishRecordingNotification) {
             await store.reload(force: true)
         }
+    }
+
+    private func editRecording(_ item: CaptureItem) {
+        guard item.isVideo else { return }
+        RecordingEditorCoordinator.shared.prepare(masterVideoURL: item.url)
+        openWindow(id: RecordingEditorWindow.id)
+        NSApplication.shared.activate()
     }
 }

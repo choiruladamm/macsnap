@@ -19,12 +19,14 @@ final class RecordingPostStopModel {
 
     @ObservationIgnored private var exportTask: Task<Void, Never>?
     @ObservationIgnored private var thumbnailTask: Task<Void, Never>?
+    @ObservationIgnored private let onOpenEditor: (URL) -> Void
     @ObservationIgnored private let onDismiss: () -> Void
 
     init(
         masterVideoURL: URL,
         eventLog: RecordingEventLog?,
         defaultConfig: RecordingExportConfig = AppPreferences.recordingExportConfig,
+        onOpenEditor: @escaping (URL) -> Void = { RecordingEditorCoordinator.shared.open(masterVideoURL: $0) },
         onDismiss: @escaping () -> Void
     ) {
         self.masterVideoURL = masterVideoURL
@@ -38,6 +40,7 @@ final class RecordingPostStopModel {
         } else {
             self.detectedSegmentCount = 0
         }
+        self.onOpenEditor = onOpenEditor
         self.onDismiss = onDismiss
     }
 
@@ -144,6 +147,14 @@ final class RecordingPostStopModel {
         cancelExport()
         thumbnailTask?.cancel()
         onDismiss()
+    }
+
+    func openInEditor() {
+        let targetURL = masterVideoURL
+        cancelExport()
+        thumbnailTask?.cancel()
+        onDismiss()
+        onOpenEditor(targetURL)
     }
 
     func dismiss() {

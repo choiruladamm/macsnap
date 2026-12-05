@@ -86,13 +86,16 @@ struct RecordingPostStopView: View {
                         Button("Keep Original", action: model.keepOriginal)
                             .keyboardShortcut(.cancelAction)
 
+                        Button("Edit…", systemImage: "slider.horizontal.3", action: model.openInEditor)
+
                         Spacer()
 
                         Button(action: model.startExport) {
-                            Label("Export with Auto-Zoom", systemImage: "sparkles")
+                            Label("Export", systemImage: "sparkles")
                         }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
+                        .help("Export with Auto-Zoom")
                     }
                 }
 
