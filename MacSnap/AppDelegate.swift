@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         center.delegate = self
         Notifier.registerCategories(on: center)
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        Hotkeys.register()
     }
 
     /// Handles `macsnap://<command>` URLs, e.g. `open macsnap://capture-area`.
