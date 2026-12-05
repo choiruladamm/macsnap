@@ -15,7 +15,7 @@ final class LibraryStore {
     @ObservationIgnored private let barcodeCache = BarcodeCache.shared
 
     private struct TrashUndoBatch {
-        let id = UUID()
+        let id: UUID
         let captures: [TrashedCapture]
     }
 
@@ -487,6 +487,12 @@ final class LibraryStore {
         guard !targetItems.isEmpty else { return }
         let folder = folderURL
         let nextSelectionID = adjacentSelectionID(afterRemoving: Set(targetItems.map(\.id)))
+        // Register synchronously so a redo-time trash lands on the undo stack (and vice versa).
+        let batchID = UUID()
+        undoManager?.registerUndo(withTarget: self) { target in
+            target.restoreTrashBatch(id: batchID, redoItems: targetItems, undoManager: undoManager)
+        }
+        undoManager?.setActionName("Move to Trash")
 
         enqueueFileOperation { [weak self] in
             let (trashed, errors) = await LibraryFileOperations.trash(targetItems)
@@ -507,15 +513,8 @@ final class LibraryStore {
                     self.setSelection([nextSelectionID], primary: nextSelectionID, anchor: nextSelectionID)
                 }
 
-                let batch = TrashUndoBatch(captures: trashed)
-                self.trashUndoStack.append(batch)
+                self.trashUndoStack.append(TrashUndoBatch(id: batchID, captures: trashed))
                 self.trashUndoCount = self.trashUndoStack.count
-
-                let batchID = batch.id
-                undoManager?.registerUndo(withTarget: self) { target in
-                    target.restoreTrashBatch(id: batchID, undoManager: undoManager)
-                }
-                undoManager?.setActionName("Move to Trash")
 
                 self.lastReloadFinishedAt = .now
                 RecentCapturesStore.shared.scheduleRefresh()
@@ -529,7 +528,7 @@ final class LibraryStore {
 
     func undoLastTrash(undoManager: UndoManager? = nil) {
         guard let latest = trashUndoStack.last else { return }
-        restoreTrashBatch(id: latest.id, undoManager: undoManager)
+        restoreTrashBatch(id: latest.id, redoItems: latest.captures.map(\.item), undoManager: undoManager)
     }
 
     func clearUndoHistory(undoManager: UndoManager? = nil) {
@@ -548,15 +547,20 @@ final class LibraryStore {
         isErrorPresented = true
     }
 
-    private func restoreTrashBatch(id batchID: UUID, undoManager: UndoManager?) {
-        guard let index = trashUndoStack.lastIndex(where: { $0.id == batchID }) else { return }
-        let batch = trashUndoStack.remove(at: index)
-        trashUndoCount = trashUndoStack.count
+    private func restoreTrashBatch(id batchID: UUID, redoItems: [CaptureItem], undoManager: UndoManager?) {
+        undoManager?.registerUndo(withTarget: self) { target in
+            target.trash(redoItems, undoManager: undoManager)
+        }
+        undoManager?.setActionName("Move to Trash")
         let folder = folderURL
 
         enqueueFileOperation { [weak self] in
+            // Look the batch up after the queued trash finishes, so a fast ⌘Z doesn't miss it.
+            guard let self, let index = self.trashUndoStack.lastIndex(where: { $0.id == batchID }) else { return }
+            let batch = self.trashUndoStack.remove(at: index)
+            self.trashUndoCount = self.trashUndoStack.count
             let (restored, errors) = await LibraryFileOperations.restore(batch.captures)
-            guard let self, self.folderURL == folder else { return }
+            guard self.folderURL == folder else { return }
 
             if !restored.isEmpty {
                 let existingIDs = Set(self.items.map(\.id))
@@ -581,12 +585,6 @@ final class LibraryStore {
                     let firstVisible = self.filteredItems.first { restoredVisibleIDs.contains($0.id) }?.id
                     self.setSelection(restoredVisibleIDs, primary: firstVisible, anchor: firstVisible)
                 }
-
-                let redoItems = restored.map(\.item)
-                undoManager?.registerUndo(withTarget: self) { target in
-                    target.trash(redoItems, undoManager: undoManager)
-                }
-                undoManager?.setActionName("Move to Trash")
 
                 self.lastReloadFinishedAt = .now
                 RecentCapturesStore.shared.scheduleRefresh()
