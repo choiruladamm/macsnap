@@ -7,10 +7,11 @@ import Observation
 final class LibraryStore {
     private static let reloadCoalesceInterval: Duration = .milliseconds(300)
     private nonisolated static let maxConcurrentBarcodeScans = 4
+    private nonisolated static let barcodeFlushBatchSize = 8
 
     private let folderURL: URL
     let thumbnailCache = ThumbnailCache()
-    @ObservationIgnored private let barcodeCache = BarcodeCache()
+    @ObservationIgnored private let barcodeCache = BarcodeCache.shared
 
     private(set) var items: [CaptureItem] = []
     private(set) var filteredItems: [CaptureItem] = []
@@ -22,6 +23,7 @@ final class LibraryStore {
 
     @ObservationIgnored private var activeReloadTask: Task<Void, Never>?
     @ObservationIgnored private var barcodeScanTask: Task<Void, Never>?
+    @ObservationIgnored private var barcodeScanKeys: Set<String> = []
     @ObservationIgnored private var lastReloadFinishedAt: ContinuousClock.Instant?
 
     var selectedItemID: URL?
@@ -53,10 +55,6 @@ final class LibraryStore {
 
     init(folderURL: URL = SaveFolder.url) {
         self.folderURL = folderURL
-    }
-
-    func count(for filter: LibraryFilter) -> Int {
-        countsByFilter[filter] ?? 0
     }
 
     func isPinned(_ item: CaptureItem) -> Bool {
@@ -99,6 +97,7 @@ final class LibraryStore {
     func cancelBackgroundWork() {
         barcodeScanTask?.cancel()
         barcodeScanTask = nil
+        barcodeScanKeys = []
     }
 
     func select(_ item: CaptureItem) {
@@ -190,7 +189,12 @@ final class LibraryStore {
     }
 
     private func startBarcodeEnrichment(for pendingItems: [CaptureItem]) {
+        let pendingKeys = Set(pendingItems.map(\.cacheKey))
+        // A reload with the same unscanned files keeps the running scan instead of restarting it.
+        if barcodeScanTask != nil, pendingKeys == barcodeScanKeys { return }
+
         barcodeScanTask?.cancel()
+        barcodeScanKeys = pendingKeys
         guard !pendingItems.isEmpty else {
             barcodeScanTask = nil
             return
@@ -198,7 +202,6 @@ final class LibraryStore {
 
         barcodeScanTask = Task { @concurrent [weak self] in
             var results: [String: DetectedBarcode?] = [:]
-            results.reserveCapacity(pendingItems.count)
 
             await withTaskGroup(of: (String, DetectedBarcode?).self) { group in
                 var iterator = pendingItems.makeIterator()
@@ -216,6 +219,12 @@ final class LibraryStore {
                         return
                     }
                     results[cacheKey] = detected
+                    // Flush in batches so a later cancel keeps the work already done.
+                    if results.count >= Self.barcodeFlushBatchSize {
+                        let batch = results
+                        results.removeAll(keepingCapacity: true)
+                        await MainActor.run { self?.applyBarcodeResults(batch) }
+                    }
                     if let nextItem = iterator.next() {
                         group.addTask {
                             let detected = try? await BarcodeReader.detect(inImageAt: nextItem.url)
@@ -229,6 +238,8 @@ final class LibraryStore {
             let finalResults = results
             await MainActor.run {
                 self?.applyBarcodeResults(finalResults)
+                self?.barcodeScanTask = nil
+                self?.barcodeScanKeys = []
             }
         }
     }

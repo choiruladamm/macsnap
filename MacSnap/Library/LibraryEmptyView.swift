@@ -12,7 +12,7 @@ struct LibraryEmptyView: View {
             ContentUnavailableView(
                 "No Captures Yet",
                 systemImage: "photo.on.rectangle.angled",
-                description: Text("Press \(captureAreaShortcutHint) to capture an area, or pick an action from the MacSnap menu bar.")
+                description: Text(emptyLibraryHint)
             )
         } else if isSearching {
             ContentUnavailableView.search
@@ -25,7 +25,10 @@ struct LibraryEmptyView: View {
         }
     }
 
-    private var captureAreaShortcutHint: String {
-        KeyboardShortcuts.getShortcut(for: .captureArea)?.description ?? "⌥⇧1"
+    private var emptyLibraryHint: String {
+        guard let shortcut = KeyboardShortcuts.getShortcut(for: .captureArea) else {
+            return "Pick an action from the MacSnap menu bar."
+        }
+        return "Press \(shortcut.description) to capture an area, or pick an action from the MacSnap menu bar."
     }
 }

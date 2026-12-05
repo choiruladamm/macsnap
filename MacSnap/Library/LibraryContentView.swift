@@ -9,6 +9,7 @@ struct LibraryContentView: View {
 
     @State private var gridWidth = 0.0
     @FocusState private var isContentFocused: Bool
+    @State private var didSetInitialFocus = false
 
     private var columns: [GridItem] {
         [
@@ -88,7 +89,10 @@ struct LibraryContentView: View {
                     .focused($isContentFocused)
                     .focusEffectDisabled()
                     .onAppear {
-                        // Content rebuilds when results return mid-search; never steal focus from the search field.
+                        // Focus the grid only on first appearance; later rebuilds (search results returning
+                        // or clearing) must not steal focus from the search field.
+                        guard !didSetInitialFocus else { return }
+                        didSetInitialFocus = true
                         if store.searchText.isEmpty {
                             isContentFocused = true
                         }
