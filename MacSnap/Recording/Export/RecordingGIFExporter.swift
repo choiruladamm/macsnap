@@ -14,6 +14,31 @@ import VideoToolbox
 /// so exported GIFs match the live editor preview and MP4 export (zoom segments, cursor redraw,
 /// frame styling, and trim range) while never mutating the raw master recording or `.events.json`.
 nonisolated enum RecordingGIFExporter {
+    /// Quantizes ideal GIF frame delays onto the GIF89a 1/100 s (centisecond) grid while
+    /// accumulating rounding error so total playback time stays accurate across any frame rate.
+    nonisolated struct FrameDelayAccumulator: Sendable {
+        let idealDelaySeconds: Double
+        private var accumulatedIdealCentiseconds = 0.0
+        private var emittedCentiseconds = 0
+
+        init(frameRate: Int) {
+            let clampedFPS = max(1, frameRate)
+            self.idealDelaySeconds = 1.0 / Double(clampedFPS)
+        }
+
+        mutating func nextDelaySeconds() -> Double {
+            accumulatedIdealCentiseconds += idealDelaySeconds * 100.0
+            let targetTotal = Int(accumulatedIdealCentiseconds.rounded())
+            let stepCentiseconds = max(1, targetTotal - emittedCentiseconds)
+            emittedCentiseconds += stepCentiseconds
+            return Double(stepCentiseconds) / 100.0
+        }
+
+        var totalEmittedSeconds: Double {
+            Double(emittedCentiseconds) / 100.0
+        }
+    }
+
     @concurrent
     static func export(
         masterVideoURL: URL,
@@ -23,6 +48,8 @@ nonisolated enum RecordingGIFExporter {
         outputURL: URL? = nil,
         renderConfig: RecordingExportConfig = .default,
         gifConfig: RecordingGIFExportConfig = .default,
+        allowExportWithoutEventLog: Bool = false,
+        fileMover: RecordingExporter.FileMover = .live,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> RecordingExportResult {
         try Task.checkCancellation()
@@ -34,11 +61,19 @@ nonisolated enum RecordingGIFExporter {
 
         let resolvedEventLogURL = eventLogURL ?? RecordingFileNaming.eventsSidecarURL(for: masterVideoURL)
         let eventLog: RecordingEventLog?
-        if fm.fileExists(atPath: resolvedEventLogURL.path(percentEncoded: false)),
-           let data = try? Data(contentsOf: resolvedEventLogURL) {
-            eventLog = try? RecordingEventLog.decodeJSON(data)
-        } else {
+        let exportWarning: String?
+        do {
+            switch try RecordingExporter.loadEventLog(at: resolvedEventLogURL) {
+            case let .loaded(log):
+                eventLog = log
+                exportWarning = nil
+            case .missing:
+                eventLog = nil
+                exportWarning = RecordingExporter.missingEventLogWarning
+            }
+        } catch let error as RecordingExportError where allowExportWithoutEventLog && error.isEventLogError {
             eventLog = nil
+            exportWarning = RecordingExporter.unreadableEventLogFallbackWarning
         }
 
         let asset = AVURLAsset(url: masterVideoURL)
@@ -50,6 +85,13 @@ nonisolated enum RecordingGIFExporter {
         let clipDuration = activeTrim.duration
         guard clipDuration > 0 else {
             throw RecordingExportError.exportFailed("Trimmed duration is empty.")
+        }
+
+        if gifConfig.exceedsDurationCap(forDuration: clipDuration) {
+            throw RecordingExportError.gifDurationExceedsLimit(
+                duration: clipDuration,
+                maxDuration: gifConfig.effectiveMaxDurationSeconds
+            )
         }
 
         let fps = gifConfig.clampedFrameRate
@@ -72,6 +114,9 @@ nonisolated enum RecordingGIFExporter {
             duration: videoInfo.duration,
             renderPlan: renderPlan
         )
+        // Drive the compositor at target GIF fps so it never renders skipped 60 fps source frames.
+        videoComposition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        videoComposition.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
 
         let reader: AVAssetReader
         do {
@@ -98,10 +143,8 @@ nonisolated enum RecordingGIFExporter {
         }
         reader.add(readerOutput)
 
-        let destinationURL = outputURL ?? RecordingFileNaming.gifExportURL(for: masterVideoURL)
-        let tempURL = destinationURL
-            .deletingLastPathComponent()
-            .appending(path: ".macsnap-gif-\(UUID().uuidString).gif")
+        let destinationFolder = (outputURL ?? masterVideoURL).deletingLastPathComponent()
+        let tempURL = destinationFolder.appending(path: ".macsnap-gif-\(UUID().uuidString).gif")
         try? fm.removeItem(at: tempURL)
 
         guard let gifDestination = CGImageDestinationCreateWithURL(
@@ -110,6 +153,7 @@ nonisolated enum RecordingGIFExporter {
             0,
             nil
         ) else {
+            try? fm.removeItem(at: tempURL)
             throw RecordingExportError.exportFailed("Could not create GIF file destination.")
         }
 
@@ -119,13 +163,6 @@ nonisolated enum RecordingGIFExporter {
             ],
         ]
         CGImageDestinationSetProperties(gifDestination, fileProperties as CFDictionary)
-
-        let frameProperties: [CFString: Any] = [
-            kCGImagePropertyGIFDictionary: [
-                kCGImagePropertyGIFDelayTime: frameDelay,
-                kCGImagePropertyGIFUnclampedDelayTime: frameDelay,
-            ],
-        ]
 
         guard reader.startReading() else {
             try? fm.removeItem(at: tempURL)
@@ -138,6 +175,7 @@ nonisolated enum RecordingGIFExporter {
 
         var writtenFrames = 0
         var nextAllowedPTS = activeTrim.startTime - 0.0005
+        var delayAccumulator = FrameDelayAccumulator(frameRate: fps)
         let fallbackCIContext = CIContext(options: [.cacheIntermediates: false])
 
         while writtenFrames < maxFrames {
@@ -166,6 +204,13 @@ nonisolated enum RecordingGIFExporter {
                     return .skipped
                 }
 
+                let quantizedDelay = delayAccumulator.nextDelaySeconds()
+                let frameProperties: [CFString: Any] = [
+                    kCGImagePropertyGIFDictionary: [
+                        kCGImagePropertyGIFDelayTime: quantizedDelay,
+                        kCGImagePropertyGIFUnclampedDelayTime: quantizedDelay,
+                    ],
+                ]
                 CGImageDestinationAddImage(gifDestination, cgImage, frameProperties as CFDictionary)
                 return .written(ptsSeconds: ptsSeconds)
             }
@@ -217,20 +262,24 @@ nonisolated enum RecordingGIFExporter {
             throw RecordingExportError.cancelled
         }
 
-        let finalURL = outputURL ?? RecordingFileNaming.gifExportURL(for: masterVideoURL)
-        if outputURL != nil {
-            try? fm.removeItem(at: finalURL)
-        }
-        try fm.moveItem(at: tempURL, to: finalURL)
+        let finalURL = try RecordingExporter.finalizeExportFile(
+            tempURL: tempURL,
+            explicitOutputURL: outputURL,
+            moveItem: fileMover.moveItem,
+            nextCandidateURL: { isTaken in
+                RecordingFileNaming.gifExportURL(for: masterVideoURL, fileExists: isTaken)
+            }
+        )
 
         onProgress?(1.0)
 
         return RecordingExportResult(
             outputURL: finalURL,
             outputSize: outputSize,
-            duration: clipDuration,
+            duration: delayAccumulator.totalEmittedSeconds,
             segmentCount: renderPlan.segments.count,
-            frameCount: writtenFrames
+            frameCount: writtenFrames,
+            warning: exportWarning
         )
     }
 

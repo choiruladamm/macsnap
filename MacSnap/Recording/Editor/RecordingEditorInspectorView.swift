@@ -15,7 +15,10 @@ struct RecordingEditorInspectorView: View {
     @State private var paddingDraft = 0.06
     @State private var cornerRadiusDraft = 18.0
     @State private var shadowRadiusDraft = 24.0
-    @State private var isSyncingFromModel = false
+    @State private var isDraggingZoom = false
+    @State private var isDraggingPadding = false
+    @State private var isDraggingCornerRadius = false
+    @State private var isDraggingShadow = false
 
     private let backgroundColumns = [GridItem(.adaptive(minimum: 32, maximum: 40), spacing: 8)]
 
@@ -41,23 +44,23 @@ struct RecordingEditorInspectorView: View {
         .onChange(of: model.project) { syncDraftsFromModel() }
         .onChange(of: model.selectedSegmentID) { syncDraftsFromModel() }
         .onChange(of: autoZoomDraft) { _, newValue in
-            guard !isSyncingFromModel else { return }
+            guard newValue != model.project.autoZoomEnabled else { return }
             model.setAutoZoomEnabled(newValue, undoManager: undoManager)
         }
         .onChange(of: cursorSizeDraft) { _, newValue in
-            guard !isSyncingFromModel else { return }
+            guard newValue != model.project.cursorStyle.size else { return }
             model.setCursorSize(newValue, undoManager: undoManager)
         }
         .onChange(of: clickHighlightDraft) { _, newValue in
-            guard !isSyncingFromModel else { return }
+            guard newValue != model.project.cursorStyle.showClickHighlight else { return }
             model.setClickHighlight(newValue, undoManager: undoManager)
         }
         .onChange(of: hideIdleCursorDraft) { _, newValue in
-            guard !isSyncingFromModel else { return }
+            guard newValue != model.project.cursorStyle.hideWhenIdle else { return }
             model.setHideIdleCursor(newValue, undoManager: undoManager)
         }
         .onChange(of: frameEnabledDraft) { _, newValue in
-            guard !isSyncingFromModel else { return }
+            guard newValue != model.project.frameStyle.isEnabled else { return }
             model.setFrameStyleEnabled(newValue, undoManager: undoManager)
         }
     }
@@ -88,16 +91,22 @@ struct RecordingEditorInspectorView: View {
                     ) {
                         Text("Zoom Level")
                     } onEditingChanged: { isEditing in
+                        isDraggingZoom = isEditing
                         if isEditing {
                             model.beginInteractiveEdit()
                         } else {
+                            model.setSegmentZoomLevel(zoomLevelDraft, for: segment.id, undoManager: undoManager, isInteractive: true)
                             model.commitInteractiveEdit(actionName: "Change Zoom Level", undoManager: undoManager)
                         }
                     }
                     .labelsHidden()
                     .onChange(of: zoomLevelDraft) { _, newValue in
-                        guard !isSyncingFromModel else { return }
-                        model.setSegmentZoomLevel(newValue, for: segment.id, undoManager: undoManager, isInteractive: true)
+                        guard abs(newValue - segment.zoomLevel) > 1e-9 else { return }
+                        if isDraggingZoom {
+                            model.setSegmentZoomLevel(newValue, for: segment.id, undoManager: undoManager, isInteractive: true)
+                        } else {
+                            model.setSegmentZoomLevel(newValue, for: segment.id, undoManager: undoManager, isInteractive: false)
+                        }
                     }
 
                     HStack {
@@ -217,34 +226,40 @@ struct RecordingEditorInspectorView: View {
                     title: "Padding",
                     valueText: paddingDraft.formatted(.percent.precision(.fractionLength(0))),
                     value: $paddingDraft,
+                    modelValue: model.project.frameStyle.paddingFraction,
+                    isDragging: $isDraggingPadding,
                     range: 0.0...0.20,
                     step: 0.01,
-                    actionName: "Adjust Padding"
-                ) { next in
-                    model.previewFramePadding(next)
-                }
+                    actionName: "Adjust Padding",
+                    onPreviewChange: { model.previewFramePadding($0) },
+                    onDiscreteChange: { model.setFramePadding($0, undoManager: undoManager) }
+                )
 
                 sliderRow(
                     title: "Corner Radius",
                     valueText: "\(Int(cornerRadiusDraft.rounded())) pt",
                     value: $cornerRadiusDraft,
+                    modelValue: model.project.frameStyle.cornerRadius,
+                    isDragging: $isDraggingCornerRadius,
                     range: 0.0...36.0,
                     step: 1.0,
-                    actionName: "Adjust Corner Radius"
-                ) { next in
-                    model.previewFrameCornerRadius(next)
-                }
+                    actionName: "Adjust Corner Radius",
+                    onPreviewChange: { model.previewFrameCornerRadius($0) },
+                    onDiscreteChange: { model.setFrameCornerRadius($0, undoManager: undoManager) }
+                )
 
                 sliderRow(
                     title: "Shadow",
                     valueText: "\(Int(shadowRadiusDraft.rounded())) pt",
                     value: $shadowRadiusDraft,
+                    modelValue: model.project.frameStyle.shadowRadius,
+                    isDragging: $isDraggingShadow,
                     range: 0.0...40.0,
                     step: 1.0,
-                    actionName: "Adjust Shadow"
-                ) { next in
-                    model.previewFrameShadowRadius(next)
-                }
+                    actionName: "Adjust Shadow",
+                    onPreviewChange: { model.previewFrameShadowRadius($0) },
+                    onDiscreteChange: { model.setFrameShadowRadius($0, undoManager: undoManager) }
+                )
             }
         }
     }
@@ -293,10 +308,13 @@ struct RecordingEditorInspectorView: View {
         title: String,
         valueText: String,
         value: Binding<Double>,
+        modelValue: Double,
+        isDragging: Binding<Bool>,
         range: ClosedRange<Double>,
         step: Double,
         actionName: String,
-        onPreviewChange: @escaping (Double) -> Void
+        onPreviewChange: @escaping (Double) -> Void,
+        onDiscreteChange: @escaping (Double) -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -312,17 +330,23 @@ struct RecordingEditorInspectorView: View {
             Slider(value: value, in: range, step: step) {
                 Text(title)
             } onEditingChanged: { isEditing in
+                isDragging.wrappedValue = isEditing
                 if isEditing {
                     model.beginInteractiveEdit()
                 } else {
+                    onPreviewChange(value.wrappedValue)
                     model.commitInteractiveEdit(actionName: actionName, undoManager: undoManager)
                 }
             }
             .labelsHidden()
             .controlSize(.small)
             .onChange(of: value.wrappedValue) { _, next in
-                guard !isSyncingFromModel else { return }
-                onPreviewChange(next)
+                guard abs(next - modelValue) > 1e-9 else { return }
+                if isDragging.wrappedValue {
+                    onPreviewChange(next)
+                } else {
+                    onDiscreteChange(next)
+                }
             }
         }
     }
@@ -366,10 +390,7 @@ struct RecordingEditorInspectorView: View {
     }
 
     private func syncDraftsFromModel() {
-        isSyncingFromModel = true
-        defer { isSyncingFromModel = false }
-
-        if let segment = model.selectedSegment {
+        if let segment = model.selectedSegment, !isDraggingZoom {
             zoomLevelDraft = segment.zoomLevel
         }
         autoZoomDraft = model.project.autoZoomEnabled
@@ -377,8 +398,14 @@ struct RecordingEditorInspectorView: View {
         clickHighlightDraft = model.project.cursorStyle.showClickHighlight
         hideIdleCursorDraft = model.project.cursorStyle.hideWhenIdle
         frameEnabledDraft = model.project.frameStyle.isEnabled
-        paddingDraft = model.project.frameStyle.paddingFraction
-        cornerRadiusDraft = model.project.frameStyle.cornerRadius
-        shadowRadiusDraft = model.project.frameStyle.shadowRadius
+        if !isDraggingPadding {
+            paddingDraft = model.project.frameStyle.paddingFraction
+        }
+        if !isDraggingCornerRadius {
+            cornerRadiusDraft = model.project.frameStyle.cornerRadius
+        }
+        if !isDraggingShadow {
+            shadowRadiusDraft = model.project.frameStyle.shadowRadius
+        }
     }
 }

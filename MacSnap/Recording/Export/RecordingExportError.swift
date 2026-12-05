@@ -5,6 +5,7 @@ nonisolated enum RecordingExportError: LocalizedError, Equatable, Sendable {
     case masterFileMissing(URL)
     case eventLogUnreadable(URL, reason: String)
     case eventLogUnsupportedSchemaVersion(found: Int, maxSupported: Int)
+    case gifDurationExceedsLimit(duration: Double, maxDuration: Double)
     case exportSessionCreationFailed(String)
     case exportFailed(String)
     case cancelled
@@ -13,7 +14,7 @@ nonisolated enum RecordingExportError: LocalizedError, Equatable, Sendable {
         switch self {
         case .eventLogUnreadable, .eventLogUnsupportedSchemaVersion:
             true
-        case .masterFileMissing, .exportSessionCreationFailed, .exportFailed, .cancelled:
+        case .masterFileMissing, .gifDurationExceedsLimit, .exportSessionCreationFailed, .exportFailed, .cancelled:
             false
         }
     }
@@ -26,6 +27,8 @@ nonisolated enum RecordingExportError: LocalizedError, Equatable, Sendable {
             "Cursor and zoom data couldn’t be read (\(reason))."
         case let .eventLogUnsupportedSchemaVersion(found, maxSupported):
             "Cursor and zoom data uses a newer format (v\(found); this version of MacSnap supports up to v\(maxSupported))."
+        case let .gifDurationExceedsLimit(duration, maxDuration):
+            "GIF export is limited to \(Int(maxDuration.rounded(.down))) seconds at this frame rate (trimmed clip is \(Int(duration.rounded(.up))) seconds). Trim the clip shorter or lower the frame rate."
         case let .exportSessionCreationFailed(preset):
             "Could not initialize video exporter (\(preset))."
         case let .exportFailed(message):

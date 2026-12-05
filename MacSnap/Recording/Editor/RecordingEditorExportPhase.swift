@@ -5,6 +5,7 @@ enum RecordingEditorExportPhase: Equatable {
     case idle
     case exporting(progress: Double, format: RecordingExportFormat)
     case completed(RecordingExportResult, format: RecordingExportFormat)
+    case eventLogError(String)
     case failed(String)
 
     var isExporting: Bool {

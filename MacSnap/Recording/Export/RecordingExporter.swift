@@ -173,9 +173,11 @@ nonisolated enum RecordingExporter {
 
         let finalURL = try finalizeExportFile(
             tempURL: tempURL,
-            masterVideoURL: masterVideoURL,
             explicitOutputURL: outputURL,
-            moveItem: fileMover.moveItem
+            moveItem: fileMover.moveItem,
+            nextCandidateURL: { isTaken in
+                RecordingFileNaming.zoomedExportURL(for: masterVideoURL, fileExists: isTaken)
+            }
         )
 
         onProgress?(1.0)
@@ -189,11 +191,11 @@ nonisolated enum RecordingExporter {
         )
     }
 
-    private static func finalizeExportFile(
+    static func finalizeExportFile(
         tempURL: URL,
-        masterVideoURL: URL,
         explicitOutputURL: URL?,
-        moveItem: @Sendable (URL, URL) throws -> Void
+        moveItem: @Sendable (URL, URL) throws -> Void,
+        nextCandidateURL: ((URL) -> Bool) -> URL
     ) throws -> URL {
         let fm = FileManager.default
 
@@ -217,7 +219,7 @@ nonisolated enum RecordingExporter {
         var lastError: Error?
 
         for _ in 0..<maxAttempts {
-            let candidate = RecordingFileNaming.zoomedExportURL(for: masterVideoURL) { url in
+            let candidate = nextCandidateURL { url in
                 let path = url.path(percentEncoded: false)
                 return attemptedPaths.contains(path) || fm.fileExists(atPath: path)
             }
@@ -236,7 +238,7 @@ nonisolated enum RecordingExporter {
 
         try? fm.removeItem(at: tempURL)
         throw RecordingExportError.exportFailed(
-            lastError?.localizedDescription ?? "Could not save exported video."
+            lastError?.localizedDescription ?? "Could not save exported file."
         )
     }
 

@@ -50,6 +50,7 @@ nonisolated enum RecordingAudioWaveformGenerator {
         let samplesPerBucket = max(1, estimatedTotalSamples / bucketCount)
 
         var peaks = [Float](repeating: 0.0, count: bucketCount)
+        var sampleScratch: [Float] = []
         var sampleIndex = 0
 
         while reader.status == .reading {
@@ -66,24 +67,14 @@ nonisolated enum RecordingAudioWaveformGenerator {
                     return false
                 }
 
-                var totalLength = 0
-                var dataPointer: UnsafeMutablePointer<Int8>?
-                let status = CMBlockBufferGetDataPointer(
-                    blockBuffer,
-                    atOffset: 0,
-                    lengthAtOffsetOut: nil,
-                    totalLengthOut: &totalLength,
-                    dataPointerOut: &dataPointer
-                )
-                guard status == kCMBlockBufferNoErr, let dataPointer, totalLength >= MemoryLayout<Float>.stride else {
+                let floatCount = copyFloatSamples(from: blockBuffer, into: &sampleScratch)
+                guard floatCount > 0 else {
                     return false
                 }
 
-                let floatCount = totalLength / MemoryLayout<Float>.stride
-                let floatPointer = UnsafeRawPointer(dataPointer).assumingMemoryBound(to: Float.self)
                 for i in 0..<floatCount {
                     let bucket = min(bucketCount - 1, sampleIndex / samplesPerBucket)
-                    let magnitude = abs(floatPointer[i])
+                    let magnitude = abs(sampleScratch[i])
                     if magnitude.isFinite, magnitude > peaks[bucket] {
                         peaks[bucket] = magnitude
                     }
@@ -106,5 +97,30 @@ nonisolated enum RecordingAudioWaveformGenerator {
 
         let normalizer = max(maxPeak, 0.05)
         return peaks.map { min(max($0 / normalizer, 0.03), 1.0) }
+    }
+
+    /// Copies Float32 PCM samples from any contiguous or non-contiguous `CMBlockBuffer` into `scratch`.
+    static func copyFloatSamples(from blockBuffer: CMBlockBuffer, into scratch: inout [Float]) -> Int {
+        let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+        let floatCount = byteLength / MemoryLayout<Float>.stride
+        guard floatCount > 0 else { return 0 }
+
+        if scratch.count < floatCount {
+            scratch = [Float](repeating: 0.0, count: floatCount)
+        }
+
+        let copyByteCount = floatCount * MemoryLayout<Float>.stride
+        let status = scratch.withUnsafeMutableBytes { rawBuffer -> OSStatus in
+            guard let baseAddress = rawBuffer.baseAddress else {
+                return kCMBlockBufferBadPointerParameterErr
+            }
+            return CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: copyByteCount,
+                destination: baseAddress
+            )
+        }
+        return status == kCMBlockBufferNoErr ? floatCount : 0
     }
 }

@@ -19,6 +19,8 @@ struct RecordingEditorWorkspaceView: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 12) {
+                warningBanners
+
                 RecordingPreviewStageView(model: model, snapshotImage: previewSnapshotImage)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -40,7 +42,10 @@ struct RecordingEditorWorkspaceView: View {
         .focusEffectDisabled()
         .onAppear {
             isWorkspaceFocused = true
-            model.syncUndoState(from: undoManager)
+            model.observeUndoManager(undoManager)
+        }
+        .onChange(of: undoManager) { _, nextUndoManager in
+            model.observeUndoManager(nextUndoManager)
         }
         .onKeyPress(.space, phases: .down) { _ in
             model.togglePlayPause()
@@ -118,6 +123,67 @@ struct RecordingEditorWorkspaceView: View {
             }
         } message: {
             Text(model.saveErrorMessage ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private var warningBanners: some View {
+        if let projectError = model.projectFileErrorMessage {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Saved edits couldn’t be loaded — autosave is paused to keep the original file intact.")
+                        .font(.callout.weight(.medium))
+                    Text(projectError)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 8)
+
+                Button("Start Fresh") {
+                    model.startFreshProject()
+                }
+                .controlSize(.small)
+                .help("Back up the unreadable project file to .bak and resume saving")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.orange.opacity(0.12), in: .rect(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(.orange.opacity(0.35), lineWidth: 1)
+            }
+        }
+
+        if let eventLogError = model.eventLogErrorMessage {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cursor and zoom data couldn’t be read.")
+                        .font(.callout.weight(.medium))
+                    Text("\(eventLogError) Preview won’t show cursor redraw or auto-zoom.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.orange.opacity(0.12), in: .rect(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(.orange.opacity(0.35), lineWidth: 1)
+            }
         }
     }
 

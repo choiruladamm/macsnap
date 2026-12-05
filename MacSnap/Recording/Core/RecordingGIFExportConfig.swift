@@ -48,6 +48,17 @@ nonisolated struct RecordingGIFExportConfig: Codable, Equatable, Sendable {
         return CGSize(width: evenW, height: evenH)
     }
 
+    /// Maximum clip duration supported for this configuration, bounded by both
+    /// `maxDurationSeconds` and `maxFrameCount / clampedFrameRate`.
+    var effectiveMaxDurationSeconds: Double {
+        min(Self.maxDurationSeconds, Double(Self.maxFrameCount) / Double(clampedFrameRate))
+    }
+
+    /// Returns `true` when `duration` exceeds the maximum GIF export duration for this frame rate.
+    func exceedsDurationCap(forDuration duration: Double) -> Bool {
+        duration.isFinite && duration > effectiveMaxDurationSeconds + 1e-6
+    }
+
     /// Estimates the number of frames produced for a trimmed clip duration, bounded by `maxFrameCount`.
     func estimatedFrameCount(forDuration duration: Double) -> Int {
         guard duration.isFinite, duration > 0 else { return 0 }

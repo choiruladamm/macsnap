@@ -11,8 +11,47 @@ final class RecordingEditorCoordinator {
     private(set) var openRequestID = UUID()
 
     @ObservationIgnored private var windowOpener: (() -> Void)?
+    @ObservationIgnored private var libraryObserverTokens: [any NSObjectProtocol] = []
 
-    private init() {}
+    private init() {
+        startObservingLibraryChanges()
+    }
+
+    private func startObservingLibraryChanges() {
+        let center = NotificationCenter.default
+        let renameToken = center.addObserver(
+            forName: LibraryFileOperations.didRenameCaptureNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let oldURL = notification.userInfo?[LibraryFileOperations.oldURLUserInfoKey] as? URL
+            let newURL = notification.userInfo?[LibraryFileOperations.newURLUserInfoKey] as? URL
+            MainActor.assumeIsolated {
+                guard let self, let oldURL, let newURL,
+                      self.activeMasterVideoURL?.standardizedFileURL == oldURL.standardizedFileURL else {
+                    return
+                }
+                self.activeMasterVideoURL = newURL
+            }
+        }
+        let trashToken = center.addObserver(
+            forName: LibraryFileOperations.didTrashCapturesNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let trashedURLs = notification.userInfo?[LibraryFileOperations.trashedURLsUserInfoKey] as? [URL]
+            MainActor.assumeIsolated {
+                guard let self, let trashedURLs,
+                      let active = self.activeMasterVideoURL?.standardizedFileURL else {
+                    return
+                }
+                if trashedURLs.contains(where: { $0.standardizedFileURL == active }) {
+                    self.activeMasterVideoURL = nil
+                }
+            }
+        }
+        libraryObserverTokens = [renameToken, trashToken]
+    }
 
     func registerWindowOpener(_ opener: @escaping () -> Void) {
         windowOpener = opener

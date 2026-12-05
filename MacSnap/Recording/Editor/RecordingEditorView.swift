@@ -7,6 +7,8 @@ struct RecordingEditorView: View {
 
     @State private var model: RecordingEditorModel?
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.undoManager) private var undoManager
 
     init(coordinator: RecordingEditorCoordinator = .shared) {
         self.coordinator = coordinator
@@ -53,14 +55,19 @@ struct RecordingEditorView: View {
             await loadActiveRecording()
         }
         .onDisappear {
-            model?.tearDown()
-            model = nil
+            tearDownCurrentModel()
         }
     }
 
-    private func loadActiveRecording() async {
-        model?.tearDown()
+    private func tearDownCurrentModel() {
+        guard let existing = model else { return }
+        undoManager?.removeAllActions(withTarget: existing)
+        existing.tearDown(undoManager: undoManager)
         model = nil
+    }
+
+    private func loadActiveRecording() async {
+        tearDownCurrentModel()
 
         let targetURL = coordinator.activeMasterVideoURL
             ?? RecordingEditorCoordinator.latestRecordingURL(in: SaveFolder.resolveURL())
@@ -68,7 +75,11 @@ struct RecordingEditorView: View {
 
         let nextModel = RecordingEditorModel(
             masterVideoURL: targetURL,
-            defaultConfig: AppPreferences.recordingExportConfig
+            defaultConfig: AppPreferences.recordingExportConfig,
+            onRequestClose: {
+                tearDownCurrentModel()
+                dismissWindow(id: RecordingEditorWindow.id)
+            }
         ) { result, format in
             if format == .mp4 {
                 NotificationCenter.default.post(
@@ -83,7 +94,9 @@ struct RecordingEditorView: View {
                 )
             }
         }
+        nextModel.syncUndoState(from: undoManager)
         self.model = nextModel
         await nextModel.load()
+        nextModel.syncUndoState(from: undoManager)
     }
 }

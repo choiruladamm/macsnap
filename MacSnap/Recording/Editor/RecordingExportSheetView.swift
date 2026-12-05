@@ -36,6 +36,8 @@ struct RecordingExportSheetView: View {
                 exportingContent(progress: progress, format: format)
             case let .completed(result, format):
                 completedContent(result: result, format: format)
+            case let .eventLogError(message):
+                eventLogErrorContent(message: message)
             case let .failed(message):
                 failedContent(message: message)
             }
@@ -81,6 +83,24 @@ struct RecordingExportSheetView: View {
 
             summaryRows
 
+            if let eventLogError = model.eventLogErrorMessage {
+                Label(
+                    "Cursor and zoom data couldn’t be read (\(eventLogError)).",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if model.isEventLogMissing {
+                Label(
+                    "Cursor and zoom data wasn’t found — export will omit cursor redraw and auto-zoom.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack {
                 Text("Original master and event log are never modified.")
                     .font(.caption)
@@ -89,9 +109,12 @@ struct RecordingExportSheetView: View {
                 Button("Cancel", role: .cancel) {
                     dismiss()
                 }
-                Button("Export \(model.exportFormat.shortTitle)", action: model.startExport)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
+                Button("Export \(model.exportFormat.shortTitle)") {
+                    model.startExport()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.isExportBlocked)
             }
         }
     }
@@ -157,7 +180,15 @@ struct RecordingExportSheetView: View {
                 .fixedSize()
             }
 
-            if model.isGIFClipLong {
+            if model.exceedsGIFDurationCap {
+                Label(
+                    "Clip exceeds the \(Int(model.gifMaxDurationSeconds.rounded(.down))) s maximum for GIF export at \(model.project.gifConfig.clampedFrameRate) fps. Trim the clip shorter or lower the frame rate.",
+                    systemImage: "exclamationmark.octagon.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if model.isGIFClipLong {
                 Label(
                     "Long clips produce large GIFs. Trim under 15 s for best file size.",
                     systemImage: "exclamationmark.triangle.fill"
@@ -243,6 +274,13 @@ struct RecordingExportSheetView: View {
                     .foregroundStyle(.green)
             }
 
+            if let warning = result.warning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 8) {
                 Button("Reveal in Finder", systemImage: "folder", action: model.revealExportedResult)
                 Button("Open", systemImage: "play.fill", action: model.openExportedResult)
@@ -250,6 +288,41 @@ struct RecordingExportSheetView: View {
                 Button("Done") {
                     model.resetExportPhase()
                     dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private func eventLogErrorContent(message: String) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Cursor and zoom data couldn’t be read — export without them?")
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("The raw recording does not include a system cursor.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+
+            HStack {
+                Button("Back") {
+                    model.resetExportPhase()
+                }
+                Spacer()
+                Button("Export Without Them") {
+                    model.startExport(allowWithoutEventLog: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -269,8 +342,10 @@ struct RecordingExportSheetView: View {
                     model.resetExportPhase()
                 }
                 Spacer()
-                Button("Try Again", action: model.startExport)
-                    .buttonStyle(.borderedProminent)
+                Button("Try Again") {
+                    model.startExport()
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
     }

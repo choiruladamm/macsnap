@@ -13,13 +13,18 @@ final class RecordingEditorModel {
     private static let autoSaveDebounceDuration: Duration = .milliseconds(350)
     private static let shuttleRates: [Float] = [1.0, 2.0, 4.0]
 
-    let masterVideoURL: URL
-    let eventLogURL: URL
-    let projectFileURL: URL
+    private(set) var masterVideoURL: URL
+    private(set) var eventLogURL: URL
+    private(set) var projectFileURL: URL
 
     let player = AVPlayer()
 
     private(set) var eventLog: RecordingEventLog?
+    private(set) var eventLogErrorMessage: String?
+    private(set) var isEventLogMissing = false
+    private(set) var projectFileErrorMessage: String?
+    private(set) var isSavingDisabled = false
+    private(set) var wasMasterTrashed = false
     private(set) var totalDuration = 0.0
     private(set) var sourceSize = CGSize(width: 1920, height: 1080)
     private(set) var frameRate = 60.0
@@ -58,16 +63,23 @@ final class RecordingEditorModel {
     @ObservationIgnored private var autoSaveTask: Task<Void, Never>?
     @ObservationIgnored private var seekRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var exportTask: Task<Void, Never>?
+    @ObservationIgnored private var exportGeneration: UInt64 = 0
     @ObservationIgnored private var interactiveStartProject: RecordingEditProject?
     @ObservationIgnored private var interactiveStartSelection: UUID?
     @ObservationIgnored private var isApplyingUndoRedo = false
+    @ObservationIgnored private var isTornDown = false
     @ObservationIgnored private var persistsToDisk: Bool
+    @ObservationIgnored private weak var observedUndoManager: UndoManager?
+    @ObservationIgnored private var undoObserverTokens: [any NSObjectProtocol] = []
+    @ObservationIgnored private var libraryObserverTokens: [any NSObjectProtocol] = []
     @ObservationIgnored private let onExportCompleted: ((RecordingExportResult, RecordingExportFormat) -> Void)?
+    @ObservationIgnored private let onRequestClose: (() -> Void)?
 
     init(
         masterVideoURL: URL,
         defaultConfig: RecordingExportConfig = .default,
         persistsToDisk: Bool = true,
+        onRequestClose: (() -> Void)? = nil,
         onExportCompleted: ((RecordingExportResult, RecordingExportFormat) -> Void)? = nil
     ) {
         self.masterVideoURL = masterVideoURL
@@ -75,6 +87,7 @@ final class RecordingEditorModel {
         self.projectFileURL = RecordingFileNaming.editProjectSidecarURL(for: masterVideoURL)
         self.defaultConfig = defaultConfig
         self.persistsToDisk = persistsToDisk
+        self.onRequestClose = onRequestClose
         self.onExportCompleted = onExportCompleted
         self.project = RecordingEditProject.initial(
             duration: 0.0,
@@ -82,6 +95,7 @@ final class RecordingEditorModel {
             defaultConfig: defaultConfig
         )
         player.actionAtItemEnd = .pause
+        startObservingLibraryChanges()
     }
 
     var recordingTitle: String {
@@ -132,10 +146,30 @@ final class RecordingEditorModel {
         trimmedDuration > RecordingGIFExportConfig.recommendedMaxDurationSeconds
     }
 
+    var gifMaxDurationSeconds: Double {
+        project.gifConfig.effectiveMaxDurationSeconds
+    }
+
+    var exceedsGIFDurationCap: Bool {
+        project.gifConfig.exceedsDurationCap(forDuration: trimmedDuration)
+    }
+
+    var isExportBlocked: Bool {
+        exportFormat == .gif && exceedsGIFDurationCap
+    }
+
+    var isInteractiveEditActive: Bool {
+        interactiveStartProject != nil
+    }
+
     // MARK: - Loading & Teardown
 
     func load() async {
         loadErrorMessage = nil
+        eventLogErrorMessage = nil
+        isEventLogMissing = false
+        projectFileErrorMessage = nil
+        isSavingDisabled = false
         isLoaded = false
 
         let masterURL = masterVideoURL
@@ -149,9 +183,23 @@ final class RecordingEditorModel {
                 eventLogURL: sidecarURL,
                 projectURL: projectURL
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !isTornDown else { return }
 
-            self.eventLog = loaded.eventLog
+            switch loaded.eventLogResult {
+            case let .loaded(log):
+                self.eventLog = log
+                self.eventLogErrorMessage = nil
+                self.isEventLogMissing = false
+            case .missing:
+                self.eventLog = nil
+                self.eventLogErrorMessage = nil
+                self.isEventLogMissing = true
+            case let .unreadable(message):
+                self.eventLog = nil
+                self.eventLogErrorMessage = message
+                self.isEventLogMissing = false
+            }
+
             self.totalDuration = loaded.duration.seconds
             self.assetDuration = loaded.duration
             self.sourceSize = loaded.naturalSize
@@ -159,14 +207,28 @@ final class RecordingEditorModel {
             self.videoTrackID = loaded.videoTrackID
             self.hasAudioTrack = loaded.hasAudioTrack
 
-            if let restored = loaded.savedProject {
+            switch loaded.savedProjectResult {
+            case let .loaded(restored):
                 self.project = restored.clamped(to: loaded.duration.seconds)
-            } else {
+                self.projectFileErrorMessage = nil
+                self.isSavingDisabled = false
+            case .missing:
                 self.project = RecordingEditProject.initial(
                     duration: loaded.duration.seconds,
-                    eventLog: loaded.eventLog,
+                    eventLog: self.eventLog,
                     defaultConfig: fallbackConfig
                 )
+                self.projectFileErrorMessage = nil
+                self.isSavingDisabled = false
+            case let .unreadable(message):
+                self.project = RecordingEditProject.initial(
+                    duration: loaded.duration.seconds,
+                    eventLog: self.eventLog,
+                    defaultConfig: fallbackConfig
+                )
+                self.projectFileErrorMessage = message
+                self.isSavingDisabled = true
+                self.hasUnsavedChanges = false
             }
             self.selectedSegmentID = self.project.segments.first?.id
             self.currentTime = self.project.trimRange.startTime
@@ -177,7 +239,7 @@ final class RecordingEditorModel {
                 overrideSegments: self.project.segments,
                 config: self.project.exportConfig(plannerConfig: fallbackConfig.plannerConfig)
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !isTornDown else { return }
 
             self.renderPlan = plan
             applyTrimPlaybackBounds(to: playerItem)
@@ -185,13 +247,14 @@ final class RecordingEditorModel {
             if self.currentTime > 0.001 {
                 let target = CMTime(seconds: self.currentTime, preferredTimescale: 600)
                 await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                guard !Task.isCancelled, !isTornDown else { return }
             }
 
             installPlayerObservers(for: playerItem)
             self.isLoaded = true
             startMediaGeneration()
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled, !isTornDown {
                 loadErrorMessage = error.localizedDescription
             }
         }
@@ -231,19 +294,28 @@ final class RecordingEditorModel {
         self.isLoaded = true
     }
 
-    func tearDown() {
+    func tearDown(undoManager: UndoManager? = nil) {
+        isTornDown = true
         pause()
+        interactiveStartProject = nil
+        interactiveStartSelection = nil
         autoSaveTask?.cancel()
         autoSaveTask = nil
         if hasUnsavedChanges {
             saveProjectNow()
         }
+        let activeUndoManager = undoManager ?? observedUndoManager
+        stopObservingUndoManager()
+        activeUndoManager?.removeAllActions(withTarget: self)
+        syncUndoState(from: activeUndoManager)
+        stopObservingLibraryChanges()
         mediaTask?.cancel()
         mediaTask = nil
         seekRefreshTask?.cancel()
         seekRefreshTask = nil
         endObserverTask?.cancel()
         endObserverTask = nil
+        exportGeneration &+= 1
         exportTask?.cancel()
         exportTask = nil
         if let token = timeObserverToken {
@@ -450,7 +522,6 @@ final class RecordingEditorModel {
         let updated = RecordingTimelineEditor.updateSegmentZoomLevel(id: id, zoomLevel: zoomLevel, in: project)
         guard updated != project else { return }
         if isInteractive {
-            if interactiveStartProject == nil { beginInteractiveEdit() }
             project = updated
             applyLiveCompositionUpdate()
         } else {
@@ -568,32 +639,67 @@ final class RecordingEditorModel {
     }
 
     func previewFramePadding(_ paddingFraction: Double) {
-        if interactiveStartProject == nil { beginInteractiveEdit() }
-        project.frameStyle.paddingFraction = min(max(paddingFraction, 0.0), 0.20)
+        let clamped = min(max(paddingFraction.isFinite ? paddingFraction : project.frameStyle.paddingFraction, 0.0), 0.20)
+        guard abs(clamped - project.frameStyle.paddingFraction) > 1e-9 else { return }
+        project.frameStyle.paddingFraction = clamped
         applyLiveCompositionUpdate()
+    }
+
+    func setFramePadding(_ paddingFraction: Double, undoManager: UndoManager?) {
+        let clamped = min(max(paddingFraction.isFinite ? paddingFraction : project.frameStyle.paddingFraction, 0.0), 0.20)
+        guard abs(clamped - project.frameStyle.paddingFraction) > 1e-9 else { return }
+        applyDiscreteEdit(actionName: "Adjust Padding", undoManager: undoManager) { current in
+            var next = current
+            next.frameStyle.paddingFraction = clamped
+            return next
+        }
     }
 
     func previewFrameCornerRadius(_ radius: Double) {
-        if interactiveStartProject == nil { beginInteractiveEdit() }
-        project.frameStyle.cornerRadius = min(max(radius, 0.0), 36.0)
+        let clamped = min(max(radius.isFinite ? radius : project.frameStyle.cornerRadius, 0.0), 36.0)
+        guard abs(clamped - project.frameStyle.cornerRadius) > 1e-9 else { return }
+        project.frameStyle.cornerRadius = clamped
         applyLiveCompositionUpdate()
     }
 
+    func setFrameCornerRadius(_ radius: Double, undoManager: UndoManager?) {
+        let clamped = min(max(radius.isFinite ? radius : project.frameStyle.cornerRadius, 0.0), 36.0)
+        guard abs(clamped - project.frameStyle.cornerRadius) > 1e-9 else { return }
+        applyDiscreteEdit(actionName: "Adjust Corner Radius", undoManager: undoManager) { current in
+            var next = current
+            next.frameStyle.cornerRadius = clamped
+            return next
+        }
+    }
+
     func previewFrameShadowRadius(_ radius: Double) {
-        if interactiveStartProject == nil { beginInteractiveEdit() }
-        project.frameStyle.shadowRadius = min(max(radius, 0.0), 40.0)
+        let clamped = min(max(radius.isFinite ? radius : project.frameStyle.shadowRadius, 0.0), 40.0)
+        guard abs(clamped - project.frameStyle.shadowRadius) > 1e-9 else { return }
+        project.frameStyle.shadowRadius = clamped
         applyLiveCompositionUpdate()
+    }
+
+    func setFrameShadowRadius(_ radius: Double, undoManager: UndoManager?) {
+        let clamped = min(max(radius.isFinite ? radius : project.frameStyle.shadowRadius, 0.0), 40.0)
+        guard abs(clamped - project.frameStyle.shadowRadius) > 1e-9 else { return }
+        applyDiscreteEdit(actionName: "Adjust Shadow", undoManager: undoManager) { current in
+            var next = current
+            next.frameStyle.shadowRadius = clamped
+            return next
+        }
     }
 
     func setExportCodec(_ codec: RecordingExportCodec) {
         guard project.exportCodec != codec else { return }
         project.exportCodec = codec
+        hasUnsavedChanges = true
         scheduleAutoSave()
     }
 
     func setExportResolution(_ resolution: RecordingExportResolution) {
         guard project.exportResolution != resolution else { return }
         project.exportResolution = resolution
+        hasUnsavedChanges = true
         applyLiveCompositionUpdate()
         scheduleAutoSave()
     }
@@ -602,6 +708,7 @@ final class RecordingEditorModel {
         let clamped = min(max(width, RecordingGIFExportConfig.minWidth), RecordingGIFExportConfig.maxAllowedWidth)
         guard project.gifConfig.maxWidth != clamped else { return }
         project.gifConfig.maxWidth = clamped
+        hasUnsavedChanges = true
         scheduleAutoSave()
     }
 
@@ -609,10 +716,34 @@ final class RecordingEditorModel {
         let clamped = min(max(fps, RecordingGIFExportConfig.minFrameRate), RecordingGIFExportConfig.maxAllowedFrameRate)
         guard project.gifConfig.frameRate != clamped else { return }
         project.gifConfig.frameRate = clamped
+        hasUnsavedChanges = true
         scheduleAutoSave()
     }
 
     // MARK: - Undo / Redo & Persistence
+
+    func observeUndoManager(_ undoManager: UndoManager?) {
+        syncUndoState(from: undoManager)
+        guard observedUndoManager !== undoManager else { return }
+        stopObservingUndoManager()
+        observedUndoManager = undoManager
+        guard let undoManager else { return }
+
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            .NSUndoManagerDidUndoChange,
+            .NSUndoManagerDidRedoChange,
+            .NSUndoManagerDidCloseUndoGroup,
+            .NSUndoManagerCheckpoint,
+        ]
+        undoObserverTokens = names.map { name in
+            center.addObserver(forName: name, object: undoManager, queue: .main) { [weak self, weak undoManager] _ in
+                MainActor.assumeIsolated {
+                    self?.syncUndoState(from: undoManager)
+                }
+            }
+        }
+    }
 
     func syncUndoState(from undoManager: UndoManager?) {
         canUndo = undoManager?.canUndo ?? false
@@ -630,9 +761,13 @@ final class RecordingEditorModel {
     }
 
     func saveProjectNow() {
-        guard persistsToDisk else { return }
+        guard persistsToDisk, !isSavingDisabled, !wasMasterTrashed else { return }
         autoSaveTask?.cancel()
         autoSaveTask = nil
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: masterVideoURL.path(percentEncoded: false)) else {
+            return
+        }
         var snapshot = project
         snapshot.updatedAt = .now
         do {
@@ -647,6 +782,64 @@ final class RecordingEditorModel {
         }
     }
 
+    /// Backs up an unreadable `.macsnap-edit.json` to `<name>.macsnap-edit.json.bak` and re-enables saving.
+    @discardableResult
+    func startFreshProject() -> URL? {
+        let fm = FileManager.default
+        var backupDestination: URL?
+        if fm.fileExists(atPath: projectFileURL.path(percentEncoded: false)) {
+            let target = Self.projectBackupURL(for: projectFileURL)
+            do {
+                try fm.moveItem(at: projectFileURL, to: target)
+                backupDestination = target
+            } catch {
+                saveErrorMessage = "Could not back up existing edit project: \(error.localizedDescription)"
+                isSaveErrorPresented = true
+                return nil
+            }
+        }
+        isSavingDisabled = false
+        projectFileErrorMessage = nil
+        saveProjectNow()
+        return backupDestination
+    }
+
+    nonisolated static func projectBackupURL(for projectURL: URL) -> URL {
+        let fm = FileManager.default
+        let folder = projectURL.deletingLastPathComponent()
+        let fileName = projectURL.lastPathComponent
+        let firstCandidate = folder.appending(path: "\(fileName).bak")
+        if !fm.fileExists(atPath: firstCandidate.path(percentEncoded: false)) {
+            return firstCandidate
+        }
+        var suffix = 2
+        while true {
+            let candidate = folder.appending(path: "\(fileName).bak.\(suffix)")
+            if !fm.fileExists(atPath: candidate.path(percentEncoded: false)) {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
+    /// Updates editor file references when the open recording is renamed in Library.
+    func handleMasterFileRenamed(to newMasterURL: URL) {
+        masterVideoURL = newMasterURL
+        eventLogURL = RecordingFileNaming.eventsSidecarURL(for: newMasterURL)
+        projectFileURL = RecordingFileNaming.editProjectSidecarURL(for: newMasterURL)
+    }
+
+    /// Stops playback/autosave/export and requests closing the editor when the recording is trashed in Library.
+    func handleMasterFileTrashed() {
+        wasMasterTrashed = true
+        hasUnsavedChanges = false
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        cancelExport()
+        pause()
+        onRequestClose?()
+    }
+
     func dismissSaveError() {
         saveErrorMessage = nil
         isSaveErrorPresented = false
@@ -654,12 +847,15 @@ final class RecordingEditorModel {
 
     // MARK: - Export (MP4 & GIF)
 
-    func startExport() {
-        guard !exportPhase.isExporting, isLoaded else { return }
+    func startExport(allowWithoutEventLog: Bool = false) {
+        guard !exportPhase.isExporting, isLoaded, !wasMasterTrashed else { return }
 
         if hasUnsavedChanges {
             saveProjectNow()
         }
+
+        exportGeneration &+= 1
+        let generation = exportGeneration
 
         let format = exportFormat
         let masterURL = masterVideoURL
@@ -673,7 +869,7 @@ final class RecordingEditorModel {
 
         let reportProgress: @Sendable (Double) -> Void = { [weak self] progress in
             Task { @MainActor in
-                guard let self, self.exportPhase.isExporting else { return }
+                guard let self, self.exportGeneration == generation, self.exportPhase.isExporting else { return }
                 self.exportPhase = .exporting(progress: progress, format: format)
             }
         }
@@ -690,6 +886,7 @@ final class RecordingEditorModel {
                         overrideSegments: segments,
                         trimRange: trim,
                         config: renderConfig,
+                        allowExportWithoutEventLog: allowWithoutEventLog,
                         onProgress: reportProgress
                     )
                 case .gif:
@@ -700,36 +897,47 @@ final class RecordingEditorModel {
                         trimRange: trim,
                         renderConfig: renderConfig,
                         gifConfig: gifConfig,
+                        allowExportWithoutEventLog: allowWithoutEventLog,
                         onProgress: reportProgress
                     )
                 }
 
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.exportGeneration == generation else { return }
                     self.exportPhase = .completed(result, format: format)
                     self.exportTask = nil
                     self.onExportCompleted?(result, format)
                 }
             } catch is CancellationError {
                 await MainActor.run {
-                    self?.exportPhase = .idle
-                    self?.exportTask = nil
+                    guard let self, self.exportGeneration == generation else { return }
+                    self.exportPhase = .idle
+                    self.exportTask = nil
                 }
             } catch RecordingExportError.cancelled {
                 await MainActor.run {
-                    self?.exportPhase = .idle
-                    self?.exportTask = nil
+                    guard let self, self.exportGeneration == generation else { return }
+                    self.exportPhase = .idle
+                    self.exportTask = nil
+                }
+            } catch let error as RecordingExportError where error.isEventLogError {
+                await MainActor.run {
+                    guard let self, self.exportGeneration == generation else { return }
+                    self.exportPhase = .eventLogError(error.localizedDescription)
+                    self.exportTask = nil
                 }
             } catch {
                 await MainActor.run {
-                    self?.exportPhase = .failed(error.localizedDescription)
-                    self?.exportTask = nil
+                    guard let self, self.exportGeneration == generation else { return }
+                    self.exportPhase = .failed(error.localizedDescription)
+                    self.exportTask = nil
                 }
             }
         }
     }
 
     func cancelExport() {
+        exportGeneration &+= 1
         exportTask?.cancel()
         exportTask = nil
         if exportPhase.isExporting {
@@ -808,6 +1016,8 @@ final class RecordingEditorModel {
             MainActor.assumeIsolated {
                 let currentSnapshot = target.project
                 let currentSelection = target.selectedSegmentID
+                target.interactiveStartProject = nil
+                target.interactiveStartSelection = nil
                 target.isApplyingUndoRedo = true
                 target.project = previousProject
                 target.selectedSegmentID = previousSelection
@@ -873,7 +1083,7 @@ final class RecordingEditorModel {
     }
 
     private func scheduleAutoSave() {
-        guard persistsToDisk else { return }
+        guard persistsToDisk, !isSavingDisabled, !wasMasterTrashed else { return }
         autoSaveTask?.cancel()
         autoSaveTask = Task { [weak self] in
             do {
@@ -884,6 +1094,57 @@ final class RecordingEditorModel {
             guard !Task.isCancelled else { return }
             self?.saveProjectNow()
         }
+    }
+
+    private func stopObservingUndoManager() {
+        let center = NotificationCenter.default
+        for token in undoObserverTokens {
+            center.removeObserver(token)
+        }
+        undoObserverTokens.removeAll()
+        observedUndoManager = nil
+    }
+
+    private func startObservingLibraryChanges() {
+        let center = NotificationCenter.default
+        let renameToken = center.addObserver(
+            forName: LibraryFileOperations.didRenameCaptureNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let oldURL = notification.userInfo?[LibraryFileOperations.oldURLUserInfoKey] as? URL
+            let newURL = notification.userInfo?[LibraryFileOperations.newURLUserInfoKey] as? URL
+            MainActor.assumeIsolated {
+                guard let self, let oldURL, let newURL,
+                      self.masterVideoURL.standardizedFileURL == oldURL.standardizedFileURL else {
+                    return
+                }
+                self.handleMasterFileRenamed(to: newURL)
+            }
+        }
+        let trashToken = center.addObserver(
+            forName: LibraryFileOperations.didTrashCapturesNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let trashedURLs = notification.userInfo?[LibraryFileOperations.trashedURLsUserInfoKey] as? [URL]
+            MainActor.assumeIsolated {
+                guard let self, let trashedURLs else { return }
+                let currentStandardized = self.masterVideoURL.standardizedFileURL
+                if trashedURLs.contains(where: { $0.standardizedFileURL == currentStandardized }) {
+                    self.handleMasterFileTrashed()
+                }
+            }
+        }
+        libraryObserverTokens = [renameToken, trashToken]
+    }
+
+    private func stopObservingLibraryChanges() {
+        let center = NotificationCenter.default
+        for token in libraryObserverTokens {
+            center.removeObserver(token)
+        }
+        libraryObserverTokens.removeAll()
     }
 
     private func installPlayerObservers(for playerItem: AVPlayerItem) {
@@ -962,14 +1223,26 @@ final class RecordingEditorModel {
         )
     }
 
+    private nonisolated enum LoadedEventLogResult: Sendable {
+        case loaded(RecordingEventLog)
+        case missing
+        case unreadable(String)
+    }
+
+    private nonisolated enum LoadedProjectResult: Sendable {
+        case loaded(RecordingEditProject)
+        case missing
+        case unreadable(String)
+    }
+
     private nonisolated struct LoadedAssets: Sendable {
         let videoTrackID: CMPersistentTrackID
         let naturalSize: CGSize
         let duration: CMTime
         let frameRate: Double
         let hasAudioTrack: Bool
-        let eventLog: RecordingEventLog?
-        let savedProject: RecordingEditProject?
+        let eventLogResult: LoadedEventLogResult
+        let savedProjectResult: LoadedProjectResult
     }
 
     @concurrent
@@ -987,20 +1260,31 @@ final class RecordingEditorModel {
         let info = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: asset)
         let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
 
-        let eventLog: RecordingEventLog?
-        if fm.fileExists(atPath: eventLogURL.path(percentEncoded: false)),
-           let data = try? Data(contentsOf: eventLogURL) {
-            eventLog = try? RecordingEventLog.decodeJSON(data)
-        } else {
-            eventLog = nil
+        let eventLogResult: LoadedEventLogResult
+        do {
+            switch try RecordingExporter.loadEventLog(at: eventLogURL) {
+            case let .loaded(log):
+                eventLogResult = .loaded(log)
+            case .missing:
+                eventLogResult = .missing
+            }
+        } catch {
+            eventLogResult = .unreadable(error.localizedDescription)
         }
 
-        let savedProject: RecordingEditProject?
-        if fm.fileExists(atPath: projectURL.path(percentEncoded: false)),
-           let data = try? Data(contentsOf: projectURL) {
-            savedProject = try? RecordingEditProject.decodeJSON(data)
+        let savedProjectResult: LoadedProjectResult
+        if fm.fileExists(atPath: projectURL.path(percentEncoded: false)) {
+            do {
+                let data = try Data(contentsOf: projectURL)
+                let decoded = try RecordingEditProject.decodeJSON(data)
+                savedProjectResult = .loaded(decoded)
+            } catch let error as RecordingEditProjectError {
+                savedProjectResult = .unreadable(error.localizedDescription)
+            } catch {
+                savedProjectResult = .unreadable("Saved edit project couldn’t be read (\(error.localizedDescription)).")
+            }
         } else {
-            savedProject = nil
+            savedProjectResult = .missing
         }
 
         return LoadedAssets(
@@ -1009,8 +1293,8 @@ final class RecordingEditorModel {
             duration: info.duration,
             frameRate: info.frameRate,
             hasAudioTrack: !audioTracks.isEmpty,
-            eventLog: eventLog,
-            savedProject: savedProject
+            eventLogResult: eventLogResult,
+            savedProjectResult: savedProjectResult
         )
     }
 }

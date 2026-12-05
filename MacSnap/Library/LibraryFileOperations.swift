@@ -3,6 +3,12 @@ import Foundation
 /// Performs filesystem mutations for Library captures off the main actor while keeping sidecars
 /// (`.txt` for images, `.events.json` / `.macsnap-edit.json` for recordings) in sync.
 enum LibraryFileOperations {
+    nonisolated static let didRenameCaptureNotification = Notification.Name("MacSnap.libraryDidRenameCapture")
+    nonisolated static let didTrashCapturesNotification = Notification.Name("MacSnap.libraryDidTrashCaptures")
+    nonisolated static let oldURLUserInfoKey = "oldURL"
+    nonisolated static let newURLUserInfoKey = "newURL"
+    nonisolated static let trashedURLsUserInfoKey = "trashedURLs"
+
     nonisolated static func sidecarURLs(for captureURL: URL) -> [URL] {
         if RecordingFileNaming.isRecordingFile(captureURL) {
             RecordingFileNaming.allSidecarURLs(for: captureURL)
