@@ -2,7 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DEV_DIR="$(xcode-select -p)"
 SDK_PATH="$(xcrun --show-sdk-path)"
+PLUGIN_PATH="$DEV_DIR/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
 TEST_BIN="$(mktemp "${TMPDIR:-/tmp}/macsnap-recording-core-tests.XXXXXX")"
 trap 'rm -f "$TEST_BIN"' EXIT
 
@@ -12,6 +14,7 @@ swiftc \
   -enable-upcoming-feature NonisolatedNonsendingByDefault \
   -target arm64-apple-macosx15.0 \
   -sdk "$SDK_PATH" \
+  -plugin-path "$PLUGIN_PATH" \
   -parse-as-library \
   "$ROOT_DIR/MacSnap/BarcodeReader.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingSourceMode.swift" \
@@ -37,6 +40,13 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportCodec.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportResolution.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportConfig.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingTrimRange.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportFormat.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingGIFExportConfig.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameBackgroundPreset.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProjectError.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProject.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineEditor.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/CursorVectorRenderer.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingRenderPlan.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingFrameRenderer.swift" \
@@ -46,6 +56,20 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportError.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportResult.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExporter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingGIFExporter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWindow.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorExportPhase.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineThumbnails.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingAudioWaveformGenerator.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorModel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingPlayerRepresentable.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingPreviewStageView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTransportBarView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingZoomSegmentBlockView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorInspectorView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSheetView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWorkspaceView.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureKind.swift" \
   "$ROOT_DIR/MacSnap/Library/DetectedBarcode.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureItem.swift" \
