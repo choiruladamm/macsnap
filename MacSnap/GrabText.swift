@@ -4,7 +4,7 @@ import Foundation
 enum GrabText {
     /// Captures an area into the save folder and writes any recognized text next to it as a sidecar `.txt`.
     static func fromArea() async {
-        guard let png = await Screenshot.capture(.area, copyToClipboard: false) else { return }
+        guard let png = await Screenshot.capture(.area, copyToClipboard: false, postNotification: false) else { return }
         guard let text = await read({
             async let barcode = BarcodeReader.payload(inImageAt: png)
             async let text = TextRecognizer.text(inImageAt: png)
@@ -13,6 +13,7 @@ enum GrabText {
         let sidecar = png.deletingPathExtension().appendingPathExtension("txt")
         do {
             try text.write(to: sidecar, atomically: true, encoding: .utf8)
+            NotificationCenter.default.post(name: Screenshot.didCaptureNotification, object: png)
         } catch {
             print("MacSnap: could not write \(sidecar.path): \(error)")
         }
