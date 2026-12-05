@@ -12,6 +12,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         RecentCapturesStore.shared.startObserving()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        RecordingCoordinator.shared.stopImmediatelyForTermination()
+    }
+
     /// Handles `macsnap://<command>` URLs, e.g. `open macsnap://capture-area`.
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
@@ -19,6 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "capture-area": Task { await Screenshot.capture(.area) }
             case "capture-window": Task { await Screenshot.capture(.window) }
             case "capture-screen": Task { await Screenshot.capture(.screen) }
+            case "record-area": Task { await RecordingCoordinator.shared.start(.area) }
+            case "record-window": Task { await RecordingCoordinator.shared.start(.window) }
+            case "record-screen": Task { await RecordingCoordinator.shared.start(.screen) }
+            case "stop-recording": Task { await RecordingCoordinator.shared.stop() }
             case "grab-text": Task { await GrabText.fromArea() }
             case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
             case "pin-last": PinPanel.showLastCapture()

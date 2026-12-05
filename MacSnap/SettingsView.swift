@@ -16,6 +16,10 @@ struct SettingsView: View {
                 GeneralSettingsView(saveFolder: saveFolder)
             }
 
+            Tab("Recording", systemImage: "record.circle", value: SettingsTab.recording) {
+                RecordingSettingsView()
+            }
+
             Tab("Shortcuts", systemImage: "keyboard", value: SettingsTab.shortcuts) {
                 ShortcutsSettingsView()
             }

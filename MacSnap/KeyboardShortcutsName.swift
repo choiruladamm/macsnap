@@ -8,4 +8,8 @@ extension KeyboardShortcuts.Name {
     static let grabTextFromClipboard = Self("grabTextFromClipboard")
     static let pinLastCapture = Self("pinLastCapture", initial: .init(.p, modifiers: [.option, .shift]))
     static let closeAllPins = Self("closeAllPins")
+    static let recordArea = Self("recordArea", initial: .init(.five, modifiers: [.option, .shift]))
+    static let recordWindow = Self("recordWindow", initial: .init(.six, modifiers: [.option, .shift]))
+    static let recordScreen = Self("recordScreen", initial: .init(.seven, modifiers: [.option, .shift]))
+    static let stopRecording = Self("stopRecording", initial: .init(.s, modifiers: [.option, .shift]))
 }

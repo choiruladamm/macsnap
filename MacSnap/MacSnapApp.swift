@@ -11,13 +11,16 @@ struct MacSnapApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("MacSnap", image: "MenuBarIcon") {
+        MenuBarExtra {
             MenuContent(
                 pinStore: PinStore.shared,
                 recentCaptures: RecentCapturesStore.shared,
+                recordingStore: RecordingCoordinator.shared,
                 onOpenLibrary: openLibrary
             )
             .labelStyle(.titleAndIcon)
+        } label: {
+            MenuBarLabel(recordingStore: RecordingCoordinator.shared)
         }
 
         Window("Library", id: LibraryWindow.id) {

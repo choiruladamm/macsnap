@@ -4,6 +4,7 @@ import KeyboardShortcuts
 enum Hotkeys {
     private static let names: [KeyboardShortcuts.Name] = [
         .captureArea, .captureWindow, .captureScreen,
+        .recordArea, .recordWindow, .recordScreen, .stopRecording,
         .grabText, .grabTextFromClipboard,
         .pinLastCapture, .closeAllPins,
     ]
@@ -19,6 +20,18 @@ enum Hotkeys {
         }
         KeyboardShortcuts.onKeyUp(for: .captureScreen) {
             Task { await Screenshot.capture(.screen) }
+        }
+        KeyboardShortcuts.onKeyUp(for: .recordArea) {
+            Task { await RecordingCoordinator.shared.start(.area) }
+        }
+        KeyboardShortcuts.onKeyUp(for: .recordWindow) {
+            Task { await RecordingCoordinator.shared.start(.window) }
+        }
+        KeyboardShortcuts.onKeyUp(for: .recordScreen) {
+            Task { await RecordingCoordinator.shared.start(.screen) }
+        }
+        KeyboardShortcuts.onKeyUp(for: .stopRecording) {
+            Task { await RecordingCoordinator.shared.stop() }
         }
         KeyboardShortcuts.onKeyUp(for: .grabText) {
             Task { await GrabText.fromArea() }

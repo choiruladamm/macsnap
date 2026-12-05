@@ -11,6 +11,13 @@ struct ShortcutsSettingsView: View {
                 KeyboardShortcuts.Recorder("Capture Screen", name: .captureScreen)
             }
 
+            Section("Recording") {
+                KeyboardShortcuts.Recorder("Record Area", name: .recordArea)
+                KeyboardShortcuts.Recorder("Record Window", name: .recordWindow)
+                KeyboardShortcuts.Recorder("Record Screen", name: .recordScreen)
+                KeyboardShortcuts.Recorder("Stop Recording", name: .stopRecording)
+            }
+
             Section("Text") {
                 KeyboardShortcuts.Recorder("Grab Text", name: .grabText)
                 KeyboardShortcuts.Recorder("Text from Clipboard", name: .grabTextFromClipboard)

@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuContent: View {
     let pinStore: PinStore
     let recentCaptures: RecentCapturesStore
+    let recordingStore: RecordingCoordinator
     let onOpenLibrary: () -> Void
 
     @Environment(\.openSettings) private var openSettings
@@ -11,6 +12,13 @@ struct MenuContent: View {
     var body: some View {
         if !ScreenPermission.isGranted {
             Button("Grant Screen Recording Access…", systemImage: "lock.shield", action: ScreenPermission.openSettings)
+            Divider()
+        }
+
+        if recordingStore.state.isActive {
+            Button(stopRecordingTitle, systemImage: "stop.circle.fill", action: stopRecording)
+                .globalKeyboardShortcut(.stopRecording)
+                .disabled(recordingStore.state == .stopping)
             Divider()
         }
 
@@ -24,6 +32,18 @@ struct MenuContent: View {
             .globalKeyboardShortcut(.captureWindow)
         Button("Capture Screen", systemImage: "display", action: captureScreen)
             .globalKeyboardShortcut(.captureScreen)
+
+        Divider()
+
+        Button("Record Area", systemImage: "rectangle.dashed", action: recordArea)
+            .globalKeyboardShortcut(.recordArea)
+            .disabled(recordingStore.state.isActive)
+        Button("Record Window", systemImage: "macwindow", action: recordWindow)
+            .globalKeyboardShortcut(.recordWindow)
+            .disabled(recordingStore.state.isActive)
+        Button("Record Screen", systemImage: "record.circle", action: recordScreen)
+            .globalKeyboardShortcut(.recordScreen)
+            .disabled(recordingStore.state.isActive)
 
         Divider()
 
@@ -53,6 +73,21 @@ struct MenuContent: View {
             .keyboardShortcut("q")
     }
 
+    private var stopRecordingTitle: String {
+        switch recordingStore.state {
+        case .recording:
+            "Stop Recording (\(recordingStore.formattedElapsedTime))"
+        case .countdown:
+            "Cancel Countdown"
+        case .selecting:
+            "Cancel Recording"
+        case .stopping:
+            "Saving Recording…"
+        case .idle:
+            "Stop Recording"
+        }
+    }
+
     private var closeAllPinsTitle: String {
         pinStore.count > 0 ? "Close All Pins (\(pinStore.count))" : "Close All Pins"
     }
@@ -67,6 +102,22 @@ struct MenuContent: View {
 
     private func captureScreen() {
         Task { await Screenshot.capture(.screen) }
+    }
+
+    private func recordArea() {
+        Task { await recordingStore.start(.area) }
+    }
+
+    private func recordWindow() {
+        Task { await recordingStore.start(.window) }
+    }
+
+    private func recordScreen() {
+        Task { await recordingStore.start(.screen) }
+    }
+
+    private func stopRecording() {
+        Task { await recordingStore.stop() }
     }
 
     private func grabText() {
