@@ -2,10 +2,18 @@ import SwiftUI
 
 struct LibraryGridItem: View {
     let item: CaptureItem
+    let isSelected: Bool
     let thumbnailCache: ThumbnailCache
+    let onSelect: () -> Void
+    let onOpen: () -> Void
+    let onCopy: () -> Void
+    let onPin: () -> Void
+    let onReveal: () -> Void
 
     @State private var thumbnail: CGImage?
     @State private var didFail = false
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -27,8 +35,25 @@ struct LibraryGridItem: View {
             .clipShape(.rect(cornerRadius: 8))
             .overlay {
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(.quaternary)
+                    .strokeBorder(
+                        isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary),
+                        lineWidth: isSelected ? 3 : 1
+                    )
             }
+            .draggable(item.url)
+            .overlay(alignment: .bottom) {
+                LibraryHoverActionBar(
+                    onCopy: onCopy,
+                    onPin: onPin,
+                    onReveal: onReveal
+                )
+                .padding(6)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .accessibilityHidden(!isHovered)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: isHovered)
+            .onHover { isHovered = $0 }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.fileName)
@@ -36,31 +61,48 @@ struct LibraryGridItem: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                Text(item.modificationDate, format: .dateTime.month(.abbreviated).day().hour().minute())
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text(item.modificationDate, format: .dateTime.month(.abbreviated).day().hour().minute())
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if item.hasOCRSidecar {
+                        Image(systemName: "text.viewfinder")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("Searchable text")
+                            .accessibilityLabel("Searchable text")
+                    }
+                }
             }
         }
         .contentShape(.rect)
-        .onTapGesture(count: 2, perform: openItem)
+        .onTapGesture(perform: onSelect)
+        .simultaneousGesture(
+            TapGesture(count: 2)
+                .onEnded(handleDoubleClick)
+        )
         .contextMenu {
-            Button("Open", systemImage: "arrow.up.forward.square", action: openItem)
-            Button("Copy", systemImage: "doc.on.doc", action: copyItem)
-            Button("Pin", systemImage: "pin", action: pinItem)
+            Button("Open", systemImage: "arrow.up.forward.square", action: onOpen)
+            Button("Copy", systemImage: "doc.on.doc", action: onCopy)
+            Button("Pin", systemImage: "pin", action: onPin)
             Divider()
-            Button("Reveal in Finder", systemImage: "folder", action: revealItem)
+            Button("Reveal in Finder", systemImage: "folder", action: onReveal)
         }
         .task(id: item.cacheKey) {
             await loadThumbnail()
         }
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(item.fileName)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(.default, openItem)
-        .accessibilityAction(named: "Open", openItem)
-        .accessibilityAction(named: "Copy", copyItem)
-        .accessibilityAction(named: "Pin", pinItem)
-        .accessibilityAction(named: "Reveal in Finder", revealItem)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, onOpen)
+        .accessibilityAction(named: "Open", onOpen)
+        .accessibilityAction(named: "Copy", onCopy)
+        .accessibilityAction(named: "Pin", onPin)
+        .accessibilityAction(named: "Reveal in Finder", onReveal)
     }
 
     private func loadThumbnail() async {
@@ -71,19 +113,8 @@ struct LibraryGridItem: View {
         didFail = (loaded == nil)
     }
 
-    private func openItem() {
-        NSWorkspace.shared.open(item.url)
-    }
-
-    private func copyItem() {
-        Clipboard.copyPNG(at: item.url)
-    }
-
-    private func pinItem() {
-        PinPanel.show(imageAt: item.url)
-    }
-
-    private func revealItem() {
-        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+    private func handleDoubleClick() {
+        onSelect()
+        onOpen()
     }
 }
