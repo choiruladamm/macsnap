@@ -10,6 +10,7 @@ struct SettingsView: View {
                 KeyboardShortcuts.Recorder("Capture Screen", name: .captureScreen)
                 KeyboardShortcuts.Recorder("Grab Text", name: .grabText)
                 KeyboardShortcuts.Recorder("Grab Text from Clipboard", name: .grabTextFromClipboard)
+                KeyboardShortcuts.Recorder("Pin Last Capture", name: .pinLastCapture)
             }
         }
         .formStyle(.grouped)

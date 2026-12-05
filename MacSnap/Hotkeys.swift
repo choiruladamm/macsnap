@@ -17,5 +17,8 @@ enum Hotkeys {
         KeyboardShortcuts.onKeyUp(for: .grabTextFromClipboard) {
             Task { await GrabText.fromClipboard() }
         }
+        KeyboardShortcuts.onKeyUp(for: .pinLastCapture) {
+            PinPanel.showLastCapture()
+        }
     }
 }
