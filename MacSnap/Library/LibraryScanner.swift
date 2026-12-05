@@ -4,7 +4,7 @@ import ImageIO
 /// Scans the save folder off the main actor for captured PNGs, image dimensions, and optional `.txt` OCR sidecars.
 enum LibraryScanner {
     @concurrent
-    static func scan(folder: URL) async -> [CaptureItem] {
+    static func scan(folder: URL, limit: Int? = nil) async -> [CaptureItem] {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey, .isRegularFileKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: folder,
@@ -16,40 +16,55 @@ enum LibraryScanner {
 
         // Index sidecar `.txt` files from the same directory listing to avoid probing missing sidecars.
         var sidecarsByName: [String: URL] = [:]
-        var pngURLs: [URL] = []
+        var pngEntries: [(url: URL, fileName: String, modificationDate: Date)] = []
 
         for file in files {
+            if Task.isCancelled { return [] }
             let ext = file.pathExtension.lowercased()
             if ext == "png" {
-                pngURLs.append(file)
+                let values = try? file.resourceValues(forKeys: Set(keys))
+                guard values?.isRegularFile != false else { continue }
+                let modificationDate = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+                pngEntries.append((url: file, fileName: file.lastPathComponent, modificationDate: modificationDate))
             } else if ext == "txt" {
                 sidecarsByName[file.lastPathComponent.lowercased()] = file
             }
         }
 
+        pngEntries.sort { lhs, rhs in
+            if lhs.modificationDate != rhs.modificationDate {
+                lhs.modificationDate > rhs.modificationDate
+            } else {
+                lhs.fileName > rhs.fileName
+            }
+        }
+
+        let targetEntries: ArraySlice<(url: URL, fileName: String, modificationDate: Date)> = if let limit {
+            pngEntries.prefix(max(0, limit))
+        } else {
+            pngEntries[...]
+        }
+
         var items: [CaptureItem] = []
-        items.reserveCapacity(pngURLs.count)
+        items.reserveCapacity(targetEntries.count)
 
-        for url in pngURLs {
+        for entry in targetEntries {
             if Task.isCancelled { return [] }
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            guard values?.isRegularFile != false else { continue }
 
-            let modificationDate = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
-            let sidecarName = url.deletingPathExtension().appendingPathExtension("txt").lastPathComponent.lowercased()
+            let sidecarName = entry.url.deletingPathExtension().appendingPathExtension("txt").lastPathComponent.lowercased()
             let sidecarURL = sidecarsByName[sidecarName]
             let ocrText: String = if let sidecarURL {
                 (try? String(contentsOf: sidecarURL, encoding: .utf8)) ?? ""
             } else {
                 ""
             }
-            let metadata = imageMetadata(for: url)
+            let metadata = imageMetadata(for: entry.url)
 
             items.append(
                 CaptureItem(
-                    url: url,
-                    fileName: url.lastPathComponent,
-                    modificationDate: modificationDate,
+                    url: entry.url,
+                    fileName: entry.fileName,
+                    modificationDate: entry.modificationDate,
                     pixelWidth: metadata.width,
                     pixelHeight: metadata.height,
                     ocrText: ocrText,
@@ -57,14 +72,6 @@ enum LibraryScanner {
                     windowName: metadata.windowName
                 )
             )
-        }
-
-        items.sort { lhs, rhs in
-            if lhs.modificationDate != rhs.modificationDate {
-                lhs.modificationDate > rhs.modificationDate
-            } else {
-                lhs.fileName > rhs.fileName
-            }
         }
 
         return items

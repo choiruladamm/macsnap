@@ -1,21 +1,18 @@
-import KeyboardShortcuts
 import SwiftUI
 
+/// Root Settings window with toolbar-style General and Shortcuts tabs.
 struct SettingsView: View {
+    @State private var selectedTab = SettingsTab.general
+
     var body: some View {
-        Form {
-            Section("Shortcuts") {
-                KeyboardShortcuts.Recorder("Capture Area", name: .captureArea)
-                KeyboardShortcuts.Recorder("Capture Window", name: .captureWindow)
-                KeyboardShortcuts.Recorder("Capture Screen", name: .captureScreen)
-                KeyboardShortcuts.Recorder("Grab Text", name: .grabText)
-                KeyboardShortcuts.Recorder("Grab Text from Clipboard", name: .grabTextFromClipboard)
-                KeyboardShortcuts.Recorder("Pin Last Capture", name: .pinLastCapture)
-                KeyboardShortcuts.Recorder("Close All Pins", name: .closeAllPins)
+        TabView(selection: $selectedTab) {
+            Tab("General", systemImage: "slider.horizontal.3", value: SettingsTab.general) {
+                GeneralSettingsView()
+            }
+
+            Tab("Shortcuts", systemImage: "keyboard", value: SettingsTab.shortcuts) {
+                ShortcutsSettingsView()
             }
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 380)
-        .fixedSize()
     }
 }

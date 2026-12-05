@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Notifier.registerCategories(on: center)
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
         Hotkeys.register()
+        RecentCapturesStore.shared.startObserving()
     }
 
     /// Handles `macsnap://<command>` URLs, e.g. `open macsnap://capture-area`.

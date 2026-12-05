@@ -1,14 +1,41 @@
 import Foundation
+import OSLog
 
 enum Screenshot {
-    /// Captures to the save folder and, by default, copies the PNG to the clipboard.
+    static let didCaptureNotification = Notification.Name("com.choiruladamm.macsnap.didCapture")
+
+    private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "capture")
+
+    /// Captures to the save folder, applying user preferences for sound, clipboard, and notification.
     /// Returns nil when the user cancels (Esc), leaving no file behind.
     @discardableResult
-    static func capture(_ mode: CaptureMode, copyToClipboard: Bool = true) async -> URL? {
+    static func capture(
+        _ mode: CaptureMode,
+        copyToClipboard: Bool? = nil,
+        postNotification: Bool? = nil
+    ) async -> URL? {
+        let shouldPlaySound = AppPreferences.playCaptureSound
+        let shouldCopy = copyToClipboard ?? AppPreferences.copyToClipboard
+        let shouldNotify = postNotification ?? AppPreferences.showCaptureNotification
+
         let url = SaveFolder.url.appending(path: fileName(for: .now))
-        let status = await run("/usr/sbin/screencapture", mode.arguments + [url.path])
+        let arguments = mode.arguments(playSound: shouldPlaySound) + [url.path]
+        logger.debug("Running screencapture with arguments: \(arguments.joined(separator: " "), privacy: .public)")
+
+        let status = await run("/usr/sbin/screencapture", arguments)
         guard status == 0, FileManager.default.fileExists(atPath: url.path) else { return nil }
-        if copyToClipboard { Clipboard.copyPNG(at: url) }
+
+        if shouldCopy {
+            Clipboard.copyPNG(at: url)
+        }
+        if shouldNotify {
+            let body = shouldCopy
+                ? "Copied to clipboard · \(SaveFolder.displayPath)"
+                : "Saved to \(SaveFolder.displayPath)"
+            Notifier.post("Screenshot saved", body: body)
+        }
+
+        NotificationCenter.default.post(name: didCaptureNotification, object: url)
         return url
     }
 

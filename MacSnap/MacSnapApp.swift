@@ -12,7 +12,12 @@ struct MacSnapApp: App {
 
     var body: some Scene {
         MenuBarExtra("MacSnap", systemImage: "camera.viewfinder") {
-            MenuContent(pinStore: PinStore.shared, onOpenLibrary: openLibrary)
+            MenuContent(
+                pinStore: PinStore.shared,
+                recentCaptures: RecentCapturesStore.shared,
+                onOpenLibrary: openLibrary
+            )
+            .labelStyle(.titleAndIcon)
         }
 
         Window("Library", id: LibraryWindow.id) {
