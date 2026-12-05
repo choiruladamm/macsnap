@@ -14,7 +14,7 @@ final class PinPanel: NSPanel {
     private static let escapeKeyCode: UInt16 = 53
     private static let hudVisibleDuration: Duration = .seconds(1)
 
-    private let imageURL: URL
+    let imageURL: URL
     private let naturalSize: NSSize
     private let imageAspectRatio: Double
     private let minWidth: Double

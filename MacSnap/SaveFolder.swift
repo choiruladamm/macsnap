@@ -3,6 +3,10 @@ import Foundation
 enum SaveFolder {
     static let url = URL.picturesDirectory.appending(path: "MacSnap", directoryHint: .isDirectory)
 
+    static var displayPath: String {
+        (url.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath
+    }
+
     static func ensureExists() {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

@@ -1,6 +1,7 @@
+import Foundation
 import Observation
 
-/// Tracks currently open floating pin panels so SwiftUI views can observe the count.
+/// Tracks currently open floating pin panels so SwiftUI views can observe the count and pinned URLs.
 @Observable
 final class PinStore {
     static let shared = PinStore()
@@ -9,6 +10,10 @@ final class PinStore {
 
     var count: Int {
         openPanels.count
+    }
+
+    var pinnedURLs: Set<URL> {
+        Set(openPanels.map { $0.imageURL.standardizedFileURL })
     }
 
     private init() {}

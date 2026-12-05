@@ -16,9 +16,9 @@ struct MacSnapApp: App {
         }
 
         Window("Library", id: LibraryWindow.id) {
-            LibraryView()
+            LibraryView(pinStore: PinStore.shared)
         }
-        .defaultSize(width: 820, height: 560)
+        .defaultSize(width: LibraryLayout.defaultWindowWidth, height: LibraryLayout.defaultWindowHeight)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .handlesExternalEvents(matching: [LibraryWindow.id])
