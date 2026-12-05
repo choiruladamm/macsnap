@@ -5,6 +5,7 @@ enum RecordingPostStopPhase: Equatable {
     case ready
     case exporting(progress: Double)
     case completed(RecordingExportResult)
+    case eventLogError(String)
     case failed(String)
 
     var isExporting: Bool {

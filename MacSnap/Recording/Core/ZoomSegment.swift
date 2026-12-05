@@ -33,10 +33,6 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         self.source = source
     }
 
-    var duration: Double {
-        max(0.0, endTime - startTime)
-    }
-
     func contains(time: Double) -> Bool {
         time >= startTime && time <= endTime
     }

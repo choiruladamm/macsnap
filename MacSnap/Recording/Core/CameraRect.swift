@@ -41,16 +41,6 @@ nonisolated struct CameraRect: Equatable, Sendable {
         return CameraRect(x: x, y: y, width: width, height: height)
     }
 
-    /// Top-left pixel rectangle for a video of `videoSize`.
-    func pixelRect(for videoSize: CGSize) -> CGRect {
-        CGRect(
-            x: x * Double(videoSize.width),
-            y: y * Double(videoSize.height),
-            width: width * Double(videoSize.width),
-            height: height * Double(videoSize.height)
-        )
-    }
-
     /// Core Image bottom-left pixel crop rectangle for a video of `videoSize`.
     func ciCropRect(for videoSize: CGSize) -> CGRect {
         let srcW = Double(videoSize.width)

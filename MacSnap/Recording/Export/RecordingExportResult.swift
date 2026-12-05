@@ -7,4 +7,19 @@ nonisolated struct RecordingExportResult: Equatable, Sendable {
     let outputSize: CGSize
     let duration: Double
     let segmentCount: Int
+    let warning: String?
+
+    init(
+        outputURL: URL,
+        outputSize: CGSize,
+        duration: Double,
+        segmentCount: Int,
+        warning: String? = nil
+    ) {
+        self.outputURL = outputURL
+        self.outputSize = outputSize
+        self.duration = duration
+        self.segmentCount = segmentCount
+        self.warning = warning
+    }
 }

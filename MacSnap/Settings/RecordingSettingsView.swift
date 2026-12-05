@@ -92,7 +92,7 @@ struct RecordingSettingsView: View {
                     HStack(spacing: 10) {
                         Slider(
                             value: $zoomLevel,
-                            in: ZoomPlannerConfig.minZoomLevel...2.5,
+                            in: ZoomPlannerConfig.minZoomLevel...ZoomPlannerConfig.maxZoomLevel,
                             step: 0.1
                         ) {
                             Text("Zoom level")

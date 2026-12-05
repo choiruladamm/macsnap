@@ -7,6 +7,49 @@ import Foundation
 ///
 /// Non-destructive guarantee: the master `.mp4` and `.events.json` are opened read-only and never modified.
 nonisolated enum RecordingExporter {
+    nonisolated enum EventLogLoadResult: Sendable {
+        case loaded(RecordingEventLog)
+        case missing
+    }
+
+    /// Injectable file-move seam for atomic export finalization and failure-cleanup tests.
+    nonisolated struct FileMover: Sendable {
+        let moveItem: @Sendable (URL, URL) throws -> Void
+
+        static let live = FileMover { src, dst in
+            try FileManager.default.moveItem(at: src, to: dst)
+        }
+    }
+
+    static let missingEventLogWarning = "Cursor and zoom data wasn’t found — exported without cursor or auto-zoom."
+    static let unreadableEventLogFallbackWarning = "Exported without cursor or auto-zoom because cursor and zoom data couldn’t be read."
+
+    /// Reads and decodes a sidecar `.events.json` file off the main actor.
+    ///
+    /// Returns `.missing` when the file does not exist; throws `RecordingExportError` when the file
+    /// exists but cannot be read, cannot be decoded, or uses an unsupported schema version.
+    static func loadEventLog(at url: URL) throws -> EventLogLoadResult {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path(percentEncoded: false)) else {
+            return .missing
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let log = try RecordingEventLog.decodeJSON(data)
+            return .loaded(log)
+        } catch let error as RecordingEventLogError {
+            switch error {
+            case let .unsupportedSchemaVersion(found, maxSupported):
+                throw RecordingExportError.eventLogUnsupportedSchemaVersion(
+                    found: found,
+                    maxSupported: maxSupported
+                )
+            }
+        } catch {
+            throw RecordingExportError.eventLogUnreadable(url, reason: error.localizedDescription)
+        }
+    }
+
     /// Exports `masterVideoURL` with auto-zoom and cursor redraw.
     ///
     /// - Parameters:
@@ -15,6 +58,9 @@ nonisolated enum RecordingExporter {
     ///   - overrideSegments: Optional pre-edited segments (used by F8c editor); when `nil`, `ZoomPlanner` runs automatically.
     ///   - outputURL: Optional explicit output URL; when `nil`, creates a collision-free `<name> (zoomed).mp4` next to the master.
     ///   - config: Codec, resolution, planner, cursor, and frame style configuration.
+    ///   - allowExportWithoutEventLog: When `false` (default), an unreadable or unsupported `.events.json`
+    ///     throws instead of silently exporting without cursor and zoom. Set to `true` only after explicit user confirmation.
+    ///   - fileMover: File move operation used to commit the temporary export file to its final destination.
     ///   - onProgress: Progress callback receiving values in `0.0...1.0`.
     @concurrent
     static func export(
@@ -23,6 +69,8 @@ nonisolated enum RecordingExporter {
         overrideSegments: [ZoomSegment]? = nil,
         outputURL: URL? = nil,
         config: RecordingExportConfig = .default,
+        allowExportWithoutEventLog: Bool = false,
+        fileMover: FileMover = .live,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> RecordingExportResult {
         try Task.checkCancellation()
@@ -34,11 +82,19 @@ nonisolated enum RecordingExporter {
 
         let resolvedEventLogURL = eventLogURL ?? RecordingFileNaming.eventsSidecarURL(for: masterVideoURL)
         let eventLog: RecordingEventLog?
-        if fm.fileExists(atPath: resolvedEventLogURL.path(percentEncoded: false)),
-           let data = try? Data(contentsOf: resolvedEventLogURL) {
-            eventLog = try? RecordingEventLog.decodeJSON(data)
-        } else {
+        let exportWarning: String?
+        do {
+            switch try loadEventLog(at: resolvedEventLogURL) {
+            case let .loaded(log):
+                eventLog = log
+                exportWarning = nil
+            case .missing:
+                eventLog = nil
+                exportWarning = missingEventLogWarning
+            }
+        } catch let error as RecordingExportError where allowExportWithoutEventLog && error.isEventLogError {
             eventLog = nil
+            exportWarning = unreadableEventLogFallbackWarning
         }
 
         let asset = AVURLAsset(url: masterVideoURL)
@@ -60,10 +116,8 @@ nonisolated enum RecordingExporter {
             renderPlan: renderPlan
         )
 
-        let destinationURL = outputURL ?? RecordingFileNaming.zoomedExportURL(for: masterVideoURL)
-        let tempURL = destinationURL
-            .deletingLastPathComponent()
-            .appending(path: ".macsnap-export-\(UUID().uuidString).mp4")
+        let destinationFolder = (outputURL ?? masterVideoURL).deletingLastPathComponent()
+        let tempURL = destinationFolder.appending(path: ".macsnap-export-\(UUID().uuidString).mp4")
         try? fm.removeItem(at: tempURL)
 
         let presetName = exportPreset(for: config.codec)
@@ -107,11 +161,12 @@ nonisolated enum RecordingExporter {
             throw RecordingExportError.cancelled
         }
 
-        let finalURL = outputURL ?? RecordingFileNaming.zoomedExportURL(for: masterVideoURL)
-        if outputURL != nil {
-            try? fm.removeItem(at: finalURL)
-        }
-        try fm.moveItem(at: tempURL, to: finalURL)
+        let finalURL = try finalizeExportFile(
+            tempURL: tempURL,
+            masterVideoURL: masterVideoURL,
+            explicitOutputURL: outputURL,
+            moveItem: fileMover.moveItem
+        )
 
         onProgress?(1.0)
 
@@ -119,7 +174,59 @@ nonisolated enum RecordingExporter {
             outputURL: finalURL,
             outputSize: renderPlan.outputSize,
             duration: renderPlan.duration,
-            segmentCount: renderPlan.segments.count
+            segmentCount: renderPlan.segments.count,
+            warning: exportWarning
+        )
+    }
+
+    private static func finalizeExportFile(
+        tempURL: URL,
+        masterVideoURL: URL,
+        explicitOutputURL: URL?,
+        moveItem: @Sendable (URL, URL) throws -> Void
+    ) throws -> URL {
+        let fm = FileManager.default
+
+        if let explicitOutputURL {
+            var isDirectory: ObjCBool = false
+            let path = explicitOutputURL.path(percentEncoded: false)
+            if fm.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue {
+                try? fm.removeItem(at: explicitOutputURL)
+            }
+            do {
+                try moveItem(tempURL, explicitOutputURL)
+                return explicitOutputURL
+            } catch {
+                try? fm.removeItem(at: tempURL)
+                throw RecordingExportError.exportFailed(error.localizedDescription)
+            }
+        }
+
+        let maxAttempts = 5
+        var attemptedPaths: Set<String> = []
+        var lastError: Error?
+
+        for _ in 0..<maxAttempts {
+            let candidate = RecordingFileNaming.zoomedExportURL(for: masterVideoURL) { url in
+                let path = url.path(percentEncoded: false)
+                return attemptedPaths.contains(path) || fm.fileExists(atPath: path)
+            }
+            attemptedPaths.insert(candidate.path(percentEncoded: false))
+
+            do {
+                try moveItem(tempURL, candidate)
+                return candidate
+            } catch {
+                lastError = error
+                guard fm.fileExists(atPath: tempURL.path(percentEncoded: false)) else {
+                    break
+                }
+            }
+        }
+
+        try? fm.removeItem(at: tempURL)
+        throw RecordingExportError.exportFailed(
+            lastError?.localizedDescription ?? "Could not save exported video."
         )
     }
 

@@ -13,11 +13,4 @@ nonisolated enum RecordingExportCodec: String, CaseIterable, Codable, Identifiab
         case .hevc: "HEVC"
         }
     }
-
-    var summary: String {
-        switch self {
-        case .h264: "Best compatibility across apps and browsers"
-        case .hevc: "Smaller files with modern hardware encoding"
-        }
-    }
 }

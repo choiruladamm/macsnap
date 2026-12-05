@@ -1936,6 +1936,374 @@ private func testBenchmark60s1080p60AndCancel() async throws {
     check(steadyGrowthMB < 120.0, "Steady-state memory growth across 60s export should stay bounded (< 120 MB, got \(steadyGrowthMB) MB)")
 }
 
+// MARK: - F8b Post-Stop Lifecycle, Move Cleanup, and Event Log Error Tests
+
+private func testPostStopPanelDetachesRunningExport() async throws {
+    print("Running testPostStopPanelDetachesRunningExport...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-poststop-detach-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let urlA = tempDir.appending(path: "Session A.mp4")
+    let urlB = tempDir.appending(path: "Session B.mp4")
+    let outA = tempDir.appending(path: "Session A (zoomed).mp4")
+
+    let firstEntered = Mutex<Bool>(false)
+    let firstCancelled = Mutex<Bool>(false)
+    let firstContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    let notifications = Mutex<[(String, String)]>([])
+
+    let runnerA: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+        onProgress(0.25)
+        firstEntered.withLock { $0 = true }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                firstContinuation.withLock { $0 = continuation }
+            }
+        } onCancel: {
+            firstCancelled.withLock { $0 = true }
+            firstContinuation.withLock { slot in
+                let cont = slot
+                slot = nil
+                return cont
+            }?.resume()
+        }
+        try Task.checkCancellation()
+        onProgress(1.0)
+        return RecordingExportResult(
+            outputURL: outA,
+            outputSize: CGSize(width: 1280, height: 720),
+            duration: 2.0,
+            segmentCount: 1
+        )
+    }
+
+    let controller = RecordingPostStopController(panelBuilder: { _ in nil })
+    controller.present(
+        masterVideoURL: urlA,
+        eventLog: nil,
+        autoStartExport: true,
+        defaultConfig: .default,
+        exportRunner: runnerA
+    ) { title, body in
+        notifications.withLock { $0.append((title, body)) }
+    }
+
+    while !firstEntered.withLock({ $0 }) {
+        await Task.yield()
+    }
+    check(controller.model?.phase.isExporting == true, "First recording should be actively exporting")
+
+    // Presenting recording B must detach recording A rather than cancelling it.
+    controller.present(
+        masterVideoURL: urlB,
+        eventLog: nil,
+        autoStartExport: false,
+        defaultConfig: .default
+    )
+
+    check(controller.model?.masterVideoURL == urlB, "Active panel model should switch to second recording")
+    check(controller.detachedExportCount == 1, "Running first export should be detached, not cancelled")
+    check(!firstCancelled.withLock({ $0 }), "Presenting second recording must not cancel running first export")
+
+    // Release first export and verify it completes detached and posts its notification.
+    firstContinuation.withLock { slot in
+        let cont = slot
+        slot = nil
+        return cont
+    }?.resume()
+
+    let deadline = ContinuousClock.now + .seconds(2)
+    while controller.detachedExportCount > 0 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    check(controller.detachedExportCount == 0, "Detached export should be released once finished")
+    check(controller.model?.masterVideoURL == urlB, "Second panel model must stay intact after detached export finishes")
+    let posted = notifications.withLock { $0 }
+    check(posted.contains(where: { $0.0 == "Auto-zoom export ready" && $0.1 == outA.lastPathComponent }),
+          "Detached export must post completion notification (got \(posted))")
+
+    controller.dismiss()
+}
+
+private func testPostStopStaleExportTaskCannotResetState() async throws {
+    print("Running testPostStopStaleExportTaskCannotResetState...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-poststop-gen-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Demo Clip.mp4")
+    let secondOutURL = tempDir.appending(path: "Demo Clip (zoomed).mp4")
+
+    let callCounter = Mutex<Int>(0)
+    let firstEntered = Mutex<Bool>(false)
+    let secondEntered = Mutex<Bool>(false)
+    let firstContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    let secondContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+
+    let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+        let invocation = callCounter.withLock { count -> Int in
+            count += 1
+            return count
+        }
+
+        if invocation == 1 {
+            firstEntered.withLock { $0 = true }
+            // Deliberately wait until resumed AFTER cancelExport() + second startExport().
+            await withCheckedContinuation { continuation in
+                firstContinuation.withLock { $0 = continuation }
+            }
+            onProgress(0.95)
+            throw RecordingExportError.cancelled
+        } else {
+            secondEntered.withLock { $0 = true }
+            onProgress(0.42)
+            await withCheckedContinuation { continuation in
+                secondContinuation.withLock { $0 = continuation }
+            }
+            onProgress(1.0)
+            return RecordingExportResult(
+                outputURL: secondOutURL,
+                outputSize: CGSize(width: 640, height: 360),
+                duration: 1.5,
+                segmentCount: 1
+            )
+        }
+    }
+
+    let model = RecordingPostStopModel(
+        masterVideoURL: masterURL,
+        eventLog: nil,
+        defaultConfig: .default,
+        exportRunner: runner,
+        notify: { _, _ in },
+        shouldShowCompletionNotification: { false },
+        onDismiss: {}
+    )
+
+    model.startExport()
+    while !firstEntered.withLock({ $0 }) {
+        await Task.yield()
+    }
+
+    model.cancelExport()
+    check(model.phase == .ready, "cancelExport should transition back to .ready")
+
+    model.startExport()
+    while !secondEntered.withLock({ $0 }) {
+        await Task.yield()
+    }
+    let progressDeadline = ContinuousClock.now + .seconds(1)
+    while model.phase != .exporting(progress: 0.42) && ContinuousClock.now < progressDeadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    check(model.phase == .exporting(progress: 0.42), "Second export should report progress 0.42, got \(model.phase)")
+
+    // Let the cancelled first export finish late: it must NOT reset phase or overwrite progress.
+    firstContinuation.withLock { slot in
+        let cont = slot
+        slot = nil
+        return cont
+    }?.resume()
+    try await Task.sleep(for: .milliseconds(40))
+
+    check(model.phase == .exporting(progress: 0.42),
+          "Stale cancelled export finishing late must not reset newer export state (got \(model.phase))")
+
+    // Now finish the second export and confirm it completes cleanly.
+    secondContinuation.withLock { slot in
+        let cont = slot
+        slot = nil
+        return cont
+    }?.resume()
+    let completeDeadline = ContinuousClock.now + .seconds(2)
+    while model.phase.isExporting && ContinuousClock.now < completeDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    if case let .completed(result) = model.phase {
+        check(result.outputURL == secondOutURL, "Second export should complete with its own result")
+    } else {
+        check(false, "Expected second export to reach .completed, got \(model.phase)")
+    }
+}
+
+private func testExporterMoveFailureCleanupAndRetry() async throws {
+    print("Running testExporterMoveFailureCleanupAndRetry...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-move-cleanup-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Short Clip.mp4")
+    try await generateSyntheticMP4(at: masterURL, width: 320, height: 180, fps: 30, frameCount: 15)
+    let log = makeTestLog(width: 320, height: 180, duration: 0.5, fps: 30)
+    try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: masterURL))
+
+    func tempFilesInFolder() -> [URL] {
+        (try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil))?
+            .filter { $0.lastPathComponent.hasPrefix(".macsnap-export-") } ?? []
+    }
+
+    // 1. Always-failing mover: throws exportFailed and deletes hidden temp file.
+    let failAttemptCount = Mutex<Int>(0)
+    do {
+        _ = try await RecordingExporter.export(
+            masterVideoURL: masterURL,
+            config: .default,
+            fileMover: .init { _, _ in
+                failAttemptCount.withLock { $0 += 1 }
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        )
+        check(false, "Export with always-failing moveItem must throw")
+    } catch RecordingExportError.exportFailed {
+        check(true, "Always-failing moveItem threw RecordingExportError.exportFailed")
+    } catch {
+        check(false, "Expected RecordingExportError.exportFailed, got \(error)")
+    }
+    check(failAttemptCount.withLock { $0 } > 1, "Auto-named export should retry with next free name before failing")
+    check(tempFilesInFolder().isEmpty, "Failed moveItem must remove hidden temp file (found \(tempFilesInFolder().count))")
+
+    // 2. Transient collision on attempt 1: retries with next free name and succeeds cleanly.
+    let retryAttemptCount = Mutex<Int>(0)
+    let retryResult = try await RecordingExporter.export(
+        masterVideoURL: masterURL,
+        config: .default,
+        fileMover: .init { src, dst in
+            let attempt = retryAttemptCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            try FileManager.default.moveItem(at: src, to: dst)
+        }
+    )
+    check(retryAttemptCount.withLock { $0 } == 2, "Transient collision should succeed on second attempt")
+    check(retryResult.outputURL.lastPathComponent == "Short Clip (zoomed) 2.mp4",
+          "Retry should pick next free name 'Short Clip (zoomed) 2.mp4', got \(retryResult.outputURL.lastPathComponent)")
+    check(fm.fileExists(atPath: retryResult.outputURL.path(percentEncoded: false)), "Retried export file must exist")
+    check(tempFilesInFolder().isEmpty, "Successful retry must leave no hidden temp files")
+
+    // 3. Explicit outputURL pre-created as a conflicting directory: fails cleanly and removes temp file.
+    let conflictingDirURL = tempDir.appending(path: "Conflicting Target.mp4", directoryHint: .isDirectory)
+    try fm.createDirectory(at: conflictingDirURL, withIntermediateDirectories: true)
+    do {
+        _ = try await RecordingExporter.export(
+            masterVideoURL: masterURL,
+            outputURL: conflictingDirURL,
+            config: .default
+        )
+        check(false, "Export onto a conflicting directory must throw")
+    } catch RecordingExportError.exportFailed {
+        check(true, "Export onto conflicting directory threw RecordingExportError.exportFailed")
+    } catch {
+        check(false, "Expected RecordingExportError.exportFailed for conflicting directory, got \(error)")
+    }
+    var isDir: ObjCBool = false
+    check(fm.fileExists(atPath: conflictingDirURL.path(percentEncoded: false), isDirectory: &isDir) && isDir.boolValue,
+          "Pre-existing conflicting directory must not be deleted")
+    check(tempFilesInFolder().isEmpty, "Conflicting directory failure must remove hidden temp file")
+}
+
+private func testExporterEventLogErrorsAndWarnings() async throws {
+    print("Running testExporterEventLogErrorsAndWarnings...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-events-errors-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Capture Clip.mp4")
+    try await generateSyntheticMP4(at: masterURL, width: 320, height: 180, fps: 30, frameCount: 15)
+    let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: masterURL)
+
+    // 1. Future schema version (v99) -> exporter must throw unsupportedSchemaVersion (not silently succeed).
+    try Data(#"{"schemaVersion": 99}"#.utf8).write(to: sidecarURL)
+    do {
+        _ = try await RecordingExporter.export(masterVideoURL: masterURL, config: .default)
+        check(false, "Future schemaVersion events.json must throw instead of silently exporting")
+    } catch let error as RecordingExportError {
+        check(
+            error == .eventLogUnsupportedSchemaVersion(found: 99, maxSupported: RecordingEventLog.currentSchemaVersion),
+            "Unexpected error for v99 sidecar: \(error)"
+        )
+    } catch {
+        check(false, "Expected RecordingExportError for v99 sidecar, got \(error)")
+    }
+
+    // Post-stop model must surface .eventLogError on metadata prep AND on startExport().
+    let v99Model = RecordingPostStopModel(
+        masterVideoURL: masterURL,
+        eventLog: nil,
+        defaultConfig: .default,
+        notify: { _, _ in },
+        shouldShowCompletionNotification: { false },
+        onDismiss: {}
+    )
+    v99Model.prepareMetadata()
+    await v99Model.waitForPreparation()
+    if case let .eventLogError(message) = v99Model.phase {
+        check(message.localizedStandardContains("99"), "Post-stop panel should explain unsupported v99 schema: \(message)")
+    } else {
+        check(false, "Post-stop panel must enter .eventLogError for v99 sidecar, got \(v99Model.phase)")
+    }
+
+    // Explicit user opt-in ("Export Without Them") succeeds with warning populated.
+    v99Model.startExport(allowWithoutEventLog: true)
+    let optInDeadline = ContinuousClock.now + .seconds(15)
+    while v99Model.phase.isExporting && ContinuousClock.now < optInDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    if case let .completed(result) = v99Model.phase {
+        check(result.warning == RecordingExporter.unreadableEventLogFallbackWarning,
+              "Opt-in plain export should include unreadable-events warning")
+        check(fm.fileExists(atPath: result.outputURL.path(percentEncoded: false)), "Opt-in plain export file must exist")
+    } else {
+        check(false, "Opt-in plain export should complete, got \(v99Model.phase)")
+    }
+
+    // 2. Corrupt JSON in .events.json -> exporter throws eventLogUnreadable (not silent success).
+    try Data("{corrupt json".utf8).write(to: sidecarURL)
+    do {
+        _ = try await RecordingExporter.export(masterVideoURL: masterURL, config: .default)
+        check(false, "Corrupt events.json must throw instead of silently exporting")
+    } catch RecordingExportError.eventLogUnreadable {
+        check(true, "Corrupt events.json threw RecordingExportError.eventLogUnreadable")
+    } catch {
+        check(false, "Expected RecordingExportError.eventLogUnreadable for corrupt JSON, got \(error)")
+    }
+
+    // 3. Missing .events.json -> allowed to export plain, with a clear warning surfaced.
+    try fm.removeItem(at: sidecarURL)
+    let missingModel = RecordingPostStopModel(
+        masterVideoURL: masterURL,
+        eventLog: nil,
+        defaultConfig: .default,
+        notify: { _, _ in },
+        shouldShowCompletionNotification: { false },
+        onDismiss: {}
+    )
+    missingModel.prepareMetadata()
+    await missingModel.waitForPreparation()
+    check(missingModel.phase == .ready, "Missing sidecar should stay .ready with a warning")
+    check(missingModel.eventLogWarning != nil, "Missing sidecar must populate eventLogWarning")
+
+    let missingResult = try await RecordingExporter.export(masterVideoURL: masterURL, config: .default)
+    check(missingResult.warning == RecordingExporter.missingEventLogWarning,
+          "Missing sidecar export must return missingEventLogWarning")
+    check(fm.fileExists(atPath: missingResult.outputURL.path(percentEncoded: false)),
+          "Missing sidecar plain export must produce output file")
+}
+
 // MARK: - F8a Synthetic Video & Library Integration
 
 private func testSyntheticVideoAndLibraryIntegration() async throws {
@@ -2054,6 +2422,10 @@ struct RecordingCoreTestRunner {
             testCursorTimeline()
             await testSessionBridgeA3AndA4()
             try await testCoordinatorA1A2A4StateMachine()
+            try await testPostStopPanelDetachesRunningExport()
+            try await testPostStopStaleExportTaskCannotResetState()
+            try await testExporterMoveFailureCleanupAndRetry()
+            try await testExporterEventLogErrorsAndWarnings()
             try await testEndToEndAutoZoomExport(screenshotDir: screenshotDir)
             try await testSyntheticVideoAndLibraryIntegration()
             if runBenchmark {

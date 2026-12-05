@@ -2,30 +2,151 @@ import AppKit
 import SwiftUI
 
 /// Presents the post-recording auto-zoom export panel after a recording finishes.
+///
+/// If a new recording finishes while an earlier export is still running, the running export is
+/// detached to finish in the background and post its completion notification instead of being cancelled.
 final class RecordingPostStopController {
     static let shared = RecordingPostStopController()
 
     private var panel: RecordingPostStopPanel?
-    private var model: RecordingPostStopModel?
+    private(set) var model: RecordingPostStopModel?
+    private var detachedModels: [UUID: RecordingPostStopModel] = [:]
+    private var latestLookupTask: Task<Void, Never>?
+    private let panelBuilder: (RecordingPostStopModel) -> RecordingPostStopPanel?
 
-    private init() {}
+    var detachedExportCount: Int {
+        detachedModels.count
+    }
+
+    init(panelBuilder: ((RecordingPostStopModel) -> RecordingPostStopPanel?)? = nil) {
+        self.panelBuilder = panelBuilder ?? Self.makePanel
+    }
 
     func present(
         masterVideoURL: URL,
         eventLog: RecordingEventLog?,
-        autoStartExport: Bool
+        autoStartExport: Bool,
+        defaultConfig: RecordingExportConfig? = nil,
+        exportRunner: RecordingPostStopModel.ExportRunner? = nil,
+        notify: ((String, String) -> Void)? = nil
     ) {
-        dismiss()
-
-        let postStopModel = RecordingPostStopModel(
-            masterVideoURL: masterVideoURL,
-            eventLog: eventLog
-        ) { [weak self] in
-            self?.dismiss()
+        if let current = model, current.masterVideoURL == masterVideoURL, current.phase.isExporting {
+            panel?.orderFrontRegardless()
+            panel?.makeKey()
+            return
         }
+
+        // Detach any running export so opening a new post-stop panel never kills an in-flight export.
+        panel?.orderOut(nil)
+        panel = nil
+        if let existingModel = model {
+            model = nil
+            if existingModel.phase.isExporting {
+                let modelID = existingModel.id
+                detachedModels[modelID] = existingModel
+                existingModel.detachForBackgroundCompletion { [weak self] in
+                    self?.detachedModels.removeValue(forKey: modelID)
+                }
+            } else {
+                existingModel.cancelNonExportTasks()
+            }
+        }
+
+        weak var weakModel: RecordingPostStopModel?
+        let onDismiss: () -> Void = { [weak self] in
+            guard let self, let weakModel else { return }
+            self.dismissPanelIfActive(weakModel)
+        }
+
+        let postStopModel: RecordingPostStopModel
+        if let exportRunner {
+            postStopModel = RecordingPostStopModel(
+                masterVideoURL: masterVideoURL,
+                eventLog: eventLog,
+                defaultConfig: defaultConfig,
+                exportRunner: exportRunner,
+                notify: notify ?? { title, body in Notifier.post(title, body: body) },
+                onDismiss: onDismiss
+            )
+        } else {
+            postStopModel = RecordingPostStopModel(
+                masterVideoURL: masterVideoURL,
+                eventLog: eventLog,
+                defaultConfig: defaultConfig,
+                notify: notify ?? { title, body in Notifier.post(title, body: body) },
+                onDismiss: onDismiss
+            )
+        }
+        weakModel = postStopModel
         self.model = postStopModel
 
-        let hostingView = NSHostingView(rootView: RecordingPostStopView(model: postStopModel))
+        if let panel = panelBuilder(postStopModel) {
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            self.panel = panel
+        }
+
+        postStopModel.prepareMetadata()
+
+        if autoStartExport {
+            postStopModel.startExport()
+        }
+    }
+
+    func presentLatestRecordingInSaveFolder() {
+        latestLookupTask?.cancel()
+        let folder = SaveFolder.resolveURL()
+        latestLookupTask = Task { @concurrent [weak self] in
+            let latest = Self.findLatestRecordingWithSidecar(in: folder)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self else { return }
+                self.latestLookupTask = nil
+                guard let latest else {
+                    Notifier.post("No recording to export", body: "Record your screen first to export with Auto-Zoom.")
+                    return
+                }
+                self.present(masterVideoURL: latest, eventLog: nil, autoStartExport: false)
+            }
+        }
+    }
+
+    /// Cancels both the active panel export and all detached background exports (used on app termination).
+    func cancelIfRunning() {
+        latestLookupTask?.cancel()
+        latestLookupTask = nil
+
+        model?.cancelExport()
+        model?.cancelNonExportTasks()
+        panel?.orderOut(nil)
+        panel = nil
+        model = nil
+
+        let runningDetached = Array(detachedModels.values)
+        detachedModels.removeAll()
+        for detached in runningDetached {
+            detached.cancelExport()
+        }
+    }
+
+    func dismiss() {
+        model?.cancelExport()
+        model?.cancelNonExportTasks()
+        panel?.orderOut(nil)
+        panel = nil
+        model = nil
+    }
+
+    private func dismissPanelIfActive(_ target: RecordingPostStopModel) {
+        guard model === target else { return }
+        panel?.orderOut(nil)
+        panel = nil
+        model = nil
+    }
+
+    private static func makePanel(for model: RecordingPostStopModel) -> RecordingPostStopPanel {
+        let hostingView = NSHostingView(rootView: RecordingPostStopView(model: model))
+        hostingView.sizingOptions = [.intrinsicContentSize]
         let fittingSize = hostingView.fittingSize
         let width = max(410.0, Double(fittingSize.width))
         let height = max(190.0, Double(fittingSize.height))
@@ -44,61 +165,37 @@ final class RecordingPostStopController {
             defer: false
         )
         panel.level = .floating
+        panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = hostingView
-        panel.orderFrontRegardless()
-        self.panel = panel
-
-        if autoStartExport {
-            postStopModel.startExport()
-        }
+        return panel
     }
 
-    func presentLatestRecordingInSaveFolder() {
-        let folder = SaveFolder.resolveURL()
-        guard let files = try? FileManager.default.contentsOfDirectory(
+    private nonisolated static func findLatestRecordingWithSidecar(in folder: URL) -> URL? {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
             at: folder,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: .skipsHiddenFiles
         ) else {
-            return
+            return nil
         }
 
-        let candidates = files
+        return files
             .filter { RecordingFileNaming.isRecordingFile($0) }
             .filter {
                 let sidecar = RecordingFileNaming.eventsSidecarURL(for: $0)
-                return FileManager.default.fileExists(atPath: sidecar.path(percentEncoded: false))
+                return fm.fileExists(atPath: sidecar.path(percentEncoded: false))
             }
             .sorted { lhs, rhs in
                 let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 return lDate > rDate
             }
-
-        guard let latest = candidates.first else {
-            Notifier.post("No recording to export", body: "Record your screen first to export with Auto-Zoom.")
-            return
-        }
-
-        let sidecar = RecordingFileNaming.eventsSidecarURL(for: latest)
-        let log = (try? Data(contentsOf: sidecar)).flatMap { try? RecordingEventLog.decodeJSON($0) }
-        present(masterVideoURL: latest, eventLog: log, autoStartExport: false)
-    }
-
-    func cancelIfRunning() {
-        model?.cancelExport()
-        dismiss()
-    }
-
-    func dismiss() {
-        model?.cancelExport()
-        panel?.orderOut(nil)
-        panel = nil
-        model = nil
+            .first
     }
 }

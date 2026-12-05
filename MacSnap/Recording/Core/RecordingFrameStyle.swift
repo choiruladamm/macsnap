@@ -26,11 +26,6 @@ nonisolated struct RecordingFrameStyle: Codable, Equatable, Sendable {
             topLeading: RGBAColor(red: 0.14, green: 0.18, blue: 0.28),
             bottomTrailing: RGBAColor(red: 0.08, green: 0.10, blue: 0.16)
         )
-
-        static let systemBlue = Background.gradient(
-            topLeading: RGBAColor(red: 0.16, green: 0.42, blue: 0.88),
-            bottomTrailing: RGBAColor(red: 0.10, green: 0.22, blue: 0.56)
-        )
     }
 
     var isEnabled: Bool
