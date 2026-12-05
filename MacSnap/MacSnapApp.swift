@@ -13,5 +13,9 @@ struct MacSnapApp: App {
         MenuBarExtra("MacSnap", systemImage: "camera.viewfinder") {
             MenuContent()
         }
+
+        Settings {
+            SettingsView()
+        }
     }
 }

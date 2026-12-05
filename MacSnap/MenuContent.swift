@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct MenuContent: View {
+    @Environment(\.openSettings) private var openSettings
+
     var body: some View {
         if !ScreenPermission.isGranted {
             Button("Grant Screen Recording Access…", action: ScreenPermission.openSettings)
@@ -21,6 +23,12 @@ struct MenuContent: View {
         Button("Open Save Folder") {
             NSWorkspace.shared.open(SaveFolder.url)
         }
+
+        Button("Settings…") {
+            openSettings()
+            NSApplication.shared.activate()
+        }
+        .keyboardShortcut(",")
 
         Divider()
 
