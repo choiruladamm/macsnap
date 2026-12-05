@@ -2,12 +2,16 @@ import Foundation
 import Vision
 
 nonisolated enum BarcodeReader {
+    static func detect(inImageAt url: URL) async throws -> DetectedBarcode? {
+        firstBarcode(in: try await DetectBarcodesRequest().perform(on: url))
+    }
+
     static func payload(inImageAt url: URL) async throws -> String? {
-        firstPayload(in: try await DetectBarcodesRequest().perform(on: url))
+        try await detect(inImageAt: url)?.payload
     }
 
     static func payload(inImageData data: Data) async throws -> String? {
-        firstPayload(in: try await DetectBarcodesRequest().perform(on: data))
+        firstBarcode(in: try await DetectBarcodesRequest().perform(on: data))?.payload
     }
 
     /// Returns an `http` or `https` URL when the payload is a valid web address.
@@ -24,7 +28,11 @@ nonisolated enum BarcodeReader {
         return url
     }
 
-    private static func firstPayload(in observations: [BarcodeObservation]) -> String? {
-        observations.compactMap(\.payloadString).first { !$0.isEmpty }
+    private static func firstBarcode(in observations: [BarcodeObservation]) -> DetectedBarcode? {
+        guard let match = observations.first(where: { $0.payloadString?.isEmpty == false }),
+              let payload = match.payloadString else {
+            return nil
+        }
+        return DetectedBarcode(payload: payload, isQRCode: match.symbology == .qr)
     }
 }

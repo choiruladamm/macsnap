@@ -1,96 +1,84 @@
 import QuickLook
 import SwiftUI
 
+/// Main Library window combining a floating filter sidebar, toolbar controls, search, and capture views.
 struct LibraryView: View {
-    private nonisolated static let minColumnWidth = 180.0
-    private static let maxColumnWidth = 240.0
-    private nonisolated static let gridSpacing = 16.0
-    private static let gridPadding = 16.0
-    private static let columns = [
-        GridItem(.adaptive(minimum: minColumnWidth, maximum: maxColumnWidth), spacing: gridSpacing),
-    ]
+    let pinStore: PinStore
 
     @State private var store = LibraryStore()
-    @State private var columnCount = 1
     @State private var quickLookURL: URL?
-    @FocusState private var isGridFocused: Bool
+    @AppStorage(LibraryLayout.layoutModeStorageKey) private var layoutMode = LibraryLayoutMode.grid
+    @AppStorage(LibraryLayout.thumbnailSizeStorageKey) private var thumbnailSize = LibraryLayout.defaultThumbnailSize
+
+    init(pinStore: PinStore = .shared) {
+        self.pinStore = pinStore
+    }
 
     var body: some View {
-        ZStack {
-            if !store.filteredItems.isEmpty {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVGrid(columns: Self.columns, spacing: Self.gridSpacing) {
-                            ForEach(store.filteredItems) { item in
-                                LibraryGridItem(
-                                    item: item,
-                                    isSelected: store.selectedItemID == item.id,
-                                    thumbnailCache: store.thumbnailCache,
-                                    onSelect: { selectItem(item) },
-                                    onOpen: { store.open(item) },
-                                    onCopy: { store.copy(item) },
-                                    onPin: { store.pin(item) },
-                                    onReveal: { store.reveal(item) }
-                                )
-                            }
-                        }
-                        .onGeometryChange(for: Int.self) { geometry in
-                            Self.columnCount(forWidth: geometry.size.width)
-                        } action: { newCount in
-                            columnCount = newCount
-                        }
-                        .padding(Self.gridPadding)
-                    }
-                    .focusable()
-                    .focused($isGridFocused)
-                    .focusEffectDisabled()
-                    .onAppear {
-                        // The grid is rebuilt when results return mid-search; don't steal focus from the field.
-                        if store.searchText.isEmpty {
-                            isGridFocused = true
+        NavigationSplitView {
+            LibrarySidebarView(
+                selectedFilter: $store.selectedFilter,
+                countsByFilter: store.countsByFilter,
+                onRevealSaveFolder: store.revealSaveFolder
+            )
+        } detail: {
+            LibraryContentView(
+                store: store,
+                layoutMode: layoutMode,
+                thumbnailSize: clampedThumbnailSize,
+                quickLookURL: $quickLookURL
+            )
+            .navigationTitle(store.selectedFilter.title)
+            .navigationSubtitle(Text("^[\(store.filteredItems.count) item](inflect: true)"))
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Picker("View Mode", selection: $layoutMode) {
+                        ForEach(LibraryLayoutMode.allCases) { mode in
+                            Label(mode.title, systemImage: mode.systemImage)
+                                .tag(mode)
                         }
                     }
-                    .onKeyPress(.leftArrow) { moveSelectionHorizontally(by: -1) }
-                    .onKeyPress(.rightArrow) { moveSelectionHorizontally(by: 1) }
-                    .onKeyPress(.upArrow) { moveSelectionVertically(byRowDelta: -1) }
-                    .onKeyPress(.downArrow) { moveSelectionVertically(byRowDelta: 1) }
-                    .onKeyPress(.return) { openSelectedItem() }
-                    .onKeyPress(.space) { toggleQuickLook() }
-                    .onKeyPress(.escape) { dismissQuickLook() }
-                    .onKeyPress(characters: CharacterSet(charactersIn: "cC"), phases: .down) { press in
-                        handleCopyKeyPress(press)
-                    }
-                    .onChange(of: store.selectedItemID) { _, newID in
-                        if let newID {
-                            proxy.scrollTo(newID)
-                        }
-                        if quickLookURL != nil {
-                            quickLookURL = newID
-                        }
-                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .help("Switch between Grid and List view")
                 }
-            } else if !store.hasLoaded {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.items.isEmpty {
-                ContentUnavailableView(
-                    "No Captures Yet",
-                    systemImage: "photo.on.rectangle.angled",
-                    description: Text("Screenshots you take will appear here.")
-                )
-            } else {
-                ContentUnavailableView.search(text: store.searchText)
+
+                ToolbarItem(placement: .automatic) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "photo")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+
+                        Slider(
+                            value: $thumbnailSize,
+                            in: LibraryLayout.minThumbnailSize...LibraryLayout.maxThumbnailSize
+                        ) {
+                            Text("Thumbnail Size")
+                        }
+                        .labelsHidden()
+                        .controlSize(.mini)
+                        .frame(width: 84)
+                    }
+                    .padding(.horizontal, 6)
+                    .help("Adjust thumbnail size")
+                    .disabled(layoutMode == .list)
+                    .opacity(layoutMode == .list ? 0.45 : 1)
+                }
             }
         }
-        .frame(minWidth: 480, minHeight: 360)
+        .frame(minWidth: LibraryLayout.minWindowWidth, minHeight: LibraryLayout.minWindowHeight)
+        .searchable(text: $store.searchText, prompt: "Search captures and text")
+        .quickLookPreview($quickLookURL, in: store.filteredURLs)
         .task {
             await store.reload()
         }
         .task {
             await observeAppActivation()
         }
-        .searchable(text: $store.searchText, prompt: "Search captures and text")
-        .quickLookPreview($quickLookURL, in: store.filteredURLs)
+        .onChange(of: pinStore.pinnedURLs, initial: true) { _, newURLs in
+            store.updatePinnedURLs(newURLs)
+        }
         .onChange(of: quickLookURL) { _, newURL in
             if let newURL, store.selectedItemID != newURL {
                 store.selectedItemID = newURL
@@ -101,62 +89,18 @@ struct LibraryView: View {
                 quickLookURL = nil
             }
         }
+        .onDisappear {
+            store.cancelBackgroundWork()
+        }
+    }
+
+    private var clampedThumbnailSize: Double {
+        min(max(thumbnailSize, LibraryLayout.minThumbnailSize), LibraryLayout.maxThumbnailSize)
     }
 
     private func observeAppActivation() async {
         for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
             await store.reload()
         }
-    }
-
-    private func selectItem(_ item: CaptureItem) {
-        store.select(item)
-        isGridFocused = true
-    }
-
-    private func moveSelectionHorizontally(by delta: Int) -> KeyPress.Result {
-        store.moveSelectionHorizontally(by: delta)
-        return .handled
-    }
-
-    private func moveSelectionVertically(byRowDelta rowDelta: Int) -> KeyPress.Result {
-        store.moveSelectionVertically(byRowDelta: rowDelta, columns: columnCount)
-        return .handled
-    }
-
-    private func openSelectedItem() -> KeyPress.Result {
-        guard let item = store.selectedItem else { return .ignored }
-        store.open(item)
-        return .handled
-    }
-
-    private func toggleQuickLook() -> KeyPress.Result {
-        if quickLookURL != nil {
-            quickLookURL = nil
-            return .handled
-        }
-        guard let item = store.selectedItem else { return .ignored }
-        quickLookURL = item.url
-        return .handled
-    }
-
-    private func dismissQuickLook() -> KeyPress.Result {
-        guard quickLookURL != nil else { return .ignored }
-        quickLookURL = nil
-        return .handled
-    }
-
-    private func handleCopyKeyPress(_ press: KeyPress) -> KeyPress.Result {
-        guard press.modifiers.subtracting(.capsLock) == .command,
-              let item = store.selectedItem else {
-            return .ignored
-        }
-        store.copy(item)
-        return .handled
-    }
-
-    private nonisolated static func columnCount(forWidth width: Double) -> Int {
-        guard width > 0 else { return 1 }
-        return max(1, Int((width + gridSpacing) / (minColumnWidth + gridSpacing)))
     }
 }

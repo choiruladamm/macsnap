@@ -1,6 +1,7 @@
 import Foundation
+import ImageIO
 
-/// Scans the save folder off the main actor for captured PNGs and their optional `.txt` OCR sidecars.
+/// Scans the save folder off the main actor for captured PNGs, image dimensions, and optional `.txt` OCR sidecars.
 enum LibraryScanner {
     @concurrent
     static func scan(folder: URL) async -> [CaptureItem] {
@@ -42,14 +43,18 @@ enum LibraryScanner {
             } else {
                 ""
             }
+            let metadata = imageMetadata(for: url)
 
             items.append(
                 CaptureItem(
                     url: url,
                     fileName: url.lastPathComponent,
                     modificationDate: modificationDate,
+                    pixelWidth: metadata.width,
+                    pixelHeight: metadata.height,
                     ocrText: ocrText,
-                    hasOCRSidecar: sidecarURL != nil
+                    hasOCRSidecar: sidecarURL != nil,
+                    windowName: metadata.windowName
                 )
             )
         }
@@ -63,5 +68,26 @@ enum LibraryScanner {
         }
 
         return items
+    }
+
+    private nonisolated static func imageMetadata(for url: URL) -> (width: Int?, height: Int?, windowName: String?) {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (nil, nil, nil)
+        }
+
+        let width = properties[kCGImagePropertyPixelWidth] as? Int
+        let height = properties[kCGImagePropertyPixelHeight] as? Int
+        let png = properties[kCGImagePropertyPNGDictionary] as? [CFString: Any]
+        let rawTitle = (png?[kCGImagePropertyPNGTitle] as? String)
+            ?? (png?[kCGImagePropertyPNGDescription] as? String)
+        let cleaned = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let windowName: String? = if let cleaned, !cleaned.isEmpty, cleaned != url.lastPathComponent {
+            cleaned
+        } else {
+            nil
+        }
+        return (width, height, windowName)
     }
 }
