@@ -12,17 +12,16 @@ struct MacSnapApp: App {
 
     var body: some Scene {
         MenuBarExtra("MacSnap", systemImage: "camera.viewfinder") {
-            MenuContent(pinStore: PinStore.shared)
-        }
-        .onChange(of: appDelegate.libraryOpenRequest) {
-            openLibrary()
+            MenuContent(pinStore: PinStore.shared, onOpenLibrary: openLibrary)
         }
 
         Window("Library", id: LibraryWindow.id) {
-            LibraryView(openRequest: appDelegate.libraryOpenRequest)
+            LibraryView()
         }
         .defaultSize(width: 820, height: 560)
         .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .handlesExternalEvents(matching: [LibraryWindow.id])
 
         Settings {
             SettingsView()

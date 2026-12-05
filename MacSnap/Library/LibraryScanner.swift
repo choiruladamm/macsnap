@@ -36,7 +36,8 @@ enum LibraryScanner {
 
             let modificationDate = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
             let sidecarName = url.deletingPathExtension().appendingPathExtension("txt").lastPathComponent.lowercased()
-            let ocrText: String = if let sidecarURL = sidecarsByName[sidecarName] {
+            let sidecarURL = sidecarsByName[sidecarName]
+            let ocrText: String = if let sidecarURL {
                 (try? String(contentsOf: sidecarURL, encoding: .utf8)) ?? ""
             } else {
                 ""
@@ -47,7 +48,8 @@ enum LibraryScanner {
                     url: url,
                     fileName: url.lastPathComponent,
                     modificationDate: modificationDate,
-                    ocrText: ocrText
+                    ocrText: ocrText,
+                    hasOCRSidecar: sidecarURL != nil
                 )
             )
         }

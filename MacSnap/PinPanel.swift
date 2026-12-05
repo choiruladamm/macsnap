@@ -125,7 +125,7 @@ final class PinPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
             close()
             return true

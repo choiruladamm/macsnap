@@ -6,6 +6,7 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
     let fileName: String
     let modificationDate: Date
     let ocrText: String
+    let hasOCRSidecar: Bool
 
     var id: URL { url }
 

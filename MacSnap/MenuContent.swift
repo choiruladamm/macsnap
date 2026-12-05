@@ -2,9 +2,9 @@ import SwiftUI
 
 struct MenuContent: View {
     let pinStore: PinStore
+    let onOpenLibrary: () -> Void
 
     @Environment(\.openSettings) private var openSettings
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         if !ScreenPermission.isGranted {
@@ -29,7 +29,7 @@ struct MenuContent: View {
 
         Divider()
 
-        Button("Library…", action: openLibrary)
+        Button("Library…", action: onOpenLibrary)
 
         Button("Open Save Folder") {
             NSWorkspace.shared.open(SaveFolder.url)
@@ -55,10 +55,5 @@ struct MenuContent: View {
 
     private func capture(_ mode: CaptureMode) {
         Task { await Screenshot.capture(mode) }
-    }
-
-    private func openLibrary() {
-        openWindow(id: LibraryWindow.id)
-        NSApplication.shared.activate()
     }
 }
