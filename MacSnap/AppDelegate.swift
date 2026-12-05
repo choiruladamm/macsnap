@@ -5,6 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationDidFinishLaunching(_ notification: Notification) {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
+        Notifier.registerCategories(on: center)
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
@@ -28,5 +29,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         [.banner, .sound]
+    }
+
+    /// Opens the barcode URL when the user chooses the "Open" action or clicks the banner.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        guard response.actionIdentifier == Notifier.openActionIdentifier
+            || response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+            let urlString = response.notification.request.content.userInfo[Notifier.urlUserInfoKey] as? String,
+            let url = BarcodeReader.webURL(from: urlString)
+        else { return }
+        await MainActor.run {
+            _ = NSWorkspace.shared.open(url)
+        }
     }
 }
