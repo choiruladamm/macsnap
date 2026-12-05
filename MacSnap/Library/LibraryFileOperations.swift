@@ -13,8 +13,7 @@ enum LibraryFileOperations {
             trimmed = String(trimmed.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !trimmed.isEmpty,
-              trimmed != ".",
-              trimmed != "..",
+              !trimmed.hasPrefix("."), // hidden files drop out of the Library scan
               !trimmed.contains("/"),
               !trimmed.contains(":"),
               !trimmed.contains("\0") else {
@@ -45,8 +44,8 @@ enum LibraryFileOperations {
         let hasSidecar = fm.fileExists(atPath: sourceSidecar.path(percentEncoded: false))
         let destinationSidecar = sidecarURL(for: destinationPNG)
 
-        if hasSidecar,
-           !isCaseOnlyRename,
+        // Refuse even without a source sidecar: a leftover X.txt would become this capture's OCR text.
+        if !isCaseOnlyRename,
            fm.fileExists(atPath: destinationSidecar.path(percentEncoded: false)) {
             throw LibraryFileError.renameDestinationExists(fileName: destinationSidecar.lastPathComponent)
         }
