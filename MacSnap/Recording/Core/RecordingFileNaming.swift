@@ -8,10 +8,36 @@ import Foundation
 /// - F8c edit project sidecar (future): `MacSnap Recording YYYY-MM-DD at HH.mm.ss.macsnap-edit.json`
 nonisolated enum RecordingFileNaming {
     static let videoFileExtension = "mp4"
+    static let gifFileExtension = "gif"
     static let supportedVideoExtensions: Set<String> = ["mp4", "mov"]
     static let eventsSidecarSuffix = ".events.json"
     static let editProjectSidecarSuffix = ".macsnap-edit.json"
     static let zoomedExportSuffix = " (zoomed)"
+
+    /// Returns a collision-free `<name>.gif` URL next to `masterVideoURL`.
+    ///
+    /// Never overwrites an existing export.
+    static func gifExportURL(
+        for masterVideoURL: URL,
+        fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) }
+    ) -> URL {
+        let folder = masterVideoURL.deletingLastPathComponent()
+        let stem = masterVideoURL.deletingPathExtension().lastPathComponent
+
+        let firstCandidate = folder.appending(path: "\(stem).\(gifFileExtension)")
+        if !fileExists(firstCandidate) {
+            return firstCandidate
+        }
+
+        var suffix = 2
+        while true {
+            let candidate = folder.appending(path: "\(stem) \(suffix).\(gifFileExtension)")
+            if !fileExists(candidate) {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
 
     /// Returns a collision-free `<name> (zoomed).mp4` URL next to `masterVideoURL`.
     ///

@@ -110,8 +110,9 @@ nonisolated struct ZoomCameraTimeline: Sendable {
                     let initialFocus = segment.focus.clamped(forZoomLevel: safeZoom)
                     anchorX = initialFocus.x
                     anchorY = initialFocus.y
-                } else if let cursor = latestCursor {
-                    // Dead-zone follow: only pull the anchor when the cursor exits the central dead-zone.
+                } else if segment.source != .manual, let cursor = latestCursor {
+                    // Dead-zone follow for auto segments: only pull the anchor when the cursor exits the central dead-zone.
+                    // Manual / user-repositioned segments stay locked on their chosen `segment.focus`.
                     let deadZone = targetScale * min(max(config.deadZoneHalfFraction, 0.0), 0.45)
                     let dx = cursor.x - anchorX
                     let dy = cursor.y - anchorY

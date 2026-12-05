@@ -1,0 +1,351 @@
+import CoreGraphics
+import Foundation
+
+/// Pure, deterministic timeline editing operations for `RecordingEditProject`.
+///
+/// Enforces non-overlapping sorted zoom segments, minimum segment/trim durations,
+/// clamped zoom/focus values, and preview-tap-to-video coordinate inverse mapping.
+nonisolated enum RecordingTimelineEditor {
+    static let minSegmentDuration = 0.35
+    static let defaultNewSegmentDuration = 2.0
+    static let minZoomLevel = 1.1
+    static let maxZoomLevel = 3.0
+    static let defaultNewSegmentZoomLevel = 1.8
+
+    /// Sorts segments chronologically, clamps bounds/zoom/focus, and eliminates overlaps.
+    static func sanitizedSegments(_ segments: [ZoomSegment], totalDuration: Double) -> [ZoomSegment] {
+        let safeDuration = max(0.0, totalDuration.isFinite ? totalDuration : 0.0)
+        guard safeDuration >= minSegmentDuration else { return [] }
+
+        let sorted = segments.sorted { lhs, rhs in
+            if lhs.startTime != rhs.startTime {
+                lhs.startTime < rhs.startTime
+            } else {
+                lhs.endTime < rhs.endTime
+            }
+        }
+
+        var result: [ZoomSegment] = []
+        result.reserveCapacity(sorted.count)
+
+        for var segment in sorted {
+            let minStart = result.last?.endTime ?? 0.0
+            let start = min(max(segment.startTime, minStart), safeDuration)
+            let end = min(max(segment.endTime, start), safeDuration)
+            guard (end - start) >= minSegmentDuration else { continue }
+
+            segment.startTime = start
+            segment.endTime = end
+            segment.zoomLevel = clampedZoomLevel(segment.zoomLevel)
+            segment.focus = segment.focus.clampedUnit
+            result.append(segment)
+        }
+
+        return result
+    }
+
+    /// Moves a segment to `newStartTime` while preserving its duration and avoiding overlap with neighbors.
+    static func moveSegment(
+        id: UUID,
+        toStartTime newStartTime: Double,
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        var updated = project
+        var segments = sanitizedSegments(project.segments, totalDuration: totalDuration)
+        guard let index = segments.firstIndex(where: { $0.id == id }) else {
+            return project
+        }
+
+        let segment = segments[index]
+        let length = segment.duration
+        let lowerBound = index > 0 ? segments[index - 1].endTime : 0.0
+        let upperEnd = index + 1 < segments.count ? segments[index + 1].startTime : max(0.0, totalDuration)
+        let maxStart = max(lowerBound, upperEnd - length)
+        let clampedStart = min(max(newStartTime.isFinite ? newStartTime : lowerBound, lowerBound), maxStart)
+
+        segments[index].startTime = clampedStart
+        segments[index].endTime = min(upperEnd, clampedStart + length)
+        updated.segments = segments
+        return updated
+    }
+
+    /// Resizes a segment's leading edge while keeping it non-overlapping and >= `minSegmentDuration`.
+    static func resizeSegmentStart(
+        id: UUID,
+        to newStartTime: Double,
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        var updated = project
+        var segments = sanitizedSegments(project.segments, totalDuration: totalDuration)
+        guard let index = segments.firstIndex(where: { $0.id == id }) else {
+            return project
+        }
+
+        let lowerBound = index > 0 ? segments[index - 1].endTime : 0.0
+        let maxStart = max(lowerBound, segments[index].endTime - minSegmentDuration)
+        let clampedStart = min(max(newStartTime.isFinite ? newStartTime : lowerBound, lowerBound), maxStart)
+
+        segments[index].startTime = clampedStart
+        updated.segments = segments
+        return updated
+    }
+
+    /// Resizes a segment's trailing edge while keeping it non-overlapping and >= `minSegmentDuration`.
+    static func resizeSegmentEnd(
+        id: UUID,
+        to newEndTime: Double,
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        var updated = project
+        var segments = sanitizedSegments(project.segments, totalDuration: totalDuration)
+        guard let index = segments.firstIndex(where: { $0.id == id }) else {
+            return project
+        }
+
+        let upperBound = index + 1 < segments.count ? segments[index + 1].startTime : max(0.0, totalDuration)
+        let minEnd = min(upperBound, segments[index].startTime + minSegmentDuration)
+        let clampedEnd = min(max(newEndTime.isFinite ? newEndTime : upperBound, minEnd), upperBound)
+
+        segments[index].endTime = clampedEnd
+        updated.segments = segments
+        return updated
+    }
+
+    /// Inserts a manual zoom segment at `playheadTime` (or in the nearest available gap if occupied).
+    ///
+    /// Returns `insertedSegment == nil` only when no free gap of at least `minSegmentDuration` exists.
+    static func addSegment(
+        at playheadTime: Double,
+        zoomLevel: Double = defaultNewSegmentZoomLevel,
+        focus: ZoomFocusPoint = .center,
+        preferredDuration: Double = defaultNewSegmentDuration,
+        id: UUID = UUID(),
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> (project: RecordingEditProject, insertedSegment: ZoomSegment?) {
+        let safeDuration = max(0.0, totalDuration.isFinite ? totalDuration : 0.0)
+        guard safeDuration >= minSegmentDuration else {
+            return (project, nil)
+        }
+
+        let segments = sanitizedSegments(project.segments, totalDuration: safeDuration)
+        let targetDuration = max(minSegmentDuration, preferredDuration)
+        let clampedPlayhead = min(max(playheadTime.isFinite ? playheadTime : 0.0, 0.0), safeDuration)
+
+        // Collect all non-overlapping free intervals on `0...safeDuration`.
+        var gaps: [(start: Double, end: Double)] = []
+        var cursor = 0.0
+        for segment in segments {
+            if segment.startTime - cursor >= minSegmentDuration {
+                gaps.append((cursor, segment.startTime))
+            }
+            cursor = max(cursor, segment.endTime)
+        }
+        if safeDuration - cursor >= minSegmentDuration {
+            gaps.append((cursor, safeDuration))
+        }
+
+        guard !gaps.isEmpty else {
+            return (project, nil)
+        }
+
+        // Prefer the gap containing `clampedPlayhead`, otherwise the nearest gap after (or before) it.
+        let chosenGap: (start: Double, end: Double)
+        if let containing = gaps.first(where: { clampedPlayhead >= $0.start && clampedPlayhead <= $0.end }) {
+            chosenGap = containing
+        } else if let nextAfter = gaps.first(where: { $0.start >= clampedPlayhead }) {
+            chosenGap = nextAfter
+        } else {
+            chosenGap = gaps[gaps.count - 1]
+        }
+
+        let gapLength = chosenGap.end - chosenGap.start
+        let segmentLength = min(targetDuration, gapLength)
+        let desiredStart: Double
+        if clampedPlayhead >= chosenGap.start && clampedPlayhead <= chosenGap.end {
+            desiredStart = min(max(clampedPlayhead, chosenGap.start), chosenGap.end - segmentLength)
+        } else {
+            desiredStart = chosenGap.start
+        }
+
+        let newSegment = ZoomSegment(
+            id: id,
+            startTime: desiredStart,
+            endTime: desiredStart + segmentLength,
+            zoomLevel: clampedZoomLevel(zoomLevel),
+            focus: focus.clampedUnit,
+            source: .manual
+        )
+
+        var updated = project
+        updated.segments = sanitizedSegments(segments + [newSegment], totalDuration: safeDuration)
+        return (updated, newSegment)
+    }
+
+    static func deleteSegment(
+        id: UUID,
+        in project: RecordingEditProject
+    ) -> RecordingEditProject {
+        var updated = project
+        updated.segments.removeAll { $0.id == id }
+        return updated
+    }
+
+    static func updateSegmentZoomLevel(
+        id: UUID,
+        zoomLevel: Double,
+        in project: RecordingEditProject
+    ) -> RecordingEditProject {
+        var updated = project
+        guard let index = updated.segments.firstIndex(where: { $0.id == id }) else {
+            return project
+        }
+        updated.segments[index].zoomLevel = clampedZoomLevel(zoomLevel)
+        return updated
+    }
+
+    static func updateSegmentFocus(
+        id: UUID,
+        focus: ZoomFocusPoint,
+        in project: RecordingEditProject
+    ) -> RecordingEditProject {
+        var updated = project
+        guard let index = updated.segments.firstIndex(where: { $0.id == id }) else {
+            return project
+        }
+        updated.segments[index].focus = focus.clampedUnit
+        updated.segments[index].source = .manual
+        return updated
+    }
+
+    static func setTrimStart(
+        _ newStart: Double,
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        var updated = project
+        updated.trimRange = project.trimRange.movingStart(to: newStart, totalDuration: totalDuration)
+        return updated
+    }
+
+    static func setTrimEnd(
+        _ newEnd: Double,
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        var updated = project
+        updated.trimRange = project.trimRange.movingEnd(to: newEnd, totalDuration: totalDuration)
+        return updated
+    }
+
+    static func resetTrim(
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        var updated = project
+        updated.trimRange = .full(duration: totalDuration)
+        return updated
+    }
+
+    static func resetAutoSegments(
+        eventLog: RecordingEventLog?,
+        plannerConfig: ZoomPlannerConfig,
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        var updated = project
+        let planned: [ZoomSegment] = if let eventLog {
+            ZoomPlanner.plan(log: eventLog, config: plannerConfig)
+        } else {
+            []
+        }
+        updated.segments = sanitizedSegments(planned, totalDuration: totalDuration)
+        return updated
+    }
+
+    static func activeSegment(at time: Double, in project: RecordingEditProject) -> ZoomSegment? {
+        project.segments.first { $0.contains(time: time) }
+    }
+
+    static func clampedZoomLevel(_ zoomLevel: Double) -> Double {
+        guard zoomLevel.isFinite else { return defaultNewSegmentZoomLevel }
+        return min(max(zoomLevel, minZoomLevel), maxZoomLevel)
+    }
+
+    /// Maps a normalized `[0, 1] × [0, 1]` click location inside the rendered video frame back to
+    /// normalized source-video coordinates, accounting for the active `cameraRect`.
+    static func focusPointFromPreviewTap(
+        normalizedPoint: ZoomFocusPoint,
+        cameraRect: CameraRect
+    ) -> ZoomFocusPoint {
+        let clamped = normalizedPoint.clampedUnit
+        let mappedX = cameraRect.x + clamped.x * cameraRect.width
+        let mappedY = cameraRect.y + clamped.y * cameraRect.height
+        return ZoomFocusPoint(x: mappedX, y: mappedY).clampedUnit
+    }
+
+    /// Projects a source-video normalized focus point into normalized `[0, 1] × [0, 1]` preview
+    /// coordinates through `cameraRect` so a focus reticle aligns with the zoomed video frame.
+    static func previewPoint(
+        for focus: ZoomFocusPoint,
+        cameraRect: CameraRect
+    ) -> ZoomFocusPoint {
+        let u = cameraRect.width > 0 ? (focus.x - cameraRect.x) / cameraRect.width : 0.5
+        let v = cameraRect.height > 0 ? (focus.y - cameraRect.y) / cameraRect.height : 0.5
+        return ZoomFocusPoint(x: u, y: v)
+    }
+
+    /// Computes the aspect-fitted video display rect inside a preview container of `containerSize`,
+    /// taking optional `RecordingFrameStyle` padding into account.
+    static func videoContentRect(
+        in containerSize: CGSize,
+        outputSize: CGSize,
+        sourceSize: CGSize,
+        frameStyle: RecordingFrameStyle
+    ) -> CGRect {
+        let containerW = max(1.0, Double(containerSize.width))
+        let containerH = max(1.0, Double(containerSize.height))
+        let outW = max(1.0, Double(outputSize.width))
+        let outH = max(1.0, Double(outputSize.height))
+
+        let outAspect = outW / outH
+        let fittedW: Double
+        let fittedH: Double
+        if containerW / containerH > outAspect {
+            fittedH = containerH
+            fittedW = containerH * outAspect
+        } else {
+            fittedW = containerW
+            fittedH = containerW / outAspect
+        }
+        let fittedOriginX = (containerW - fittedW) * 0.5
+        let fittedOriginY = (containerH - fittedH) * 0.5
+        let fittedRect = CGRect(x: fittedOriginX, y: fittedOriginY, width: fittedW, height: fittedH)
+
+        guard frameStyle.isEnabled else {
+            return fittedRect
+        }
+
+        let padding = min(max(frameStyle.paddingFraction, 0.0), 0.25)
+        let availW = max(1.0, fittedW * (1.0 - padding * 2.0))
+        let availH = max(1.0, fittedH * (1.0 - padding * 2.0))
+        let srcAspect = max(1.0, Double(sourceSize.width)) / max(1.0, Double(sourceSize.height))
+
+        let innerW: Double
+        let innerH: Double
+        if availW / availH > srcAspect {
+            innerH = availH
+            innerW = availH * srcAspect
+        } else {
+            innerW = availW
+            innerH = availW / srcAspect
+        }
+
+        let innerX = fittedOriginX + (fittedW - innerW) * 0.5
+        let innerY = fittedOriginY + (fittedH - innerH) * 0.5
+        return CGRect(x: innerX, y: innerY, width: innerW, height: innerH)
+    }
+}

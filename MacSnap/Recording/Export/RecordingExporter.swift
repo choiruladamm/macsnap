@@ -13,6 +13,7 @@ nonisolated enum RecordingExporter {
     ///   - masterVideoURL: The F8a raw master recording (read-only).
     ///   - eventLogURL: Optional path to `<name>.events.json` (defaults to `RecordingFileNaming.eventsSidecarURL(for:)`).
     ///   - overrideSegments: Optional pre-edited segments (used by F8c editor); when `nil`, `ZoomPlanner` runs automatically.
+    ///   - trimRange: Optional non-destructive start/end trim range on the master timeline.
     ///   - outputURL: Optional explicit output URL; when `nil`, creates a collision-free `<name> (zoomed).mp4` next to the master.
     ///   - config: Codec, resolution, planner, cursor, and frame style configuration.
     ///   - onProgress: Progress callback receiving values in `0.0...1.0`.
@@ -21,6 +22,7 @@ nonisolated enum RecordingExporter {
         masterVideoURL: URL,
         eventLogURL: URL? = nil,
         overrideSegments: [ZoomSegment]? = nil,
+        trimRange: RecordingTrimRange? = nil,
         outputURL: URL? = nil,
         config: RecordingExportConfig = .default,
         onProgress: (@Sendable (Double) -> Void)? = nil
@@ -74,6 +76,14 @@ nonisolated enum RecordingExporter {
         exportSession.videoComposition = videoComposition
         exportSession.shouldOptimizeForNetworkUse = true
 
+        let resolvedTrim = trimRange?.clamped(to: videoInfo.duration.seconds)
+        if let resolvedTrim, resolvedTrim.isTrimmed(totalDuration: videoInfo.duration.seconds) {
+            let start = CMTime(seconds: resolvedTrim.startTime, preferredTimescale: 600)
+            let duration = CMTime(seconds: resolvedTrim.duration, preferredTimescale: 600)
+            exportSession.timeRange = CMTimeRange(start: start, duration: duration)
+        }
+        let exportedDuration = resolvedTrim?.duration ?? renderPlan.duration
+
         onProgress?(0.0)
 
         let states = exportSession.states(updateInterval: 0.1)
@@ -118,7 +128,7 @@ nonisolated enum RecordingExporter {
         return RecordingExportResult(
             outputURL: finalURL,
             outputSize: renderPlan.outputSize,
-            duration: renderPlan.duration,
+            duration: exportedDuration,
             segmentCount: renderPlan.segments.count
         )
     }
