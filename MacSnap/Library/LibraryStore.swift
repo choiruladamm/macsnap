@@ -24,6 +24,7 @@ final class LibraryStore {
     private(set) var filteredURLs: [URL] = []
     private(set) var dateGroups: [CaptureDateGroup] = []
     private(set) var countsByFilter: [LibraryFilter: Int] = [:]
+    private(set) var tagCounts: [LibraryTagCount] = []
     private(set) var pinnedURLs: Set<URL> = []
     private(set) var hasLoaded = false
     private(set) var trashUndoCount = 0
@@ -32,9 +33,15 @@ final class LibraryStore {
     var isErrorPresented = false
     private(set) var renamingItemID: URL?
     var renameDraft = ""
+    var isAddingCustomTag = false
+    var customTagDraft = ""
 
     var isRenaming: Bool {
         renamingItemID != nil
+    }
+
+    var customTagNames: [String] {
+        tagCounts.map(\.name).filter { !FinderTag.standardNameSet.contains($0) }
     }
 
     @ObservationIgnored private var activeReloadTask: Task<Void, Never>?
@@ -43,6 +50,7 @@ final class LibraryStore {
     @ObservationIgnored private var barcodeScanKeys: Set<String> = []
     @ObservationIgnored private var lastReloadFinishedAt: ContinuousClock.Instant?
     @ObservationIgnored private var trashUndoStack: [TrashUndoBatch] = []
+    @ObservationIgnored private var customTagTargets: [CaptureItem] = []
     @ObservationIgnored private var isUpdatingSelectionInternally = false
 
     var canUndoTrash: Bool {
@@ -416,6 +424,59 @@ final class LibraryStore {
         trash([item], undoManager: undoManager)
     }
 
+    func toggleTag(_ tagName: String, for targetItems: [CaptureItem]) {
+        guard !targetItems.isEmpty else { return }
+        let shouldAdd = !targetItems.allSatisfy { $0.tags.contains(tagName) }
+        applyTag(tagName, adding: shouldAdd, to: targetItems)
+    }
+
+    func beginAddingCustomTag(for targetItems: [CaptureItem]) {
+        guard !targetItems.isEmpty else { return }
+        customTagTargets = targetItems
+        customTagDraft = ""
+        isAddingCustomTag = true
+    }
+
+    func commitCustomTag() {
+        let targets = customTagTargets
+        let draft = customTagDraft
+        cancelCustomTag()
+
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !targets.isEmpty else { return }
+        applyTag(trimmed, adding: true, to: targets)
+    }
+
+    func cancelCustomTag() {
+        isAddingCustomTag = false
+        customTagDraft = ""
+        customTagTargets = []
+    }
+
+    private func applyTag(_ tagName: String, adding: Bool, to targetItems: [CaptureItem]) {
+        let folder = folderURL
+        enqueueFileOperation { [weak self] in
+            let (updated, errors) = await LibraryFileOperations.applyTag(tagName, adding: adding, to: targetItems)
+            guard let self, self.folderURL == folder else { return }
+
+            if !updated.isEmpty {
+                let updatedByID = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
+                for index in self.items.indices {
+                    if let replacement = updatedByID[self.items[index].id] {
+                        self.items[index] = replacement
+                    }
+                }
+                self.updateCounts()
+                self.updateFilteredItems()
+                self.lastReloadFinishedAt = .now
+            }
+
+            if let firstError = errors.first {
+                self.presentError(firstError.localizedDescription)
+            }
+        }
+    }
+
     /// Moves `targetItems` (and any matching `.txt` OCR sidecars) to Trash and registers Undo.
     func trash(_ targetItems: [CaptureItem], undoManager: UndoManager? = nil) {
         guard !targetItems.isEmpty else { return }
@@ -558,6 +619,7 @@ final class LibraryStore {
         cancelBackgroundWork()
         thumbnailCache.removeAll()
         cancelRenaming()
+        cancelCustomTag()
         setSelection([], primary: nil, anchor: nil)
         trashUndoStack.removeAll()
         trashUndoCount = 0
@@ -739,10 +801,20 @@ final class LibraryStore {
         let now = Date.now
         let calendar = Calendar.current
         var counts: [LibraryFilter: Int] = [:]
-        for filter in LibraryFilter.allCases {
+        for filter in LibraryFilter.builtInFilters {
             counts[filter] = items.count { filter.matches($0, pinnedURLs: pinnedURLs, now: now, calendar: calendar) }
         }
         countsByFilter = counts
+
+        var rawTagCounts: [String: Int] = [:]
+        for item in items {
+            for tag in Set(item.tags) {
+                rawTagCounts[tag, default: 0] += 1
+            }
+        }
+        tagCounts = rawTagCounts
+            .map { LibraryTagCount(name: $0.key, count: $0.value) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private func updateFilteredItems() {

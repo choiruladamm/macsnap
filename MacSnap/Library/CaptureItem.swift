@@ -13,6 +13,7 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
     let hasOCRSidecar: Bool
     let windowName: String?
     let barcode: DetectedBarcode?
+    let tags: [String]
 
     init(
         url: URL,
@@ -24,7 +25,8 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
         ocrText: String,
         hasOCRSidecar: Bool,
         windowName: String? = nil,
-        barcode: DetectedBarcode? = nil
+        barcode: DetectedBarcode? = nil,
+        tags: [String] = []
     ) {
         self.url = url
         self.standardizedURL = url.standardizedFileURL
@@ -37,6 +39,7 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
         self.hasOCRSidecar = hasOCRSidecar
         self.windowName = windowName
         self.barcode = barcode
+        self.tags = tags
     }
 
     var id: URL { url }
@@ -118,6 +121,7 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
             || (barcode?.payload.localizedStandardContains(query) ?? false)
             || (windowName?.localizedStandardContains(query) ?? false)
             || fileName.localizedStandardContains(query)
+            || tags.contains { $0.localizedStandardContains(query) }
     }
 
     func withBarcode(_ barcode: DetectedBarcode?) -> CaptureItem {
@@ -131,7 +135,8 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
             ocrText: ocrText,
             hasOCRSidecar: hasOCRSidecar,
             windowName: windowName,
-            barcode: barcode
+            barcode: barcode,
+            tags: tags
         )
     }
 
@@ -146,7 +151,24 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
             ocrText: ocrText,
             hasOCRSidecar: hasOCRSidecar,
             windowName: windowName,
-            barcode: barcode
+            barcode: barcode,
+            tags: tags
+        )
+    }
+
+    func withTags(_ newTags: [String]) -> CaptureItem {
+        CaptureItem(
+            url: url,
+            fileName: fileName,
+            modificationDate: modificationDate,
+            fileSize: fileSize,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            ocrText: ocrText,
+            hasOCRSidecar: hasOCRSidecar,
+            windowName: windowName,
+            barcode: barcode,
+            tags: newTags
         )
     }
 

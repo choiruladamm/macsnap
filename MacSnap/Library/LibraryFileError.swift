@@ -9,6 +9,8 @@ nonisolated enum LibraryFileError: LocalizedError, Sendable {
     case invalidRenameName
     case renameDestinationExists(fileName: String)
     case renameFailed(fileName: String, reason: String)
+    case invalidTagName
+    case tagUpdateFailed(fileName: String, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -26,6 +28,10 @@ nonisolated enum LibraryFileError: LocalizedError, Sendable {
             "Couldn’t rename because “\(fileName)” already exists."
         case let .renameFailed(fileName, reason):
             "Couldn’t rename “\(fileName)”: \(reason)"
+        case .invalidTagName:
+            "Enter a non-empty tag name."
+        case let .tagUpdateFailed(fileName, reason):
+            "Couldn’t update tags on “\(fileName)”: \(reason)"
         }
     }
 }

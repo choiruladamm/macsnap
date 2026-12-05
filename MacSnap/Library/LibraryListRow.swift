@@ -54,6 +54,10 @@ struct LibraryListRow: View {
                         .truncationMode(.tail)
                 }
 
+                if !isRenaming {
+                    LibraryTagDotsView(tags: item.tags)
+                }
+
                 if isPinned {
                     Image(systemName: "pin.fill")
                         .font(.caption)
@@ -96,6 +100,9 @@ struct LibraryListRow: View {
 
     private var accessibilityLabelText: String {
         var parts = [item.displayTitle, item.kind.title, item.subtitleText(showingFileSize: showsFileSize)]
+        if !item.tags.isEmpty {
+            parts.append("Tags: \(item.tags.formatted())")
+        }
         if isPinned {
             parts.append("Pinned")
         }

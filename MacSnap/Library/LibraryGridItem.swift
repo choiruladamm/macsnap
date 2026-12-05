@@ -9,6 +9,7 @@ struct LibraryGridItem: View {
     @Binding var renameDraft: String
     let showsFileSize: Bool
     let actionTargets: [CaptureItem]
+    let customTagNames: [String]
     let thumbnailCache: ThumbnailCache
     let onSelect: (NSEvent.ModifierFlags) -> Void
     let onOpen: ([CaptureItem]) -> Void
@@ -17,6 +18,8 @@ struct LibraryGridItem: View {
     let onRename: (CaptureItem) -> Void
     let onCommitRename: () -> Void
     let onCancelRename: () -> Void
+    let onToggleTag: (String, [CaptureItem]) -> Void
+    let onAddCustomTag: ([CaptureItem]) -> Void
     let onReveal: ([CaptureItem]) -> Void
     let onTrash: ([CaptureItem]) -> Void
 
@@ -93,8 +96,13 @@ struct LibraryGridItem: View {
                         .monospacedDigit()
                         .lineLimit(1)
 
-                    if isPinned {
+                    if !item.tags.isEmpty || isPinned {
                         Spacer(minLength: 4)
+                    }
+
+                    LibraryTagDotsView(tags: item.tags)
+
+                    if isPinned {
                         Image(systemName: "pin.fill")
                             .font(.caption)
                             .foregroundStyle(.tint)
@@ -117,10 +125,13 @@ struct LibraryGridItem: View {
         .contextMenu {
             LibraryItemContextMenu(
                 items: actionTargets,
+                customTagNames: customTagNames,
                 onOpen: onOpen,
                 onCopy: onCopy,
                 onPin: onPin,
                 onRename: onRename,
+                onToggleTag: onToggleTag,
+                onAddCustomTag: onAddCustomTag,
                 onReveal: onReveal,
                 onTrash: onTrash
             )
@@ -179,6 +190,9 @@ struct LibraryGridItem: View {
 
     private var accessibilityLabelText: String {
         var parts = [item.displayTitle, item.kind.title, item.subtitleText(showingFileSize: showsFileSize)]
+        if !item.tags.isEmpty {
+            parts.append("Tags: \(item.tags.formatted())")
+        }
         if isPinned {
             parts.append("Pinned")
         }

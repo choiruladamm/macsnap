@@ -195,6 +195,7 @@ struct LibraryContentView: View {
                     renameDraft: $store.renameDraft,
                     showsFileSize: store.sortOrder == .size,
                     actionTargets: store.actionTargets(for: item),
+                    customTagNames: store.customTagNames,
                     thumbnailCache: store.thumbnailCache,
                     onSelect: { modifiers in selectItem(item, modifiers: modifiers) },
                     onOpen: { store.open($0) },
@@ -203,6 +204,8 @@ struct LibraryContentView: View {
                     onRename: { store.beginRenaming($0) },
                     onCommitRename: { store.commitRename() },
                     onCancelRename: { store.cancelRenaming() },
+                    onToggleTag: { tag, targets in store.toggleTag(tag, for: targets) },
+                    onAddCustomTag: { store.beginAddingCustomTag(for: $0) },
                     onReveal: { store.reveal($0) },
                     onTrash: { store.trash($0, undoManager: undoManager) }
                 )
@@ -220,6 +223,7 @@ struct LibraryContentView: View {
             renamingItemID: store.renamingItemID,
             renameDraft: $store.renameDraft,
             showsFileSize: store.sortOrder == .size,
+            customTagNames: store.customTagNames,
             thumbnailCache: store.thumbnailCache,
             onOpen: { store.open($0) },
             onCopy: { store.copy($0) },
@@ -227,6 +231,8 @@ struct LibraryContentView: View {
             onRename: { store.beginRenaming($0) },
             onCommitRename: { store.commitRename() },
             onCancelRename: { store.cancelRenaming() },
+            onToggleTag: { tag, targets in store.toggleTag(tag, for: targets) },
+            onAddCustomTag: { store.beginAddingCustomTag(for: $0) },
             onReveal: { store.reveal($0) },
             onTrash: { store.trash($0, undoManager: undoManager) }
         )

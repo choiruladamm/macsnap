@@ -70,6 +70,73 @@ enum LibraryFileOperations {
         return item.renamed(to: destinationPNG)
     }
 
+    nonisolated static func normalizedTagName(from rawName: String) throws -> String {
+        let trimmed = rawName
+            .replacing("\n", with: " ")
+            .replacing("\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LibraryFileError.invalidTagName
+        }
+        return trimmed
+    }
+
+    /// Adds or removes a Finder tag (`URLResourceValues.tagNames`) on every capture in `items`.
+    @concurrent
+    static func applyTag(
+        _ rawTagName: String,
+        adding: Bool,
+        to items: [CaptureItem]
+    ) async -> (updated: [CaptureItem], errors: [LibraryFileError]) {
+        let tagName: String
+        do {
+            tagName = try normalizedTagName(from: rawTagName)
+        } catch let error as LibraryFileError {
+            return ([], [error])
+        } catch {
+            return ([], [.invalidTagName])
+        }
+
+        var updated: [CaptureItem] = []
+        var errors: [LibraryFileError] = []
+
+        for item in items {
+            var nextTags = item.tags
+            if adding {
+                if !nextTags.contains(tagName) {
+                    nextTags.append(tagName)
+                }
+            } else {
+                nextTags.removeAll { $0 == tagName }
+            }
+
+            if nextTags == item.tags {
+                updated.append(item)
+                continue
+            }
+
+            do {
+                try setTags(nextTags, on: item.url)
+                updated.append(item.withTags(nextTags))
+            } catch {
+                errors.append(.tagUpdateFailed(fileName: item.fileName, reason: error.localizedDescription))
+            }
+        }
+
+        return (updated, errors)
+    }
+
+    private nonisolated static func setTags(_ tags: [String], on url: URL) throws {
+        if #available(macOS 26, *) {
+            var mutableURL = url
+            var values = URLResourceValues()
+            values.tagNames = tags
+            try mutableURL.setResourceValues(values)
+        } else {
+            try (url as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+        }
+    }
+
     @concurrent
     static func trash(_ items: [CaptureItem]) async -> (trashed: [TrashedCapture], errors: [LibraryFileError]) {
         let fm = FileManager.default

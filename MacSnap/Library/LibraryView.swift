@@ -24,6 +24,7 @@ struct LibraryView: View {
             LibrarySidebarView(
                 selectedFilter: $store.selectedFilter,
                 countsByFilter: store.countsByFilter,
+                tagCounts: store.tagCounts,
                 saveFolderDisplayPath: saveFolder.displayPath,
                 onRevealSaveFolder: store.revealSaveFolder
             )
@@ -127,6 +128,17 @@ struct LibraryView: View {
             }
         } message: {
             Text(store.activeErrorMessage ?? "")
+        }
+        .alert("New Tag", isPresented: $store.isAddingCustomTag) {
+            TextField("Tag Name", text: $store.customTagDraft)
+            Button("Add") {
+                store.commitCustomTag()
+            }
+            Button("Cancel", role: .cancel) {
+                store.cancelCustomTag()
+            }
+        } message: {
+            Text("Enter a Finder tag name to apply to the selected capture.")
         }
     }
 

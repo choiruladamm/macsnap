@@ -10,6 +10,7 @@ struct LibraryListView: View {
     let renamingItemID: URL?
     @Binding var renameDraft: String
     let showsFileSize: Bool
+    let customTagNames: [String]
     let thumbnailCache: ThumbnailCache
     let onOpen: ([CaptureItem]) -> Void
     let onCopy: ([CaptureItem]) -> Void
@@ -17,6 +18,8 @@ struct LibraryListView: View {
     let onRename: (CaptureItem) -> Void
     let onCommitRename: () -> Void
     let onCancelRename: () -> Void
+    let onToggleTag: (String, [CaptureItem]) -> Void
+    let onAddCustomTag: ([CaptureItem]) -> Void
     let onReveal: ([CaptureItem]) -> Void
     let onTrash: ([CaptureItem]) -> Void
 
@@ -69,10 +72,13 @@ struct LibraryListView: View {
             .contextMenu(forSelectionType: URL.self) { selectedIDs in
                 LibraryItemContextMenu(
                     items: resolvedItems(for: selectedIDs),
+                    customTagNames: customTagNames,
                     onOpen: onOpen,
                     onCopy: onCopy,
                     onPin: onPin,
                     onRename: onRename,
+                    onToggleTag: onToggleTag,
+                    onAddCustomTag: onAddCustomTag,
                     onReveal: onReveal,
                     onTrash: onTrash
                 )
