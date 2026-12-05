@@ -37,12 +37,23 @@ final class LibraryStore {
     @ObservationIgnored private var barcodeScanKeys: Set<String> = []
     @ObservationIgnored private var lastReloadFinishedAt: ContinuousClock.Instant?
     @ObservationIgnored private var trashUndoStack: [TrashUndoBatch] = []
+    @ObservationIgnored private var isUpdatingSelectionInternally = false
 
     var canUndoTrash: Bool {
         trashUndoCount > 0
     }
 
-    var selectedItemID: URL?
+    var selectedItemIDs: Set<URL> = [] {
+        didSet {
+            guard !isUpdatingSelectionInternally else { return }
+            syncSelectionAnchors(previous: oldValue)
+        }
+    }
+
+    /// Most recently focused item within `selectedItemIDs`; drives arrow navigation and Quick Look.
+    private(set) var primarySelectedItemID: URL?
+    /// Anchor item for Shift-click and Shift-arrow range selection.
+    private(set) var selectionAnchorID: URL?
 
     var selectedFilter: LibraryFilter = .all {
         didSet {
@@ -60,9 +71,21 @@ final class LibraryStore {
         }
     }
 
-    var selectedItem: CaptureItem? {
-        guard let selectedItemID else { return nil }
-        return filteredItems.first { $0.id == selectedItemID }
+    var selectedItems: [CaptureItem] {
+        guard !selectedItemIDs.isEmpty else { return [] }
+        return filteredItems.filter { selectedItemIDs.contains($0.id) }
+    }
+
+    var selectedURLsInDisplayOrder: [URL] {
+        selectedItems.map(\.url)
+    }
+
+    var primarySelectedItem: CaptureItem? {
+        if let primarySelectedItemID,
+           let match = filteredItems.first(where: { $0.id == primarySelectedItemID }) {
+            return match
+        }
+        return selectedItems.first
     }
 
     var isSearching: Bool {
@@ -138,24 +161,111 @@ final class LibraryStore {
     }
 
     func select(_ item: CaptureItem) {
-        selectedItemID = item.id
+        setSelection([item.id], primary: item.id, anchor: item.id)
     }
 
-    func moveSelectionHorizontally(by delta: Int) {
+    func selectOnly(id: URL) {
+        setSelection([id], primary: id, anchor: id)
+    }
+
+    func handleClick(on item: CaptureItem, modifiers: NSEvent.ModifierFlags) {
+        let isCommand = modifiers.contains(.command)
+        let isShift = modifiers.contains(.shift)
+
+        if isShift {
+            let anchorID = selectionAnchorID ?? primarySelectedItemID
+            if let anchorID,
+               let anchorIndex = filteredItems.firstIndex(where: { $0.id == anchorID }),
+               let targetIndex = filteredItems.firstIndex(where: { $0.id == item.id }) {
+                let lower = min(anchorIndex, targetIndex)
+                let upper = max(anchorIndex, targetIndex)
+                let rangeIDs = Set(filteredItems[lower...upper].map(\.id))
+                let nextSelection = isCommand ? selectedItemIDs.union(rangeIDs) : rangeIDs
+                setSelection(nextSelection, primary: item.id, anchor: anchorID)
+                return
+            }
+            setSelection([item.id], primary: item.id, anchor: item.id)
+            return
+        }
+
+        if isCommand {
+            var nextSelection = selectedItemIDs
+            if nextSelection.contains(item.id) {
+                nextSelection.remove(item.id)
+                let nextPrimary: URL? = if primarySelectedItemID == item.id {
+                    filteredItems.first { nextSelection.contains($0.id) }?.id
+                } else {
+                    primarySelectedItemID
+                }
+                let nextAnchor: URL? = if selectionAnchorID == item.id {
+                    nextPrimary
+                } else {
+                    selectionAnchorID
+                }
+                setSelection(nextSelection, primary: nextPrimary, anchor: nextAnchor)
+            } else {
+                nextSelection.insert(item.id)
+                setSelection(nextSelection, primary: item.id, anchor: item.id)
+            }
+            return
+        }
+
+        setSelection([item.id], primary: item.id, anchor: item.id)
+    }
+
+    func selectAll() {
         guard !filteredItems.isEmpty else { return }
-        guard let currentIndex = selectedIndex() else {
-            selectedItemID = filteredItems.first?.id
+        let allIDs = Set(filteredItems.map(\.id))
+        let primary = primarySelectedItemID.flatMap { allIDs.contains($0) ? $0 : nil } ?? filteredItems.first?.id
+        let anchor = selectionAnchorID.flatMap { allIDs.contains($0) ? $0 : nil } ?? primary
+        setSelection(allIDs, primary: primary, anchor: anchor)
+    }
+
+    func actionTargets(for item: CaptureItem) -> [CaptureItem] {
+        if selectedItemIDs.contains(item.id), selectedItemIDs.count > 1 {
+            selectedItems
+        } else {
+            [item]
+        }
+    }
+
+    func items(for ids: Set<URL>) -> [CaptureItem] {
+        guard !ids.isEmpty else { return [] }
+        return filteredItems.filter { ids.contains($0.id) }
+    }
+
+    func dragURLs(for draggedIDs: [URL]) -> [URL] {
+        if draggedIDs.count == 1,
+           let id = draggedIDs.first,
+           selectedItemIDs.contains(id),
+           selectedItemIDs.count > 1 {
+            return selectedURLsInDisplayOrder
+        }
+        let idSet = Set(draggedIDs)
+        let ordered = filteredItems.filter { idSet.contains($0.id) }.map(\.url)
+        return ordered.isEmpty ? draggedIDs : ordered
+    }
+
+    func moveSelectionHorizontally(by delta: Int, extending: Bool = false) {
+        guard !filteredItems.isEmpty else { return }
+        guard let currentIndex = primarySelectedIndex() else {
+            if let first = filteredItems.first {
+                select(first)
+            }
             return
         }
         let targetIndex = min(max(currentIndex + delta, 0), filteredItems.count - 1)
-        selectedItemID = filteredItems[targetIndex].id
+        let targetID = filteredItems[targetIndex].id
+        applyArrowNavigation(to: targetID, extending: extending)
     }
 
     /// Moves selection up or down by one visual row while respecting date section boundaries.
-    func moveSelectionVertically(byRowDelta rowDelta: Int, columns: Int) {
+    func moveSelectionVertically(byRowDelta rowDelta: Int, columns: Int, extending: Bool = false) {
         guard !filteredItems.isEmpty else { return }
-        guard let selectedItemID else {
-            self.selectedItemID = filteredItems.first?.id
+        guard let currentID = primarySelectedItem?.id else {
+            if let first = filteredItems.first {
+                select(first)
+            }
             return
         }
 
@@ -171,30 +281,55 @@ final class LibraryStore {
             }
         }
 
-        guard let position = findPosition(of: selectedItemID, in: visualRows) else {
-            self.selectedItemID = filteredItems.first?.id
+        guard let position = findPosition(of: currentID, in: visualRows) else {
+            if let first = filteredItems.first {
+                select(first)
+            }
             return
         }
 
         let targetRow = min(max(position.row + rowDelta, 0), visualRows.count - 1)
         let targetCol = min(position.column, visualRows[targetRow].count - 1)
-        self.selectedItemID = visualRows[targetRow][targetCol].id
+        let targetID = visualRows[targetRow][targetCol].id
+        applyArrowNavigation(to: targetID, extending: extending)
     }
 
     func open(_ item: CaptureItem) {
-        NSWorkspace.shared.open(item.url)
+        open([item])
+    }
+
+    func open(_ targetItems: [CaptureItem]) {
+        for item in targetItems {
+            NSWorkspace.shared.open(item.url)
+        }
     }
 
     func copy(_ item: CaptureItem) {
-        Clipboard.copyPNG(at: item.url)
+        copy([item])
+    }
+
+    func copy(_ targetItems: [CaptureItem]) {
+        Clipboard.copyPNGs(at: targetItems.map(\.url))
     }
 
     func pin(_ item: CaptureItem) {
-        PinPanel.show(imageAt: item.url)
+        pin([item])
+    }
+
+    func pin(_ targetItems: [CaptureItem]) {
+        for item in targetItems {
+            PinPanel.show(imageAt: item.url)
+        }
     }
 
     func reveal(_ item: CaptureItem) {
-        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+        reveal([item])
+    }
+
+    func reveal(_ targetItems: [CaptureItem]) {
+        let urls = targetItems.map(\.url)
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     func revealSaveFolder() {
@@ -225,10 +360,10 @@ final class LibraryStore {
                 self.updateCounts()
                 self.updateFilteredItems()
 
-                if self.selectedItemID == nil,
+                if self.selectedItemIDs.isEmpty,
                    let nextSelectionID,
                    self.filteredItems.contains(where: { $0.id == nextSelectionID }) {
-                    self.selectedItemID = nextSelectionID
+                    self.setSelection([nextSelectionID], primary: nextSelectionID, anchor: nextSelectionID)
                 }
 
                 let batch = TrashUndoBatch(captures: trashed)
@@ -296,9 +431,14 @@ final class LibraryStore {
                 self.updateCounts()
                 self.updateFilteredItems()
 
-                if let firstRestored = restored.first?.item,
-                   self.filteredItems.contains(where: { $0.id == firstRestored.id }) {
-                    self.selectedItemID = firstRestored.id
+                let restoredVisibleIDs = Set(
+                    restored.map(\.item.id).filter { id in
+                        self.filteredItems.contains { $0.id == id }
+                    }
+                )
+                if !restoredVisibleIDs.isEmpty {
+                    let firstVisible = self.filteredItems.first { restoredVisibleIDs.contains($0.id) }?.id
+                    self.setSelection(restoredVisibleIDs, primary: firstVisible, anchor: firstVisible)
                 }
 
                 let redoItems = restored.map(\.item)
@@ -328,7 +468,7 @@ final class LibraryStore {
 
     private func adjacentSelectionID(afterRemoving removedIDs: Set<URL>) -> URL? {
         guard let firstRemovedIndex = filteredItems.firstIndex(where: { removedIDs.contains($0.id) }) else {
-            return selectedItemID
+            return primarySelectedItemID
         }
         if let nextItem = filteredItems[firstRemovedIndex...].first(where: { !removedIDs.contains($0.id) }) {
             return nextItem.id
@@ -342,7 +482,7 @@ final class LibraryStore {
         activeReloadTask = nil
         cancelBackgroundWork()
         thumbnailCache.removeAll()
-        selectedItemID = nil
+        setSelection([], primary: nil, anchor: nil)
         trashUndoStack.removeAll()
         trashUndoCount = 0
         lastReloadFinishedAt = nil
@@ -458,9 +598,56 @@ final class LibraryStore {
         updateFilteredItems()
     }
 
-    private func selectedIndex() -> Int? {
-        guard let selectedItemID else { return nil }
-        return filteredItems.firstIndex { $0.id == selectedItemID }
+    private func primarySelectedIndex() -> Int? {
+        guard let primaryID = primarySelectedItem?.id else { return nil }
+        return filteredItems.firstIndex { $0.id == primaryID }
+    }
+
+    private func applyArrowNavigation(to targetID: URL, extending: Bool) {
+        if extending,
+           let anchorID = selectionAnchorID ?? primarySelectedItemID,
+           let anchorIndex = filteredItems.firstIndex(where: { $0.id == anchorID }),
+           let targetIndex = filteredItems.firstIndex(where: { $0.id == targetID }) {
+            let lower = min(anchorIndex, targetIndex)
+            let upper = max(anchorIndex, targetIndex)
+            let rangeIDs = Set(filteredItems[lower...upper].map(\.id))
+            setSelection(rangeIDs, primary: targetID, anchor: anchorID)
+        } else {
+            setSelection([targetID], primary: targetID, anchor: targetID)
+        }
+    }
+
+    private func setSelection(_ ids: Set<URL>, primary: URL?, anchor: URL?) {
+        isUpdatingSelectionInternally = true
+        selectedItemIDs = ids
+        primarySelectedItemID = primary
+        selectionAnchorID = anchor
+        isUpdatingSelectionInternally = false
+    }
+
+    private func syncSelectionAnchors(previous: Set<URL>) {
+        guard !selectedItemIDs.isEmpty else {
+            primarySelectedItemID = nil
+            selectionAnchorID = nil
+            return
+        }
+        let added = selectedItemIDs.subtracting(previous)
+        if let newest = filteredItems.first(where: { added.contains($0.id) })?.id {
+            primarySelectedItemID = newest
+            let anchorStillSelected = selectionAnchorID.map { selectedItemIDs.contains($0) } ?? false
+            if !anchorStillSelected {
+                selectionAnchorID = newest
+            }
+        } else if let current = primarySelectedItemID, !selectedItemIDs.contains(current) {
+            primarySelectedItemID = filteredItems.first { selectedItemIDs.contains($0.id) }?.id
+        } else if primarySelectedItemID == nil {
+            primarySelectedItemID = filteredItems.first { selectedItemIDs.contains($0.id) }?.id
+        }
+        if let anchor = selectionAnchorID, !selectedItemIDs.contains(anchor) {
+            selectionAnchorID = primarySelectedItemID
+        } else if selectionAnchorID == nil {
+            selectionAnchorID = primarySelectedItemID
+        }
     }
 
     private func findPosition(of id: URL, in rows: [[CaptureItem]]) -> (row: Int, column: Int)? {
@@ -500,8 +687,13 @@ final class LibraryStore {
         filteredURLs = filteredItems.map(\.url)
         dateGroups = CaptureDateGroup.group(filteredItems, now: now, calendar: calendar)
 
-        if let selectedItemID, !filteredItems.contains(where: { $0.id == selectedItemID }) {
-            self.selectedItemID = nil
+        let visibleIDs = Set(filteredURLs)
+        let retainedIDs = selectedItemIDs.intersection(visibleIDs)
+        if retainedIDs != selectedItemIDs {
+            let nextPrimary = primarySelectedItemID.flatMap { retainedIDs.contains($0) ? $0 : nil }
+                ?? filteredItems.first { retainedIDs.contains($0.id) }?.id
+            let nextAnchor = selectionAnchorID.flatMap { retainedIDs.contains($0) ? $0 : nil } ?? nextPrimary
+            setSelection(retainedIDs, primary: nextPrimary, anchor: nextAnchor)
         }
     }
 }

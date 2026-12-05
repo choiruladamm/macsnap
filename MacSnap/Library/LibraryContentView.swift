@@ -81,7 +81,7 @@ struct LibraryContentView: View {
                     isContentFocused = true
                 }
             }
-            .onKeyPress(.return) { openSelectedItem() }
+            .onKeyPress(.return) { openSelectedItems() }
             .onKeyPress(.space) { toggleQuickLook() }
             .onKeyPress(.escape) { dismissQuickLook() }
             .onKeyPress(.delete, phases: .down) { press in
@@ -93,7 +93,10 @@ struct LibraryContentView: View {
             .onKeyPress(characters: CharacterSet(charactersIn: "cC"), phases: .down) { press in
                 handleCopyKeyPress(press)
             }
-            .onChange(of: store.selectedItemID) { _, newID in
+            .onKeyPress(characters: CharacterSet(charactersIn: "aA"), phases: .down) { press in
+                handleSelectAllKeyPress(press)
+            }
+            .onChange(of: store.primarySelectedItemID) { _, newID in
                 if let newID {
                     proxy.scrollTo(newID)
                 }
@@ -106,40 +109,13 @@ struct LibraryContentView: View {
 
     private var gridContent: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: LibraryLayout.sectionSpacing) {
-                ForEach(store.dateGroups) { group in
-                    VStack(alignment: .leading, spacing: 10) {
-                        LibraryDateSectionHeader(
-                            title: group.title,
-                            count: group.items.count
-                        )
-
-                        LazyVGrid(columns: columns, spacing: LibraryLayout.gridSpacing) {
-                            ForEach(group.items) { item in
-                                LibraryGridItem(
-                                    item: item,
-                                    isSelected: store.selectedItemID == item.id,
-                                    isPinned: store.isPinned(item),
-                                    thumbnailCache: store.thumbnailCache,
-                                    onSelect: { selectItem(item) },
-                                    onOpen: { store.open(item) },
-                                    onCopy: { store.copy(item) },
-                                    onPin: { store.pin(item) },
-                                    onReveal: { store.reveal(item) },
-                                    onTrash: { store.trash(item, undoManager: undoManager) }
-                                )
-                                .id(item.id)
-                            }
-                        }
-                    }
+            draggableGridStack
+                .onGeometryChange(for: Double.self) { geometry in
+                    geometry.size.width
+                } action: { newWidth in
+                    gridWidth = newWidth
                 }
-            }
-            .onGeometryChange(for: Double.self) { geometry in
-                geometry.size.width
-            } action: { newWidth in
-                gridWidth = newWidth
-            }
-            .padding(LibraryLayout.gridPadding)
+                .padding(LibraryLayout.gridPadding)
         }
         .focusable()
         .focused($isContentFocused)
@@ -153,23 +129,76 @@ struct LibraryContentView: View {
                 isContentFocused = true
             }
         }
-        .onKeyPress(.leftArrow) { moveSelectionHorizontally(by: -1) }
-        .onKeyPress(.rightArrow) { moveSelectionHorizontally(by: 1) }
-        .onKeyPress(.upArrow) { moveSelectionVertically(byRowDelta: -1) }
-        .onKeyPress(.downArrow) { moveSelectionVertically(byRowDelta: 1) }
+        .onKeyPress(.leftArrow, phases: [.down, .repeat]) { press in
+            moveSelectionHorizontally(by: -1, extending: press.modifiers.contains(.shift))
+        }
+        .onKeyPress(.rightArrow, phases: [.down, .repeat]) { press in
+            moveSelectionHorizontally(by: 1, extending: press.modifiers.contains(.shift))
+        }
+        .onKeyPress(.upArrow, phases: [.down, .repeat]) { press in
+            moveSelectionVertically(byRowDelta: -1, extending: press.modifiers.contains(.shift))
+        }
+        .onKeyPress(.downArrow, phases: [.down, .repeat]) { press in
+            moveSelectionVertically(byRowDelta: 1, extending: press.modifiers.contains(.shift))
+        }
+    }
+
+    @ViewBuilder
+    private var draggableGridStack: some View {
+        if #available(macOS 26, *) {
+            gridSections
+                .dragContainer(for: URL.self, itemID: \.self) { draggedIDs in
+                    store.dragURLs(for: draggedIDs)
+                }
+                .dragContainerSelection(store.selectedURLsInDisplayOrder)
+        } else {
+            gridSections
+        }
+    }
+
+    private var gridSections: some View {
+        LazyVStack(alignment: .leading, spacing: LibraryLayout.sectionSpacing) {
+            ForEach(store.dateGroups) { group in
+                VStack(alignment: .leading, spacing: 10) {
+                    LibraryDateSectionHeader(
+                        title: group.title,
+                        count: group.items.count
+                    )
+
+                    LazyVGrid(columns: columns, spacing: LibraryLayout.gridSpacing) {
+                        ForEach(group.items) { item in
+                            LibraryGridItem(
+                                item: item,
+                                isSelected: store.selectedItemIDs.contains(item.id),
+                                isPinned: store.isPinned(item),
+                                actionTargets: store.actionTargets(for: item),
+                                thumbnailCache: store.thumbnailCache,
+                                onSelect: { modifiers in selectItem(item, modifiers: modifiers) },
+                                onOpen: { store.open($0) },
+                                onCopy: { store.copy($0) },
+                                onPin: { store.pin($0) },
+                                onReveal: { store.reveal($0) },
+                                onTrash: { store.trash($0, undoManager: undoManager) }
+                            )
+                            .id(item.id)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var listContent: some View {
         LibraryListView(
             items: store.filteredItems,
-            selectedItemID: $store.selectedItemID,
+            selectedItemIDs: $store.selectedItemIDs,
             isFocused: $isContentFocused,
             pinnedURLs: store.pinnedURLs,
             thumbnailCache: store.thumbnailCache,
-            onOpen: store.open,
-            onCopy: store.copy,
-            onPin: store.pin,
-            onReveal: store.reveal,
+            onOpen: { store.open($0) },
+            onCopy: { store.copy($0) },
+            onPin: { store.pin($0) },
+            onReveal: { store.reveal($0) },
             onTrash: { store.trash($0, undoManager: undoManager) }
         )
     }
@@ -178,24 +207,25 @@ struct LibraryContentView: View {
         Task { await Screenshot.capture(.area) }
     }
 
-    private func selectItem(_ item: CaptureItem) {
-        store.select(item)
+    private func selectItem(_ item: CaptureItem, modifiers: NSEvent.ModifierFlags) {
+        store.handleClick(on: item, modifiers: modifiers)
         isContentFocused = true
     }
 
-    private func moveSelectionHorizontally(by delta: Int) -> KeyPress.Result {
-        store.moveSelectionHorizontally(by: delta)
+    private func moveSelectionHorizontally(by delta: Int, extending: Bool) -> KeyPress.Result {
+        store.moveSelectionHorizontally(by: delta, extending: extending)
         return .handled
     }
 
-    private func moveSelectionVertically(byRowDelta rowDelta: Int) -> KeyPress.Result {
-        store.moveSelectionVertically(byRowDelta: rowDelta, columns: activeColumnCount)
+    private func moveSelectionVertically(byRowDelta rowDelta: Int, extending: Bool) -> KeyPress.Result {
+        store.moveSelectionVertically(byRowDelta: rowDelta, columns: activeColumnCount, extending: extending)
         return .handled
     }
 
-    private func openSelectedItem() -> KeyPress.Result {
-        guard let item = store.selectedItem else { return .ignored }
-        store.open(item)
+    private func openSelectedItems() -> KeyPress.Result {
+        let targets = store.selectedItems
+        guard !targets.isEmpty else { return .ignored }
+        store.open(targets)
         return .handled
     }
 
@@ -204,7 +234,7 @@ struct LibraryContentView: View {
             quickLookURL = nil
             return .handled
         }
-        guard let item = store.selectedItem else { return .ignored }
+        guard let item = store.primarySelectedItem else { return .ignored }
         quickLookURL = item.url
         return .handled
     }
@@ -216,21 +246,32 @@ struct LibraryContentView: View {
     }
 
     private func handleCopyKeyPress(_ press: KeyPress) -> KeyPress.Result {
-        guard press.modifiers.subtracting(.capsLock) == .command,
-              let item = store.selectedItem else {
+        guard press.modifiers.subtracting(.capsLock) == .command else {
             return .ignored
         }
-        store.copy(item)
+        let targets = store.selectedItems
+        guard !targets.isEmpty else { return .ignored }
+        store.copy(targets)
+        return .handled
+    }
+
+    private func handleSelectAllKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers.subtracting(.capsLock) == .command,
+              !store.filteredItems.isEmpty else {
+            return .ignored
+        }
+        store.selectAll()
         return .handled
     }
 
     private func handleDeleteKeyPress(_ press: KeyPress) -> KeyPress.Result {
         let modifiers = press.modifiers.subtracting(.capsLock)
-        guard modifiers.isEmpty || modifiers == .command,
-              let item = store.selectedItem else {
+        guard modifiers.isEmpty || modifiers == .command else {
             return .ignored
         }
-        store.trash(item, undoManager: undoManager)
+        let targets = store.selectedItems
+        guard !targets.isEmpty else { return .ignored }
+        store.trash(targets, undoManager: undoManager)
         return .handled
     }
 

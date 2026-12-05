@@ -35,7 +35,7 @@ struct LibraryView: View {
                 quickLookURL: $quickLookURL
             )
             .navigationTitle(store.selectedFilter.title)
-            .navigationSubtitle(Text("^[\(store.filteredItems.count) item](inflect: true)"))
+            .navigationSubtitle(subtitleText)
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Picker("View Mode", selection: $layoutMode) {
@@ -90,8 +90,8 @@ struct LibraryView: View {
             Task { await store.reload(force: true) }
         }
         .onChange(of: quickLookURL) { _, newURL in
-            if let newURL, store.selectedItemID != newURL {
-                store.selectedItemID = newURL
+            if let newURL, store.primarySelectedItemID != newURL {
+                store.selectOnly(id: newURL)
             }
         }
         .onChange(of: store.filteredURLs) { _, urls in
@@ -110,6 +110,15 @@ struct LibraryView: View {
         } message: {
             Text(store.activeErrorMessage ?? "")
         }
+    }
+
+    private var subtitleText: Text {
+        let total = store.filteredItems.count
+        let selected = store.selectedItemIDs.count
+        if selected > 1 {
+            return Text("^[\(total) item](inflect: true) · \(selected) selected")
+        }
+        return Text("^[\(total) item](inflect: true)")
     }
 
     private var clampedThumbnailSize: Double {

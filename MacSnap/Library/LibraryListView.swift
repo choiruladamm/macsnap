@@ -4,15 +4,15 @@ import SwiftUI
 /// and system-managed selection styling.
 struct LibraryListView: View {
     let items: [CaptureItem]
-    @Binding var selectedItemID: URL?
+    @Binding var selectedItemIDs: Set<URL>
     var isFocused: FocusState<Bool>.Binding
     let pinnedURLs: Set<URL>
     let thumbnailCache: ThumbnailCache
-    let onOpen: (CaptureItem) -> Void
-    let onCopy: (CaptureItem) -> Void
-    let onPin: (CaptureItem) -> Void
-    let onReveal: (CaptureItem) -> Void
-    let onTrash: (CaptureItem) -> Void
+    let onOpen: ([CaptureItem]) -> Void
+    let onCopy: ([CaptureItem]) -> Void
+    let onPin: ([CaptureItem]) -> Void
+    let onReveal: ([CaptureItem]) -> Void
+    let onTrash: ([CaptureItem]) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,43 +36,52 @@ struct LibraryListView: View {
 
             Divider()
 
-            List(items, selection: $selectedItemID) { item in
+            List(items, selection: $selectedItemIDs) { item in
+                let targets = actionTargets(for: item)
                 LibraryListRow(
                     item: item,
-                    isSelected: selectedItemID == item.id,
+                    isSelected: selectedItemIDs.contains(item.id),
                     isPinned: pinnedURLs.contains(item.standardizedURL),
                     thumbnailCache: thumbnailCache
                 )
                 .tag(item.id)
-                .accessibilityAction(.default) { onOpen(item) }
-                .accessibilityAction(named: "Open") { onOpen(item) }
-                .accessibilityAction(named: "Copy") { onCopy(item) }
-                .accessibilityAction(named: "Pin") { onPin(item) }
-                .accessibilityAction(named: "Reveal in Finder") { onReveal(item) }
-                .accessibilityAction(named: "Move to Trash") { onTrash(item) }
+                .accessibilityAction(.default) { onOpen(targets) }
+                .accessibilityAction(named: "Open") { onOpen(targets) }
+                .accessibilityAction(named: "Copy") { onCopy(targets) }
+                .accessibilityAction(named: "Pin") { onPin(targets) }
+                .accessibilityAction(named: "Reveal in Finder") { onReveal(targets) }
+                .accessibilityAction(named: "Move to Trash") { onTrash(targets) }
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
             .focused(isFocused)
             .contextMenu(forSelectionType: URL.self) { selectedIDs in
-                if let item = item(for: selectedIDs) {
-                    Button("Open", systemImage: "arrow.up.forward.square") { onOpen(item) }
-                    Button("Copy", systemImage: "doc.on.doc") { onCopy(item) }
-                    Button("Pin", systemImage: "pin") { onPin(item) }
-                    Divider()
-                    Button("Reveal in Finder", systemImage: "folder") { onReveal(item) }
-                    Divider()
-                    Button("Move to Trash", systemImage: "trash", role: .destructive) { onTrash(item) }
-                }
+                LibraryItemContextMenu(
+                    items: resolvedItems(for: selectedIDs),
+                    onOpen: onOpen,
+                    onCopy: onCopy,
+                    onPin: onPin,
+                    onReveal: onReveal,
+                    onTrash: onTrash
+                )
             } primaryAction: { selectedIDs in
-                if let item = item(for: selectedIDs) {
-                    onOpen(item)
+                let targets = resolvedItems(for: selectedIDs)
+                if !targets.isEmpty {
+                    onOpen(targets)
                 }
             }
         }
     }
 
-    private func item(for selectedIDs: Set<URL>) -> CaptureItem? {
-        guard let id = selectedIDs.first else { return nil }
-        return items.first { $0.id == id }
+    private func actionTargets(for item: CaptureItem) -> [CaptureItem] {
+        if selectedItemIDs.contains(item.id), selectedItemIDs.count > 1 {
+            items.filter { selectedItemIDs.contains($0.id) }
+        } else {
+            [item]
+        }
+    }
+
+    private func resolvedItems(for ids: Set<URL>) -> [CaptureItem] {
+        guard !ids.isEmpty else { return [] }
+        return items.filter { ids.contains($0.id) }
     }
 }
