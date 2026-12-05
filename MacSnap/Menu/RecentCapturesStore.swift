@@ -43,12 +43,6 @@ final class RecentCapturesStore {
                     self?.scheduleRefresh()
                 }
             },
-            Task { [weak self] in
-                for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
-                    self?.referenceDate = .now
-                    self?.scheduleRefresh()
-                }
-            },
         ]
 
         scheduleRefresh()

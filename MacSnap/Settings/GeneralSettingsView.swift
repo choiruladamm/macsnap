@@ -16,17 +16,17 @@ struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section("Saving") {
-                LabeledContent("Save to") {
-                    HStack {
+                HStack {
+                    LabeledContent("Save to") {
                         Label(SaveFolder.displayPath, systemImage: "folder")
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(SaveFolder.displayPath)
-
-                        Button("Reveal", action: revealSaveFolder)
-                            .accessibilityLabel("Reveal Save Folder in Finder")
                     }
+
+                    Button("Reveal", action: revealSaveFolder)
+                        .accessibilityLabel("Reveal Save Folder in Finder")
                 }
 
                 Toggle(isOn: $copyToClipboard) {
