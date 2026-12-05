@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "capture-screen": Task { await Screenshot.capture(.screen) }
             case "grab-text": Task { await GrabText.fromArea() }
             case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
+            case "pin-last": PinPanel.showLastCapture()
             default: print("MacSnap: unknown URL \(url)")
             }
         }

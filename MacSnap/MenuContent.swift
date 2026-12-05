@@ -15,6 +15,10 @@ struct MenuContent: View {
 
         Divider()
 
+        Button("Pin Last Capture", action: PinPanel.showLastCapture)
+
+        Divider()
+
         Button("Grab Text") { Task { await GrabText.fromArea() } }
         Button("Grab Text from Clipboard") { Task { await GrabText.fromClipboard() } }
 
