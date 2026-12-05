@@ -78,7 +78,7 @@ struct MenuContent: View {
     }
 
     private func openSaveFolder() {
-        NSWorkspace.shared.open(SaveFolder.url)
+        NSWorkspace.shared.open(SaveFolder.resolveURL())
     }
 
     private func openSettingsWindow() {

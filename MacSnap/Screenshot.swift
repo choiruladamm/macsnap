@@ -18,7 +18,8 @@ enum Screenshot {
         let shouldCopy = copyToClipboard ?? AppPreferences.copyToClipboard
         let shouldNotify = postNotification ?? AppPreferences.showCaptureNotification
 
-        let url = SaveFolder.url.appending(path: fileName(for: .now))
+        let folderURL = SaveFolder.prepareForCapture()
+        let url = folderURL.appending(path: fileName(for: .now))
         let arguments = mode.arguments(playSound: shouldPlaySound) + [url.path]
         logger.debug("Running screencapture with arguments: \(arguments.joined(separator: " "), privacy: .public)")
 
@@ -29,9 +30,10 @@ enum Screenshot {
             Clipboard.copyPNG(at: url)
         }
         if shouldNotify {
+            let folderDisplayPath = SaveFolder.displayPath(for: folderURL)
             let body = shouldCopy
-                ? "Copied to clipboard · \(SaveFolder.displayPath)"
-                : "Saved to \(SaveFolder.displayPath)"
+                ? "Copied to clipboard · \(folderDisplayPath)"
+                : "Saved to \(folderDisplayPath)"
             Notifier.post("Screenshot saved", body: body)
         }
 

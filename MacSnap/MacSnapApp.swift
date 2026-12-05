@@ -21,7 +21,7 @@ struct MacSnapApp: App {
         }
 
         Window("Library", id: LibraryWindow.id) {
-            LibraryView(pinStore: PinStore.shared)
+            LibraryView(pinStore: PinStore.shared, saveFolder: SaveFolderStore.shared)
         }
         .defaultSize(width: LibraryLayout.defaultWindowWidth, height: LibraryLayout.defaultWindowHeight)
         .defaultLaunchBehavior(.suppressed)
@@ -29,7 +29,7 @@ struct MacSnapApp: App {
         .handlesExternalEvents(matching: [LibraryWindow.id])
 
         Settings {
-            SettingsView()
+            SettingsView(saveFolder: SaveFolderStore.shared)
         }
     }
 

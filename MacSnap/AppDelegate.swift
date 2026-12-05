@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         center.delegate = self
         Notifier.registerCategories(on: center)
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        SaveFolderStore.shared.postPendingFallbackNotificationIfNeeded()
         Hotkeys.register()
         RecentCapturesStore.shared.startObserving()
     }
@@ -22,7 +23,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
             case "pin-last": PinPanel.showLastCapture()
             case "close-pins": PinPanel.closeAll()
-            case "library": NSApplication.shared.activate()
+            case "library":
+                SaveFolderStore.shared.refresh(postNotification: true)
+                NSApplication.shared.activate()
             default: print("MacSnap: unknown URL \(url)")
             }
         }

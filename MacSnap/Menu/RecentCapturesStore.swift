@@ -14,7 +14,8 @@ final class RecentCapturesStore {
         return image
     }()
 
-    private let folderURL: URL
+    private let tracksActiveSaveFolder: Bool
+    private var folderURL: URL
     private(set) var entries: [RecentCaptureEntry] = []
     private(set) var referenceDate = Date.now
 
@@ -24,8 +25,14 @@ final class RecentCapturesStore {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var observerTasks: [Task<Void, Never>] = []
 
-    init(folderURL: URL = SaveFolder.url) {
-        self.folderURL = folderURL
+    init(folderURL: URL? = nil) {
+        if let folderURL {
+            self.tracksActiveSaveFolder = false
+            self.folderURL = folderURL
+        } else {
+            self.tracksActiveSaveFolder = true
+            self.folderURL = SaveFolderStore.shared.url
+        }
     }
 
     func startObserving() {
@@ -34,6 +41,12 @@ final class RecentCapturesStore {
         observerTasks = [
             Task { [weak self] in
                 for await _ in NotificationCenter.default.notifications(named: Screenshot.didCaptureNotification) {
+                    self?.referenceDate = .now
+                    self?.scheduleRefresh()
+                }
+            },
+            Task { [weak self] in
+                for await _ in NotificationCenter.default.notifications(named: SaveFolder.didChangeNotification) {
                     self?.referenceDate = .now
                     self?.scheduleRefresh()
                 }
@@ -64,6 +77,15 @@ final class RecentCapturesStore {
     }
 
     func refresh() async {
+        if tracksActiveSaveFolder {
+            SaveFolderStore.shared.refresh(postNotification: true)
+            let activeFolder = SaveFolderStore.shared.url
+            if activeFolder != folderURL {
+                folderURL = activeFolder
+                thumbnailCache.removeAll()
+            }
+        }
+
         let folder = folderURL
         let appearanceStyle = MenuThumbnailRenderer.currentAppearanceStyle()
         let borderColor = MenuThumbnailRenderer.resolvedBorderColor()
@@ -79,7 +101,7 @@ final class RecentCapturesStore {
             borderColor: borderColor,
             increaseContrast: appearanceStyle.increaseContrast
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, folder == folderURL else { return }
 
         let validKeys = Set(scanned.map(\.cacheKey))
         thumbnailCache = thumbnailCache.filter { validKeys.contains($0.key) }
@@ -111,7 +133,7 @@ final class RecentCapturesStore {
         guard !uncachedBarcodes.isEmpty else { return }
 
         let detectedBarcodes = await Self.detectBarcodes(for: uncachedBarcodes)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, folder == folderURL else { return }
 
         var didChange = false
         var updatedEntries = entries

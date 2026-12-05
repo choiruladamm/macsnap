@@ -4,6 +4,7 @@ import SwiftUI
 struct LibrarySidebarView: View {
     @Binding var selectedFilter: LibraryFilter
     let countsByFilter: [LibraryFilter: Int]
+    let saveFolderDisplayPath: String
     let onRevealSaveFolder: () -> Void
 
     var body: some View {
@@ -30,7 +31,7 @@ struct LibrarySidebarView: View {
         )
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Button(action: onRevealSaveFolder) {
-                Label(SaveFolder.displayPath, systemImage: "folder")
+                Label(saveFolderDisplayPath, systemImage: "folder")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -42,7 +43,7 @@ struct LibrarySidebarView: View {
             }
             .buttonStyle(.plain)
             .help("Reveal save folder in Finder")
-            .accessibilityLabel("Reveal \(SaveFolder.displayPath) in Finder")
+            .accessibilityLabel("Reveal \(saveFolderDisplayPath) in Finder")
         }
     }
 
