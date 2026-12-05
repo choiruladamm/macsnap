@@ -1,16 +1,22 @@
 import Foundation
 
-/// Performs filesystem mutations for Library captures off the main actor while keeping `.txt` sidecars in sync.
+/// Performs filesystem mutations for Library captures off the main actor while keeping sidecars
+/// (`.txt` for images, `.events.json` / `.macsnap-edit.json` for recordings) in sync.
 enum LibraryFileOperations {
-    nonisolated static func sidecarURL(for pngURL: URL) -> URL {
-        pngURL.deletingPathExtension().appendingPathExtension("txt")
+    nonisolated static func sidecarURLs(for captureURL: URL) -> [URL] {
+        if RecordingFileNaming.isRecordingFile(captureURL) {
+            RecordingFileNaming.allSidecarURLs(for: captureURL)
+        } else {
+            [captureURL.deletingPathExtension().appendingPathExtension("txt")]
+        }
     }
 
-    /// Normalizes a user-entered rename string into a safe filename stem (without `.png`).
-    nonisolated static func normalizedPNGStem(from rawName: String) throws -> String {
+    /// Normalizes a user-entered rename string into a safe filename stem (without the capture's extension).
+    nonisolated static func normalizedStem(from rawName: String, preservingExtension ext: String) throws -> String {
         var trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasSuffix(".png") {
-            trimmed = String(trimmed.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = ".\(ext.lowercased())"
+        if !ext.isEmpty, trimmed.lowercased().hasSuffix(suffix) {
+            trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !trimmed.isEmpty,
               trimmed != ".",
@@ -23,51 +29,59 @@ enum LibraryFileOperations {
         return trimmed
     }
 
-    /// Renames a capture PNG and its `.txt` sidecar together, refusing collisions and preserving `.png`.
+    /// Renames a capture file and its sidecars together, refusing collisions and preserving its extension.
     @concurrent
     static func rename(_ item: CaptureItem, to rawName: String) async throws -> CaptureItem {
-        let stem = try normalizedPNGStem(from: rawName)
-        let targetFileName = "\(stem).png"
+        let ext = item.url.pathExtension
+        let stem = try normalizedStem(from: rawName, preservingExtension: ext)
+        let targetFileName = ext.isEmpty ? stem : "\(stem).\(ext)"
         if targetFileName == item.fileName {
             return item
         }
 
         let fm = FileManager.default
         let folder = item.url.deletingLastPathComponent()
-        let destinationPNG = folder.appending(path: targetFileName)
+        let destinationURL = folder.appending(path: targetFileName)
         let isCaseOnlyRename = targetFileName.lowercased() == item.fileName.lowercased()
 
-        if !isCaseOnlyRename, fm.fileExists(atPath: destinationPNG.path(percentEncoded: false)) {
+        if !isCaseOnlyRename, fm.fileExists(atPath: destinationURL.path(percentEncoded: false)) {
             throw LibraryFileError.renameDestinationExists(fileName: targetFileName)
         }
 
-        let sourceSidecar = sidecarURL(for: item.url)
-        let hasSidecar = fm.fileExists(atPath: sourceSidecar.path(percentEncoded: false))
-        let destinationSidecar = sidecarURL(for: destinationPNG)
+        let sourceSidecars = sidecarURLs(for: item.url)
+        let destinationSidecars = sidecarURLs(for: destinationURL)
+        let sidecarPairs: [(source: URL, destination: URL)] = zip(sourceSidecars, destinationSidecars).filter {
+            fm.fileExists(atPath: $0.0.path(percentEncoded: false))
+        }
 
-        if hasSidecar,
-           !isCaseOnlyRename,
-           fm.fileExists(atPath: destinationSidecar.path(percentEncoded: false)) {
-            throw LibraryFileError.renameDestinationExists(fileName: destinationSidecar.lastPathComponent)
+        for pair in sidecarPairs {
+            if !isCaseOnlyRename, fm.fileExists(atPath: pair.destination.path(percentEncoded: false)) {
+                throw LibraryFileError.renameDestinationExists(fileName: pair.destination.lastPathComponent)
+            }
         }
 
         do {
-            try fm.moveItem(at: item.url, to: destinationPNG)
+            try fm.moveItem(at: item.url, to: destinationURL)
         } catch {
             throw LibraryFileError.renameFailed(fileName: item.fileName, reason: error.localizedDescription)
         }
 
-        if hasSidecar {
+        var movedSidecars: [(source: URL, destination: URL)] = []
+        for pair in sidecarPairs {
             do {
-                try fm.moveItem(at: sourceSidecar, to: destinationSidecar)
+                try fm.moveItem(at: pair.source, to: pair.destination)
+                movedSidecars.append(pair)
             } catch {
-                // Roll back the PNG move so search and disk stay consistent.
-                try? fm.moveItem(at: destinationPNG, to: item.url)
+                // Roll back the primary file and any already-moved sidecars so disk stays consistent.
+                for moved in movedSidecars.reversed() {
+                    try? fm.moveItem(at: moved.destination, to: moved.source)
+                }
+                try? fm.moveItem(at: destinationURL, to: item.url)
                 throw LibraryFileError.renameFailed(fileName: item.fileName, reason: error.localizedDescription)
             }
         }
 
-        return item.renamed(to: destinationPNG)
+        return item.renamed(to: destinationURL)
     }
 
     nonisolated static func normalizedTagName(from rawName: String) throws -> String {
@@ -144,37 +158,48 @@ enum LibraryFileOperations {
         var errors: [LibraryFileError] = []
 
         for item in items {
-            let pngURL = item.url
-            let sidecar = sidecarURL(for: pngURL)
-            let hasSidecar = fm.fileExists(atPath: sidecar.path(percentEncoded: false))
+            let primaryURL = item.url
+            let existingSidecars = sidecarURLs(for: primaryURL).filter {
+                fm.fileExists(atPath: $0.path(percentEncoded: false))
+            }
 
-            let trashedPNGURL: URL
+            let trashedPrimaryURL: URL
             do {
-                trashedPNGURL = try trashFile(at: pngURL, fileManager: fm)
+                trashedPrimaryURL = try trashFile(at: primaryURL, fileManager: fm)
             } catch {
                 errors.append(.trashFailed(fileName: item.fileName, reason: error.localizedDescription))
                 continue
             }
 
-            var trashedSidecarURL: URL?
-            if hasSidecar {
+            var trashedSidecars: [TrashedCapture.TrashedSidecar] = []
+            var sidecarFailure: Error?
+            for sidecar in existingSidecars {
                 do {
-                    trashedSidecarURL = try trashFile(at: sidecar, fileManager: fm)
+                    let trashedSidecarURL = try trashFile(at: sidecar, fileManager: fm)
+                    trashedSidecars.append(
+                        TrashedCapture.TrashedSidecar(originalURL: sidecar, trashedURL: trashedSidecarURL)
+                    )
                 } catch {
-                    // Roll back the PNG move so the capture and its OCR sidecar don't get split.
-                    try? fm.moveItem(at: trashedPNGURL, to: pngURL)
-                    errors.append(.trashFailed(fileName: item.fileName, reason: error.localizedDescription))
-                    continue
+                    sidecarFailure = error
+                    break
                 }
+            }
+
+            if let sidecarFailure {
+                for moved in trashedSidecars.reversed() {
+                    try? fm.moveItem(at: moved.trashedURL, to: moved.originalURL)
+                }
+                try? fm.moveItem(at: trashedPrimaryURL, to: primaryURL)
+                errors.append(.trashFailed(fileName: item.fileName, reason: sidecarFailure.localizedDescription))
+                continue
             }
 
             trashed.append(
                 TrashedCapture(
                     item: item,
-                    originalURL: pngURL,
-                    trashedURL: trashedPNGURL,
-                    originalSidecarURL: hasSidecar ? sidecar : nil,
-                    trashedSidecarURL: trashedSidecarURL
+                    originalURL: primaryURL,
+                    trashedURL: trashedPrimaryURL,
+                    sidecars: trashedSidecars
                 )
             )
         }
@@ -208,22 +233,32 @@ enum LibraryFileOperations {
                 continue
             }
 
-            if let trashedSidecar = capture.trashedSidecarURL,
-               let originalSidecar = capture.originalSidecarURL,
-               fm.fileExists(atPath: trashedSidecar.path(percentEncoded: false)) {
-                let originalSidecarPath = originalSidecar.path(percentEncoded: false)
-                if fm.fileExists(atPath: originalSidecarPath) {
-                    try? fm.moveItem(at: capture.originalURL, to: capture.trashedURL)
-                    errors.append(.restoreDestinationExists(fileName: originalSidecar.lastPathComponent))
+            var restoredSidecars: [TrashedCapture.TrashedSidecar] = []
+            var restoreError: LibraryFileError?
+            for sidecar in capture.sidecars {
+                guard fm.fileExists(atPath: sidecar.trashedURL.path(percentEncoded: false)) else {
                     continue
+                }
+                if fm.fileExists(atPath: sidecar.originalURL.path(percentEncoded: false)) {
+                    restoreError = .restoreDestinationExists(fileName: sidecar.originalURL.lastPathComponent)
+                    break
                 }
                 do {
-                    try fm.moveItem(at: trashedSidecar, to: originalSidecar)
+                    try fm.moveItem(at: sidecar.trashedURL, to: sidecar.originalURL)
+                    restoredSidecars.append(sidecar)
                 } catch {
-                    try? fm.moveItem(at: capture.originalURL, to: capture.trashedURL)
-                    errors.append(.restoreFailed(fileName: capture.item.fileName, reason: error.localizedDescription))
-                    continue
+                    restoreError = .restoreFailed(fileName: capture.item.fileName, reason: error.localizedDescription)
+                    break
                 }
+            }
+
+            if let restoreError {
+                for moved in restoredSidecars.reversed() {
+                    try? fm.moveItem(at: moved.originalURL, to: moved.trashedURL)
+                }
+                try? fm.moveItem(at: capture.originalURL, to: capture.trashedURL)
+                errors.append(restoreError)
+                continue
             }
 
             restored.append(capture)

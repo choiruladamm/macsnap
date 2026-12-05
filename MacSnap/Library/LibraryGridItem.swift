@@ -41,9 +41,23 @@ struct LibraryGridItem: View {
                             .accessibilityHidden(true)
                     }
                 }
+                .overlay(alignment: .bottomLeading) {
+                    if let durationText = item.durationText {
+                        Label(durationText, systemImage: "video.fill")
+                            .font(.caption2.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.68), in: .capsule)
+                            .padding(8)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     LibraryHoverActionBar(
                         isPinned: isPinned,
+                        allowsPin: !item.isVideo,
                         onCopy: { onCopy(actionTargets) },
                         onPin: { onPin(actionTargets) },
                         onReveal: { onReveal(actionTargets) },
@@ -167,7 +181,7 @@ struct LibraryGridItem: View {
                     .resizable()
                     .scaledToFit()
             } else if didFail {
-                Image(systemName: "photo")
+                Image(systemName: item.isVideo ? "video" : "photo")
                     .font(.title2)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)

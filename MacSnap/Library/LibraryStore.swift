@@ -336,7 +336,7 @@ final class LibraryStore {
     }
 
     func copy(_ targetItems: [CaptureItem]) {
-        Clipboard.copyPNGs(at: targetItems.map(\.url))
+        Clipboard.copyCaptures(at: targetItems.map(\.url))
     }
 
     func pin(_ item: CaptureItem) {
@@ -344,7 +344,7 @@ final class LibraryStore {
     }
 
     func pin(_ targetItems: [CaptureItem]) {
-        for item in targetItems {
+        for item in targetItems where !item.isVideo {
             PinPanel.show(imageAt: item.url)
         }
     }
@@ -639,7 +639,9 @@ final class LibraryStore {
         var uncached: [CaptureItem] = []
 
         for item in scanned {
-            if let cached = barcodeCache.cachedBarcode(for: item) {
+            if item.isVideo {
+                enriched.append(item)
+            } else if let cached = barcodeCache.cachedBarcode(for: item) {
                 enriched.append(item.withBarcode(cached))
             } else {
                 enriched.append(item)

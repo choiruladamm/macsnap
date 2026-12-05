@@ -25,7 +25,7 @@ struct LibraryListRow: View {
                         .resizable()
                         .scaledToFit()
                 } else if didFail {
-                    Image(systemName: "photo")
+                    Image(systemName: item.isVideo ? "video" : "photo")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)

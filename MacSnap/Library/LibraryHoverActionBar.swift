@@ -3,6 +3,7 @@ import SwiftUI
 /// Compact bottom-right glass capsule of quick actions overlaid on a library thumbnail during hover.
 struct LibraryHoverActionBar: View {
     let isPinned: Bool
+    var allowsPin = true
     let onCopy: () -> Void
     let onPin: () -> Void
     let onReveal: () -> Void
@@ -37,15 +38,17 @@ struct LibraryHoverActionBar: View {
 
     private var actionButtons: some View {
         HStack(spacing: 2) {
-            Button("Copy Image", systemImage: "doc.on.doc", action: onCopy)
-                .help("Copy Image")
+            Button(allowsPin ? "Copy Image" : "Copy File", systemImage: "doc.on.doc", action: onCopy)
+                .help(allowsPin ? "Copy Image" : "Copy File")
                 .frame(width: 26, height: 26)
                 .contentShape(.circle)
 
-            Button("Pin Capture", systemImage: isPinned ? "pin.fill" : "pin", action: onPin)
-                .help("Pin Floating Capture")
-                .frame(width: 26, height: 26)
-                .contentShape(.circle)
+            if allowsPin {
+                Button("Pin Capture", systemImage: isPinned ? "pin.fill" : "pin", action: onPin)
+                    .help("Pin Floating Capture")
+                    .frame(width: 26, height: 26)
+                    .contentShape(.circle)
+            }
 
             Button("Reveal in Finder", systemImage: "folder", action: onReveal)
                 .help("Reveal in Finder")

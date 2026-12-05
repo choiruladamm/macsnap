@@ -1,6 +1,6 @@
 import Foundation
 
-/// A single captured PNG in the save folder along with its metadata, OCR sidecar text, and barcode payload.
+/// A single captured screenshot or screen recording in the save folder along with its metadata and sidecars.
 nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
     let url: URL
     let standardizedURL: URL
@@ -9,6 +9,9 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
     let fileSize: Int64
     let pixelWidth: Int?
     let pixelHeight: Int?
+    let isVideo: Bool
+    let duration: TimeInterval?
+    let hasEventLog: Bool
     let ocrText: String
     let hasOCRSidecar: Bool
     let windowName: String?
@@ -22,6 +25,9 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
         fileSize: Int64 = 0,
         pixelWidth: Int? = nil,
         pixelHeight: Int? = nil,
+        isVideo: Bool? = nil,
+        duration: TimeInterval? = nil,
+        hasEventLog: Bool = false,
         ocrText: String,
         hasOCRSidecar: Bool,
         windowName: String? = nil,
@@ -35,6 +41,9 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
         self.fileSize = fileSize
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+        self.isVideo = isVideo ?? RecordingFileNaming.isRecordingFile(url)
+        self.duration = duration
+        self.hasEventLog = hasEventLog
         self.ocrText = ocrText
         self.hasOCRSidecar = hasOCRSidecar
         self.windowName = windowName
@@ -54,7 +63,9 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
     }
 
     var kind: CaptureKind {
-        if let barcode {
+        if isVideo {
+            .recording
+        } else if let barcode {
             barcode.isQRCode ? .qrCode : .barcode
         } else if hasOCRSidecar {
             .text
@@ -92,6 +103,17 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
         modificationDate.formatted(date: .omitted, time: .shortened)
     }
 
+    var durationText: String? {
+        guard isVideo, let duration, duration.isFinite, duration >= 0 else {
+            return nil
+        }
+        let roundedSeconds = Int(duration.rounded())
+        if roundedSeconds >= 3600 {
+            return Duration.seconds(roundedSeconds).formatted(.time(pattern: .hourMinuteSecond))
+        }
+        return Duration.seconds(roundedSeconds).formatted(.time(pattern: .minuteSecond))
+    }
+
     var pixelSizeText: String? {
         guard let pixelWidth, let pixelHeight, pixelWidth > 0, pixelHeight > 0 else {
             return nil
@@ -100,7 +122,11 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
     }
 
     var subtitleText: String {
-        if let pixelSizeText {
+        if let durationText, let pixelSizeText {
+            "\(durationText) · \(pixelSizeText)"
+        } else if let durationText {
+            "\(timeText) · \(durationText)"
+        } else if let pixelSizeText {
             "\(timeText) · \(pixelSizeText)"
         } else {
             timeText
@@ -109,7 +135,11 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
 
     func subtitleText(showingFileSize: Bool) -> String {
         if showingFileSize {
-            "\(fileSizeText) · \(timeText)"
+            if let durationText {
+                "\(fileSizeText) · \(durationText)"
+            } else {
+                "\(fileSizeText) · \(timeText)"
+            }
         } else {
             subtitleText
         }
@@ -132,6 +162,9 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
             fileSize: fileSize,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
+            isVideo: isVideo,
+            duration: duration,
+            hasEventLog: hasEventLog,
             ocrText: ocrText,
             hasOCRSidecar: hasOCRSidecar,
             windowName: windowName,
@@ -148,6 +181,9 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
             fileSize: fileSize,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
+            isVideo: isVideo,
+            duration: duration,
+            hasEventLog: hasEventLog,
             ocrText: ocrText,
             hasOCRSidecar: hasOCRSidecar,
             windowName: windowName,
@@ -164,6 +200,9 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
             fileSize: fileSize,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
+            isVideo: isVideo,
+            duration: duration,
+            hasEventLog: hasEventLog,
             ocrText: ocrText,
             hasOCRSidecar: hasOCRSidecar,
             windowName: windowName,
@@ -180,6 +219,7 @@ nonisolated struct CaptureItem: Identifiable, Equatable, Hashable, Sendable {
 
     private func isAutoGeneratedFileName(_ stem: String) -> Bool {
         stem.wholeMatch(of: /MacSnap \d{4}-\d{2}-\d{2} at \d{2}\.\d{2}\.\d{2}(?: \d+)?/) != nil
+            || RecordingFileNaming.isAutoGeneratedStem(stem)
             || stem.wholeMatch(of: /Screenshot \d{4}-\d{2}-\d{2} at \d{2}\.\d{2}\.\d{2}.*/) != nil
     }
 
