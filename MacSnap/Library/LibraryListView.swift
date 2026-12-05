@@ -7,6 +7,7 @@ struct LibraryListView: View {
     @Binding var selectedItemIDs: Set<URL>
     var isFocused: FocusState<Bool>.Binding
     let pinnedURLs: Set<URL>
+    let showsFileSize: Bool
     let thumbnailCache: ThumbnailCache
     let onOpen: ([CaptureItem]) -> Void
     let onCopy: ([CaptureItem]) -> Void
@@ -42,6 +43,7 @@ struct LibraryListView: View {
                     item: item,
                     isSelected: selectedItemIDs.contains(item.id),
                     isPinned: pinnedURLs.contains(item.standardizedURL),
+                    showsFileSize: showsFileSize,
                     thumbnailCache: thumbnailCache
                 )
                 .tag(item.id)

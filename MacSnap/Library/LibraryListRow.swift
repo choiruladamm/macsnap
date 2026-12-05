@@ -7,6 +7,7 @@ struct LibraryListRow: View {
     let item: CaptureItem
     let isSelected: Bool
     let isPinned: Bool
+    let showsFileSize: Bool
     let thumbnailCache: ThumbnailCache
 
     @State private var thumbnail: CGImage?
@@ -63,7 +64,7 @@ struct LibraryListRow: View {
                 .lineLimit(1)
                 .frame(width: 128, alignment: .leading)
 
-            Text(item.pixelSizeText ?? "—")
+            Text(showsFileSize ? item.fileSizeText : (item.pixelSizeText ?? "—"))
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -81,7 +82,7 @@ struct LibraryListRow: View {
     }
 
     private var accessibilityLabelText: String {
-        var parts = [item.displayTitle, item.kind.title, item.subtitleText]
+        var parts = [item.displayTitle, item.kind.title, item.subtitleText(showingFileSize: showsFileSize)]
         if isPinned {
             parts.append("Pinned")
         }

@@ -5,6 +5,7 @@ struct LibraryGridItem: View {
     let item: CaptureItem
     let isSelected: Bool
     let isPinned: Bool
+    let showsFileSize: Bool
     let actionTargets: [CaptureItem]
     let thumbnailCache: ThumbnailCache
     let onSelect: (NSEvent.ModifierFlags) -> Void
@@ -72,7 +73,7 @@ struct LibraryGridItem: View {
                             .accessibilityHidden(true)
                     }
 
-                    Text(item.subtitleText)
+                    Text(item.subtitleText(showingFileSize: showsFileSize))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -160,7 +161,7 @@ struct LibraryGridItem: View {
     }
 
     private var accessibilityLabelText: String {
-        var parts = [item.displayTitle, item.kind.title, item.subtitleText]
+        var parts = [item.displayTitle, item.kind.title, item.subtitleText(showingFileSize: showsFileSize)]
         if isPinned {
             parts.append("Pinned")
         }

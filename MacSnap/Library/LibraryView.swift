@@ -12,6 +12,7 @@ struct LibraryView: View {
     @Environment(\.undoManager) private var undoManager
     @AppStorage(LibraryLayout.layoutModeStorageKey) private var layoutMode = LibraryLayoutMode.grid
     @AppStorage(LibraryLayout.thumbnailSizeStorageKey) private var thumbnailSize = LibraryLayout.defaultThumbnailSize
+    @AppStorage(LibraryLayout.sortOrderStorageKey) private var sortOrder = LibrarySortOrder.dateNewest
 
     init(pinStore: PinStore = .shared, saveFolder: SaveFolderStore = .shared) {
         self.pinStore = pinStore
@@ -37,6 +38,20 @@ struct LibraryView: View {
             .navigationTitle(store.selectedFilter.title)
             .navigationSubtitle(subtitleText)
             .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        Picker("Sort By", selection: $sortOrder) {
+                            ForEach(LibrarySortOrder.allCases) { order in
+                                Text(order.title).tag(order)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Label("Sort", systemImage: "arrow.up.arrow.down")
+                    }
+                    .help("Sort captures (\(sortOrder.title))")
+                }
+
                 ToolbarItem(placement: .automatic) {
                     Picker("View Mode", selection: $layoutMode) {
                         ForEach(LibraryLayoutMode.allCases) { mode in
@@ -82,6 +97,9 @@ struct LibraryView: View {
         }
         .task {
             await observeAppActivation()
+        }
+        .onChange(of: sortOrder, initial: true) { _, newOrder in
+            store.sortOrder = newOrder
         }
         .onChange(of: pinStore.pinnedURLs, initial: true) { _, newURLs in
             store.updatePinnedURLs(newURLs)

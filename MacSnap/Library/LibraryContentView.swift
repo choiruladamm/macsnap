@@ -156,34 +156,44 @@ struct LibraryContentView: View {
         }
     }
 
+    @ViewBuilder
     private var gridSections: some View {
-        LazyVStack(alignment: .leading, spacing: LibraryLayout.sectionSpacing) {
-            ForEach(store.dateGroups) { group in
-                VStack(alignment: .leading, spacing: 10) {
-                    LibraryDateSectionHeader(
-                        title: group.title,
-                        count: group.items.count
-                    )
+        if store.sortOrder.usesDateGroups {
+            LazyVStack(alignment: .leading, spacing: LibraryLayout.sectionSpacing) {
+                ForEach(store.dateGroups) { group in
+                    VStack(alignment: .leading, spacing: 10) {
+                        LibraryDateSectionHeader(
+                            title: group.title,
+                            count: group.items.count
+                        )
 
-                    LazyVGrid(columns: columns, spacing: LibraryLayout.gridSpacing) {
-                        ForEach(group.items) { item in
-                            LibraryGridItem(
-                                item: item,
-                                isSelected: store.selectedItemIDs.contains(item.id),
-                                isPinned: store.isPinned(item),
-                                actionTargets: store.actionTargets(for: item),
-                                thumbnailCache: store.thumbnailCache,
-                                onSelect: { modifiers in selectItem(item, modifiers: modifiers) },
-                                onOpen: { store.open($0) },
-                                onCopy: { store.copy($0) },
-                                onPin: { store.pin($0) },
-                                onReveal: { store.reveal($0) },
-                                onTrash: { store.trash($0, undoManager: undoManager) }
-                            )
-                            .id(item.id)
-                        }
+                        gridItemsView(group.items)
                     }
                 }
+            }
+        } else {
+            gridItemsView(store.filteredItems)
+        }
+    }
+
+    private func gridItemsView(_ items: [CaptureItem]) -> some View {
+        LazyVGrid(columns: columns, spacing: LibraryLayout.gridSpacing) {
+            ForEach(items) { item in
+                LibraryGridItem(
+                    item: item,
+                    isSelected: store.selectedItemIDs.contains(item.id),
+                    isPinned: store.isPinned(item),
+                    showsFileSize: store.sortOrder == .size,
+                    actionTargets: store.actionTargets(for: item),
+                    thumbnailCache: store.thumbnailCache,
+                    onSelect: { modifiers in selectItem(item, modifiers: modifiers) },
+                    onOpen: { store.open($0) },
+                    onCopy: { store.copy($0) },
+                    onPin: { store.pin($0) },
+                    onReveal: { store.reveal($0) },
+                    onTrash: { store.trash($0, undoManager: undoManager) }
+                )
+                .id(item.id)
             }
         }
     }
@@ -194,6 +204,7 @@ struct LibraryContentView: View {
             selectedItemIDs: $store.selectedItemIDs,
             isFocused: $isContentFocused,
             pinnedURLs: store.pinnedURLs,
+            showsFileSize: store.sortOrder == .size,
             thumbnailCache: store.thumbnailCache,
             onOpen: { store.open($0) },
             onCopy: { store.copy($0) },

@@ -71,6 +71,14 @@ final class LibraryStore {
         }
     }
 
+    var sortOrder: LibrarySortOrder = .dateNewest {
+        didSet {
+            if sortOrder != oldValue {
+                updateFilteredItems()
+            }
+        }
+    }
+
     var selectedItems: [CaptureItem] {
         guard !selectedItemIDs.isEmpty else { return [] }
         return filteredItems.filter { selectedItemIDs.contains($0.id) }
@@ -272,12 +280,17 @@ final class LibraryStore {
         let columnCount = max(columns, 1)
         let visualRows: [[CaptureItem]] = if columnCount == 1 {
             filteredItems.map { [$0] }
-        } else {
+        } else if sortOrder.usesDateGroups {
             dateGroups.flatMap { group in
                 stride(from: 0, to: group.items.count, by: columnCount).map { start in
                     let end = min(start + columnCount, group.items.count)
                     return Array(group.items[start..<end])
                 }
+            }
+        } else {
+            stride(from: 0, to: filteredItems.count, by: columnCount).map { start in
+                let end = min(start + columnCount, filteredItems.count)
+                return Array(filteredItems[start..<end])
             }
         }
 
@@ -678,14 +691,17 @@ final class LibraryStore {
             selectedFilter.matches($0, pinnedURLs: pinnedURLs, now: now, calendar: calendar)
         }
 
-        if query.isEmpty {
-            filteredItems = filterMatched
+        let matched: [CaptureItem] = if query.isEmpty {
+            filterMatched
         } else {
-            filteredItems = filterMatched.filter { $0.matches(query) }
+            filterMatched.filter { $0.matches(query) }
         }
 
+        filteredItems = sortOrder.sort(matched)
         filteredURLs = filteredItems.map(\.url)
-        dateGroups = CaptureDateGroup.group(filteredItems, now: now, calendar: calendar)
+        dateGroups = sortOrder.usesDateGroups
+            ? CaptureDateGroup.group(filteredItems, now: now, calendar: calendar)
+            : []
 
         let visibleIDs = Set(filteredURLs)
         let retainedIDs = selectedItemIDs.intersection(visibleIDs)
