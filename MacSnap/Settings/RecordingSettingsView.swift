@@ -47,7 +47,7 @@ struct RecordingSettingsView: View {
 
     @State private var microphoneStatus = MicrophonePermission.authorizationStatus
     @State private var hasInputMonitoring = InputMonitoringPermission.isGranted
-    @State private var requestedInputMonitoring = false
+    @AppStorage("recordingInputMonitoringRequested") private var requestedInputMonitoring = false
 
     var body: some View {
         Form {
@@ -185,7 +185,12 @@ struct RecordingSettingsView: View {
                         Label("Enabled", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.secondary)
                     } else {
-                        Button("Allow…", action: requestInputMonitoring)
+                        if requestedInputMonitoring {
+                            Button("Open Input Monitoring…", action: InputMonitoringPermission.openSettings)
+                        } else {
+                            Button("Allow…", action: requestInputMonitoring)
+                                .accessibilityLabel("Allow typing timing")
+                        }
                     }
                 } label: {
                     Text("Typing timing (optional)")

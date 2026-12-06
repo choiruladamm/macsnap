@@ -12,13 +12,12 @@ enum InputMonitoringPermission {
         CGPreflightListenEventAccess()
     }
 
-    /// Shows the system prompt (and adds MacSnap to the Input Monitoring list) the first time.
-    /// macOS shows that prompt only once, so later presses fall back to opening the Privacy pane.
+    /// Shows the system prompt and adds MacSnap to the Input Monitoring list.
+    /// The return value is ignored on purpose: it can be `false` while the prompt is still on
+    /// screen, so the Settings row offers "Open Input Monitoring…" on later presses instead.
     static func request() {
         guard !isGranted else { return }
-        if !CGRequestListenEventAccess() {
-            openSettings()
-        }
+        _ = CGRequestListenEventAccess()
     }
 
     static func openSettings() {

@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import SwiftUI
 
 /// Presents the post-recording auto-zoom export panel after a recording finishes.
@@ -6,6 +7,7 @@ import SwiftUI
 /// If a new recording finishes while an earlier export is still running, the running export is
 /// detached to finish in the background and post its completion notification instead of being cancelled.
 final class RecordingPostStopController {
+    private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "recording")
     static let shared = RecordingPostStopController()
 
     private var panel: RecordingPostStopPanel?
@@ -108,7 +110,7 @@ final class RecordingPostStopController {
                 self.latestLookupTask = nil
                 guard let latest else {
                     if autoStartExport {
-                        print("MacSnap: export-last-recording found no recording with an events sidecar in \(folder.path(percentEncoded: false))")
+                        Self.logger.info("export-last-recording found no recording with an events sidecar")
                     } else {
                         Notifier.post("No recording to export", body: "Record your screen first to export with Auto-Zoom.")
                     }
