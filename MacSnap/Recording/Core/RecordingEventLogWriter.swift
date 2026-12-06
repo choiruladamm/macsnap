@@ -39,6 +39,9 @@ nonisolated final class RecordingEventLogWriter {
     private var rawCursorSamples: [RawCursorSample] = []
     private var rawEvents: [RawInputEvent] = []
     private var rawGeometryUpdates: [RawGeometrySnapshot] = []
+    /// Host-time spans where writing was paused. The output file has no frames for them, so samples inside
+    /// are dropped and everything after is shifted back by the paused time.
+    private(set) var pauses: [ClosedRange<Double>] = []
 
     /// Minimum tolerance before frame 0 so clicks that coincide with the exact start instant are clamped to 0.0
     /// while stale pre-start events are dropped.
@@ -50,6 +53,31 @@ nonisolated final class RecordingEventLogWriter {
 
     func recordVideoFrame(ptsSeconds: Double) {
         clock.recordVideoFrame(ptsSeconds: ptsSeconds)
+    }
+
+    /// Marks `start...end` (host time) as paused: removed from the video timeline.
+    func recordPause(fromHostTime start: Double, toHostTime end: Double) {
+        guard start.isFinite, end.isFinite, end > start else { return }
+        pauses.append(start...end)
+    }
+
+    var totalPausedSeconds: Double {
+        pauses.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+    }
+
+    /// Maps host time onto the gapless output timeline. Inside a pause returns `nil`, or the resume
+    /// point when `clampInsidePause` is set (state like geometry still applies after resuming).
+    func unpausedHostTime(_ hostTime: Double, clampInsidePause: Bool = false) -> Double? {
+        var shift = 0.0
+        for pause in pauses {
+            if hostTime >= pause.upperBound {
+                shift += pause.upperBound - pause.lowerBound
+            } else if hostTime >= pause.lowerBound {
+                guard clampInsidePause else { return nil }
+                return pause.lowerBound - shift
+            }
+        }
+        return hostTime - shift
     }
 
     func appendCursorSample(hostTime: Double, mappedPoint: RecordingCoordinateMapper.MappedPoint) {
@@ -157,7 +185,9 @@ nonisolated final class RecordingEventLogWriter {
         encodedDuration: Double?,
         stopHostTime: Double
     ) -> RecordingEventLog {
-        let duration = clock.resolvedDuration(encodedDuration: encodedDuration, stopHostTime: stopHostTime)
+        let hasEncodedDuration = encodedDuration.map { $0.isFinite && $0 > 0 } ?? false
+        let rawDuration = clock.resolvedDuration(encodedDuration: encodedDuration, stopHostTime: stopHostTime)
+        let duration = hasEncodedDuration ? rawDuration : max(0, rawDuration - totalPausedSeconds)
         let anchor = clock.resolvedAnchorHostTime
 
         let cursorSamples: [RecordingEventLog.CursorSample] = rawCursorSamples.compactMap { sample in
@@ -185,7 +215,12 @@ nonisolated final class RecordingEventLogWriter {
 
         var geometryUpdates: [RecordingEventLog.SourceGeometrySnapshot] = [source.initialGeometry]
         for update in rawGeometryUpdates {
-            guard let t = alignedTimestamp(for: update.hostTime, anchor: anchor, maxDuration: duration) else {
+            guard let t = alignedTimestamp(
+                for: update.hostTime,
+                anchor: anchor,
+                maxDuration: duration,
+                clampInsidePause: true
+            ) else {
                 continue
             }
             let snapshot = RecordingEventLog.SourceGeometrySnapshot(
@@ -230,9 +265,15 @@ nonisolated final class RecordingEventLogWriter {
         try data.write(to: destinationURL, options: .atomic)
     }
 
-    private func alignedTimestamp(for hostTime: Double, anchor: Double?, maxDuration: Double) -> Double? {
-        guard let anchor, hostTime.isFinite else { return nil }
-        let delta = hostTime - anchor
+    private func alignedTimestamp(
+        for hostTime: Double,
+        anchor: Double?,
+        maxDuration: Double,
+        clampInsidePause: Bool = false
+    ) -> Double? {
+        guard let anchor, hostTime.isFinite,
+              let shiftedHostTime = unpausedHostTime(hostTime, clampInsidePause: clampInsidePause) else { return nil }
+        let delta = shiftedHostTime - anchor
         if delta < -Self.preStartClampWindowSeconds {
             return nil
         }

@@ -21,4 +21,7 @@ struct RecordingSourceTarget {
     let overlayAnchorRectAppKit: CGRect
     /// Non-nil for window recordings so live moves/resizes can be tracked.
     let trackedWindowID: CGWindowID?
+    /// True when `filter` keeps MacSnap's own windows (recording controls, cards) out of the video.
+    /// Window recordings capture one window only, so they always qualify.
+    var excludesOwnApplication = true
 }

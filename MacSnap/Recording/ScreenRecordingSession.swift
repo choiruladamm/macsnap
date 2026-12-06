@@ -27,11 +27,14 @@ nonisolated struct RecordingSessionStopResult: Sendable {
 /// Typed errors surfaced by `ScreenRecordingSession`.
 nonisolated enum ScreenRecordingSessionError: LocalizedError, Equatable, Sendable {
     case startTimedOut
+    case segmentJoinFailed
 
     var errorDescription: String? {
         switch self {
         case .startTimedOut:
             "The recording source didn’t produce any frames in time. Make sure the selected window or display is visible and try again."
+        case .segmentJoinFailed:
+            "The paused parts of the recording couldn’t be joined. The part before the first pause was saved."
         }
     }
 }
@@ -40,6 +43,20 @@ nonisolated enum ScreenRecordingSessionError: LocalizedError, Equatable, Sendabl
 protocol RecordingSession: AnyObject {
     func start() async throws
     func stop() async -> RecordingSessionStopResult
+    /// Stops writing frames and audio; the stream keeps running so resuming is instant.
+    func pause() async throws
+    /// Starts writing again. The finished file has no gap where the pause was.
+    func resume() async throws
+    /// Stops capture and throws the take away without finalizing it.
+    func discard() async
+}
+
+extension RecordingSession {
+    func pause() async throws {}
+    func resume() async throws {}
+    func discard() async {
+        _ = await stop()
+    }
 }
 
 /// Manages one live ScreenCaptureKit recording session (`SCStream` + `SCRecordingOutput` + video clock tap).
@@ -53,12 +70,21 @@ final class ScreenRecordingSession: RecordingSession {
     private static let unstartedFinishTimeout: Duration = .milliseconds(500)
 
     private let stream: SCStream
-    private let recordingOutput: SCRecordingOutput
+    private var recordingOutput: SCRecordingOutput
     private let bridge: ScreenRecordingSessionBridge
     private let sampleQueue: DispatchQueue
     private let startTimeout: Duration
     private let finishTimeout: Duration
+    private let outputURL: URL
     private var didStop = false
+    private var isDiscarding = false
+    private var isPaused = false
+    /// Pause writes each resumed stretch to its own file; `stop()` joins them into `outputURL`.
+    /// The first segment is `outputURL` itself, so a take that never paused needs no join.
+    private var segmentURLs: [URL]
+    private var segmentDirectory: URL?
+    private var completedSegmentsDuration = 0.0
+    private var pauseTransition: Task<Void, Error>?
 
     init(
         target: RecordingSourceTarget,
@@ -86,17 +112,8 @@ final class ScreenRecordingSession: RecordingSession {
             streamConfig.sourceRect = sourceRect
         }
 
-        let recordingConfig = SCRecordingOutputConfiguration()
-        recordingConfig.outputURL = outputURL
-        if recordingConfig.availableOutputFileTypes.contains(.mp4) {
-            recordingConfig.outputFileType = .mp4
-        }
-        if recordingConfig.availableVideoCodecTypes.contains(.h264) {
-            recordingConfig.videoCodecType = .h264
-        }
-
         let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: onUnexpectedFailure)
-        let recordingOutput = SCRecordingOutput(configuration: recordingConfig, delegate: bridge)
+        let recordingOutput = SCRecordingOutput(configuration: Self.recordingConfiguration(outputURL: outputURL), delegate: bridge)
         let stream = SCStream(filter: target.filter, configuration: streamConfig, delegate: bridge)
         let sampleQueue = DispatchQueue(label: "com.choiruladamm.macsnap.recording.sample-clock", qos: .userInteractive)
 
@@ -109,6 +126,69 @@ final class ScreenRecordingSession: RecordingSession {
         self.sampleQueue = sampleQueue
         self.startTimeout = startTimeout
         self.finishTimeout = finishTimeout
+        self.outputURL = outputURL
+        self.segmentURLs = [outputURL]
+    }
+
+    private static func recordingConfiguration(outputURL: URL) -> SCRecordingOutputConfiguration {
+        let recordingConfig = SCRecordingOutputConfiguration()
+        recordingConfig.outputURL = outputURL
+        if recordingConfig.availableOutputFileTypes.contains(.mp4) {
+            recordingConfig.outputFileType = .mp4
+        }
+        if recordingConfig.availableVideoCodecTypes.contains(.h264) {
+            recordingConfig.videoCodecType = .h264
+        }
+        return recordingConfig
+    }
+
+    func pause() async throws {
+        guard !didStop, !isPaused, pauseTransition == nil else { return }
+        let task = Task { try await self.closeCurrentSegment() }
+        pauseTransition = task
+        defer { pauseTransition = nil }
+        try await task.value
+    }
+
+    func resume() async throws {
+        guard !didStop, isPaused, pauseTransition == nil else { return }
+        let task = Task { try await self.openNextSegment() }
+        pauseTransition = task
+        defer { pauseTransition = nil }
+        try await task.value
+    }
+
+    func discard() async {
+        isDiscarding = true
+        _ = await stop()
+    }
+
+    /// Removing the recording output finalizes the current segment file while `SCStream` keeps running.
+    private func closeCurrentSegment() async throws {
+        try stream.removeRecordingOutput(recordingOutput)
+        await bridge.waitForFinish(timeout: finishTimeout)
+        completedSegmentsDuration += Self.positiveSeconds(recordingOutput.recordedDuration) ?? 0
+        isPaused = true
+    }
+
+    private func openNextSegment() async throws {
+        let directory = try segmentDirectory ?? Self.makeSegmentDirectory()
+        segmentDirectory = directory
+        let url = directory.appending(path: "segment-\(segmentURLs.count).mp4")
+        let output = SCRecordingOutput(configuration: Self.recordingConfiguration(outputURL: url), delegate: bridge)
+        bridge.prepareForNextSegment()
+        try stream.addRecordingOutput(output)
+        recordingOutput = output
+        segmentURLs.append(url)
+        try await bridge.waitForSegmentStart(timeout: startTimeout)
+        isPaused = false
+    }
+
+    private static func makeSegmentDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "macsnap-recording-segments-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
     }
 
     func start() async throws {
@@ -227,6 +307,9 @@ final class ScreenRecordingSession: RecordingSession {
             )
         }
         didStop = true
+        if let pauseTransition {
+            _ = try? await pauseTransition.value
+        }
         bridge.markStopping()
 
         var stopError: Error?
@@ -248,18 +331,85 @@ final class ScreenRecordingSession: RecordingSession {
             Self.logger.debug("Ignoring removeStreamOutput error after stop: \(error.localizedDescription, privacy: .public)")
         }
 
+        var joinError: Error?
+        if segmentURLs.count > 1, !isDiscarding {
+            do {
+                try await Self.joinSegments(segmentURLs, into: outputURL)
+            } catch {
+                joinError = error
+                Self.logger.error("Joining paused recording segments failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if let segmentDirectory {
+            try? FileManager.default.removeItem(at: segmentDirectory)
+        }
+
         return RecordingSessionStopResult(
             timing: bridge.currentTiming(recordedDuration: recordedDurationSeconds()),
-            error: bridge.terminalError ?? stopError
+            error: bridge.terminalError ?? stopError ?? joinError
         )
     }
 
     private func recordedDurationSeconds() -> Double? {
-        let duration = recordingOutput.recordedDuration
+        let current = isPaused ? 0 : (Self.positiveSeconds(recordingOutput.recordedDuration) ?? 0)
+        let total = completedSegmentsDuration + current
+        return total > 0 ? total : nil
+    }
+
+    private nonisolated static func positiveSeconds(_ duration: CMTime) -> Double? {
         guard duration.isValid, !duration.isIndefinite, duration.seconds.isFinite, duration.seconds > 0 else {
             return nil
         }
         return duration.seconds
+    }
+
+    /// Concatenates segment files back to back (passthrough, no re-encode) and replaces `outputURL`
+    /// with the result, so a paused take plays as one continuous file. Empty segments are skipped.
+    @concurrent
+    static func joinSegments(_ segmentURLs: [URL], into outputURL: URL) async throws {
+        let composition = AVMutableComposition()
+        var compositionTracks: [String: AVMutableCompositionTrack] = [:]
+        var cursor = CMTime.zero
+
+        for url in segmentURLs {
+            let asset = AVURLAsset(url: url)
+            guard let duration = try? await asset.load(.duration), positiveSeconds(duration) != nil else { continue }
+            let segmentRange = CMTimeRange(start: .zero, duration: duration)
+            var indexByType: [AVMediaType: Int] = [:]
+            for track in try await asset.load(.tracks) {
+                let type = track.mediaType
+                let index = indexByType[type, default: 0]
+                indexByType[type] = index + 1
+                let key = "\(type.rawValue)-\(index)"
+                let compositionTrack = compositionTracks[key]
+                    ?? composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)
+                guard let compositionTrack else { continue }
+                compositionTracks[key] = compositionTrack
+                let range = try await track.load(.timeRange).intersection(segmentRange)
+                guard positiveSeconds(range.duration) != nil else { continue }
+                if type == .video {
+                    compositionTrack.preferredTransform = try await track.load(.preferredTransform)
+                }
+                try compositionTrack.insertTimeRange(range, of: track, at: cursor + range.start)
+            }
+            cursor = cursor + duration
+        }
+
+        guard positiveSeconds(cursor) != nil,
+              let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw ScreenRecordingSessionError.segmentJoinFailed
+        }
+        let fileManager = FileManager.default
+        let joinedURL = outputURL.deletingLastPathComponent()
+            .appending(path: ".\(outputURL.deletingPathExtension().lastPathComponent).joining.mp4")
+        try? fileManager.removeItem(at: joinedURL)
+        do {
+            try await exportSession.export(to: joinedURL, as: .mp4)
+            _ = try fileManager.replaceItemAt(outputURL, withItemAt: joinedURL)
+        } catch {
+            try? fileManager.removeItem(at: joinedURL)
+            throw error
+        }
     }
 }
 
@@ -282,6 +432,8 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
         var terminalError: Error?
         var startContinuation: CheckedContinuation<Void, Error>?
         var finishContinuation: CheckedContinuation<Void, Never>?
+        var segmentStarted = false
+        var segmentStartContinuation: CheckedContinuation<Void, Error>?
     }
 
     private let state = Mutex<State>(State())
@@ -364,6 +516,55 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
         } onCancel: { [weak self] in
             self?.cancelStartIfPending()
         }
+    }
+
+    /// Resets per-segment flags before a new `SCRecordingOutput` is added on resume.
+    func prepareForNextSegment() {
+        state.withLock { state in
+            state.hasRecordingOutputFinished = false
+            state.segmentStarted = false
+        }
+    }
+
+    /// Waits until the recording output added on resume reports `recordingOutputDidStartRecording`.
+    func waitForSegmentStart(timeout: Duration) async throws {
+        let timeoutTaskSlot = Mutex<Task<Void, Never>?>(nil)
+        defer {
+            timeoutTaskSlot.withLock { task in
+                task?.cancel()
+                task = nil
+            }
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let immediateResult: Result<Void, Error>? = state.withLock { state in
+                if state.segmentStarted {
+                    return .success(())
+                }
+                if let error = state.terminalError {
+                    return .failure(error)
+                }
+                state.segmentStartContinuation = continuation
+                return nil
+            }
+            if let immediateResult {
+                continuation.resume(with: immediateResult)
+            } else {
+                let task = Task { @concurrent [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    self?.failSegmentStartIfPending()
+                }
+                timeoutTaskSlot.withLock { $0 = task }
+            }
+        }
+    }
+
+    private func failSegmentStartIfPending() {
+        let continuation: CheckedContinuation<Void, Error>? = state.withLock { state in
+            let pending = state.segmentStartContinuation
+            state.segmentStartContinuation = nil
+            return pending
+        }
+        continuation?.resume(throwing: ScreenRecordingSessionError.startTimedOut)
     }
 
     func waitForFinish(timeout: Duration) async {
@@ -485,16 +686,18 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
 
     func handleRecordingDidStart() {
         let hostTime = RecordingTimelineClock.currentHostTimeSeconds()
-        let continuation: CheckedContinuation<Void, Error>? = state.withLock { state in
+        let continuation: [CheckedContinuation<Void, Error>] = state.withLock { state in
             state.hasStarted = true
+            state.segmentStarted = true
             if state.fallbackStartHostTime == nil {
                 state.fallbackStartHostTime = hostTime
             }
-            let pending = state.startContinuation
+            let pending = [state.startContinuation, state.segmentStartContinuation].compactMap(\.self)
             state.startContinuation = nil
+            state.segmentStartContinuation = nil
             return pending
         }
-        continuation?.resume()
+        continuation.forEach { $0.resume() }
     }
 
     func handleRecordingDidFinish() {
@@ -518,8 +721,9 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
                 state.terminalError = error
             }
             state.hasRecordingOutputFinished = true
-            let startCont = state.startContinuation
+            let startCont = state.startContinuation ?? state.segmentStartContinuation
             state.startContinuation = nil
+            state.segmentStartContinuation = nil
             let finishCont = state.finishContinuation
             state.finishContinuation = nil
             let shouldNotify = !state.isStopping && startCont == nil && !state.didNotifyUnexpectedFailure
