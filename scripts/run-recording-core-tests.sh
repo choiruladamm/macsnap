@@ -46,6 +46,10 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameRate.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFileNaming.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLog.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingShortcutModifiers.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingShortcutFormatter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ShortcutOverlayState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ShortcutOverlayTimeline.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCoordinateMapper.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineClock.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLogWriter.swift" \
@@ -76,6 +80,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProject.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineEditor.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/CursorVectorRenderer.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Render/ShortcutOverlayRenderer.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingRenderPlan.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingFrameRenderer.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingVideoCompositionInstruction.swift" \
@@ -174,6 +179,8 @@ swiftc \
   "$ROOT_DIR/MacSnap/Library/LibraryFileOperations.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryHoverActionBar.swift" \
   "$ROOT_DIR/MacSnap/Menu/MenuThumbnailRenderer.swift" \
+  "$ROOT_DIR/MacSnap/Settings/SettingsLayout.swift" \
+  "$ROOT_DIR/MacSnap/Settings/RecordingCursorAndEventsSettingsSection.swift" \
   "$ROOT_DIR/scripts/test-recording-core.swift" \
   -o "$TEST_BIN"
 

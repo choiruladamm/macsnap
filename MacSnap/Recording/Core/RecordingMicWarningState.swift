@@ -12,11 +12,13 @@ nonisolated struct RecordingMicWarningState: Equatable, Sendable {
 
     init(
         silenceThreshold: Double = RecordingMicSilenceDetector.defaultSilenceThreshold,
-        silenceDuration: Double = RecordingMicSilenceDetector.defaultSilenceDuration
+        silenceDuration: Double = RecordingMicSilenceDetector.defaultSilenceDuration,
+        recoveryDuration: Double = RecordingMicSilenceDetector.defaultRecoveryDuration
     ) {
         self.silenceDetector = RecordingMicSilenceDetector(
             threshold: silenceThreshold,
-            requiredDuration: silenceDuration
+            requiredDuration: silenceDuration,
+            recoveryDuration: recoveryDuration
         )
     }
 

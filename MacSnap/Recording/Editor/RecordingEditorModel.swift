@@ -186,6 +186,14 @@ final class RecordingEditorModel {
         interactiveStartProject != nil
     }
 
+    var hasRecordedShortcuts: Bool {
+        !(eventLog?.shortcutEvents?.isEmpty ?? true)
+    }
+
+    var recordedShortcutCount: Int {
+        eventLog?.shortcutEvents?.count ?? 0
+    }
+
     // MARK: - Loading & Teardown
 
     func load() async {
@@ -711,6 +719,17 @@ final class RecordingEditorModel {
         applyDiscreteEdit(actionName: "Toggle Idle Cursor", undoManager: undoManager) { current in
             var next = current
             next.cursorStyle.hideWhenIdle = enabled
+            return next
+        }
+    }
+
+    func setShowKeyboardShortcuts(_ enabled: Bool, undoManager: UndoManager?) {
+        applyDiscreteEdit(
+            actionName: enabled ? "Show Keyboard Shortcuts" : "Hide Keyboard Shortcuts",
+            undoManager: undoManager
+        ) { current in
+            var next = current
+            next.showKeyboardShortcuts = enabled
             return next
         }
     }

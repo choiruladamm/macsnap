@@ -16,6 +16,7 @@ struct RecordingToolbarView: View {
         var onToggleShowRecordingControls: () -> Void = {}
         var onToggleHideNotifications: () -> Void = {}
         var onToggleHideDesktopIcons: () -> Void = {}
+        var onToggleShowKeyboardShortcuts: () -> Void = {}
         var onRecord: () -> Void = {}
         var onClose: () -> Void = {}
     }
@@ -155,6 +156,23 @@ struct RecordingToolbarView: View {
                     } else {
                         Text("Hide Desktop Icons")
                     }
+                }
+
+                Divider()
+
+                Section("Keyboard Shortcuts") {
+                    Button(action: actions.onToggleShowKeyboardShortcuts) {
+                        if state.showKeyboardShortcuts {
+                            Label("Show Keyboard Shortcuts in Recordings", systemImage: "checkmark")
+                        } else {
+                            Text("Show Keyboard Shortcuts in Recordings")
+                        }
+                    }
+                    .accessibilityLabel("Show keyboard shortcuts in recordings")
+                    .accessibilityValue(state.showKeyboardShortcuts ? "On" : "Off")
+                    .accessibilityHint("Records modifier shortcuts and special keys only. Plain typing and password fields are never recorded.")
+
+                    Text("Modifier shortcuts & special keys only — never plain typing.")
                 }
             } label: {
                 HStack(spacing: 4) {

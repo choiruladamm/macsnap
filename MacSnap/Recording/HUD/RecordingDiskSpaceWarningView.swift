@@ -4,12 +4,16 @@ import SwiftUI
 struct RecordingDiskSpaceWarningView: View {
     let status: RecordingDiskSpaceStatus
 
+    private var isCritical: Bool {
+        if case .critical = status { true } else { false }
+    }
+
     private var iconColor: Color {
-        if case .critical = status {
-            .red
-        } else {
-            .orange
-        }
+        isCritical ? .red : .orange
+    }
+
+    private var titleText: String {
+        isCritical ? "Not enough disk space" : "Low disk space"
     }
 
     private var detailText: String? {
@@ -18,9 +22,9 @@ struct RecordingDiskSpaceWarningView: View {
 
     private var accessibilityText: String {
         if let formatted = status.formattedAvailableSpace {
-            "Warning: Low disk space, \(formatted) available"
+            "Warning: \(titleText), \(formatted) available"
         } else {
-            "Warning: Low disk space"
+            "Warning: \(titleText)"
         }
     }
 
@@ -31,7 +35,7 @@ struct RecordingDiskSpaceWarningView: View {
                 .foregroundStyle(iconColor)
                 .accessibilityHidden(true)
 
-            Text("Low disk space")
+            Text(titleText)
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.primary)
 

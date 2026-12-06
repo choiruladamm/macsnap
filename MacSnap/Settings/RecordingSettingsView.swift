@@ -45,15 +45,6 @@ struct RecordingSettingsView: View {
     @AppStorage(AppPreferences.recordingFrameStyleEnabledKey)
     private var frameStyleEnabled = AppPreferences.defaultRecordingFrameStyleEnabled
 
-    @AppStorage(AppPreferences.recordingCursorSizeKey)
-    private var cursorSizeRawValue = AppPreferences.defaultRecordingCursorSize.rawValue
-
-    @AppStorage(AppPreferences.recordingClickHighlightKey)
-    private var clickHighlight = AppPreferences.defaultRecordingClickHighlight
-
-    @AppStorage(AppPreferences.recordingHideIdleCursorKey)
-    private var hideIdleCursor = AppPreferences.defaultRecordingHideIdleCursor
-
     @State private var microphoneStatus = MicrophonePermission.authorizationStatus
     @State private var hasInputMonitoring = InputMonitoringPermission.isGranted
     @AppStorage("recordingInputMonitoringRequested") private var requestedInputMonitoring = false
@@ -192,44 +183,11 @@ struct RecordingSettingsView: View {
                 }
             }
 
-            Section("Cursor & Events") {
-                Picker("Cursor size", selection: $cursorSizeRawValue) {
-                    ForEach(RecordingCursorSize.allCases) { size in
-                        Text(size.title).tag(size.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                Toggle(isOn: $clickHighlight) {
-                    Text("Show click highlight")
-                    Text("Draw an animated ripple around mouse clicks")
-                }
-
-                Toggle(isOn: $hideIdleCursor) {
-                    Text("Hide cursor when idle")
-                    Text("Fade out the redrawn pointer when the mouse stops moving")
-                }
-
-                LabeledContent {
-                    if hasInputMonitoring {
-                        Label("Enabled", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        if requestedInputMonitoring {
-                            Button("Open Input Monitoring…", action: InputMonitoringPermission.openSettings)
-                        } else {
-                            Button("Allow…", action: requestInputMonitoring)
-                                .accessibilityLabel("Allow typing timing")
-                        }
-                    }
-                } label: {
-                    Text("Typing timing (optional)")
-                    Text("Lets auto-zoom follow the text you type. Only key-press timing is recorded, never what you type.")
-                    if requestedInputMonitoring && !hasInputMonitoring {
-                        Text("Switch on MacSnap in Privacy & Security → Input Monitoring. If it stays off here, quit and reopen MacSnap.")
-                    }
-                }
-            }
+            RecordingCursorAndEventsSettingsSection(
+                hasInputMonitoring: hasInputMonitoring,
+                requestedInputMonitoring: requestedInputMonitoring,
+                onRequestInputMonitoring: requestInputMonitoring
+            )
         }
         .formStyle(.grouped)
         .frame(width: SettingsLayout.windowWidth, height: 560)

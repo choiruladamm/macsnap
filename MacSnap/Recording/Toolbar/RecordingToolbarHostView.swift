@@ -36,6 +36,9 @@ struct RecordingToolbarHostView: View {
     @AppStorage(AppPreferences.recordingHideDesktopIconsKey)
     private var hideDesktopIcons = AppPreferences.defaultRecordingHideDesktopIcons
 
+    @AppStorage(AppPreferences.recordingShowKeyboardShortcutsKey)
+    private var showKeyboardShortcuts = AppPreferences.defaultRecordingShowKeyboardShortcuts
+
     private var selectedMode: RecordingSourceMode {
         RecordingSourceMode(rawValue: modeRawValue) ?? AppPreferences.defaultRecordingToolbarMode
     }
@@ -66,6 +69,7 @@ struct RecordingToolbarHostView: View {
                 showRecordingControls: showRecordingControls,
                 hideNotifications: hideNotifications,
                 hideDesktopIcons: hideDesktopIcons,
+                showKeyboardShortcuts: showKeyboardShortcuts,
                 diskSpaceStatus: sessionModel.diskSpaceStatus
             ),
             actions: RecordingToolbarView.Actions(
@@ -79,6 +83,7 @@ struct RecordingToolbarHostView: View {
                 onToggleShowRecordingControls: toggleShowRecordingControls,
                 onToggleHideNotifications: toggleHideNotifications,
                 onToggleHideDesktopIcons: toggleHideDesktopIcons,
+                onToggleShowKeyboardShortcuts: toggleShowKeyboardShortcuts,
                 onRecord: startRecording,
                 onClose: onClose
             )
@@ -140,6 +145,10 @@ struct RecordingToolbarHostView: View {
 
     private func toggleHideDesktopIcons() {
         hideDesktopIcons.toggle()
+    }
+
+    private func toggleShowKeyboardShortcuts() {
+        showKeyboardShortcuts.toggle()
     }
 
     private func startRecording() {

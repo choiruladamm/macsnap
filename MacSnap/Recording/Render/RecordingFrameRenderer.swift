@@ -26,11 +26,19 @@ nonisolated final class RecordingFrameRenderer: Sendable {
         let roundedMask: CIImage
     }
 
+    private struct ShortcutPillCacheKey: Equatable, Sendable {
+        let display: String
+        let repeatCount: Int
+        let roundedOutputHeight: Int
+    }
+
     private struct CacheState: Sendable {
         var pointerKey: PointerCacheKey?
         var pointerGlyph: CursorVectorRenderer.PointerGlyph?
         var frameKey: FrameAssetsKey?
         var frameAssets: FrameAssets?
+        var shortcutPillKey: ShortcutPillCacheKey?
+        var shortcutPillAssets: ShortcutOverlayRenderer.PillAssets?
     }
 
     private static let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -100,25 +108,44 @@ nonisolated final class RecordingFrameRenderer: Sendable {
         .cropped(to: contentRect)
 
         // 3. Optional frame presentation (background gradient/solid, padding, rounded corners, shadow).
-        guard plan.frameStyle.isEnabled,
-              let assets = frameAssets(outputSize: plan.outputSize, contentRect: contentRect, style: plan.frameStyle) else {
-            return composedVideo.cropped(to: outputBounds)
-        }
+        let framedOutput: CIImage
+        if plan.frameStyle.isEnabled,
+           let assets = frameAssets(outputSize: plan.outputSize, contentRect: contentRect, style: plan.frameStyle) {
+            let clearCanvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: outputBounds)
+            let maskedVideo: CIImage
+            if let maskFilter = CIFilter(name: "CIBlendWithAlphaMask") {
+                maskFilter.setValue(composedVideo, forKey: kCIInputImageKey)
+                maskFilter.setValue(clearCanvas, forKey: kCIInputBackgroundImageKey)
+                maskFilter.setValue(assets.roundedMask, forKey: kCIInputMaskImageKey)
+                maskedVideo = maskFilter.outputImage ?? composedVideo
+            } else {
+                maskedVideo = composedVideo
+            }
 
-        let clearCanvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: outputBounds)
-        let maskedVideo: CIImage
-        if let maskFilter = CIFilter(name: "CIBlendWithAlphaMask") {
-            maskFilter.setValue(composedVideo, forKey: kCIInputImageKey)
-            maskFilter.setValue(clearCanvas, forKey: kCIInputBackgroundImageKey)
-            maskFilter.setValue(assets.roundedMask, forKey: kCIInputMaskImageKey)
-            maskedVideo = maskFilter.outputImage ?? composedVideo
+            framedOutput = maskedVideo
+                .composited(over: assets.shadow.composited(over: assets.background))
+                .cropped(to: outputBounds)
         } else {
-            maskedVideo = composedVideo
+            framedOutput = composedVideo.cropped(to: outputBounds)
         }
 
-        return maskedVideo
-            .composited(over: assets.shadow.composited(over: assets.background))
-            .cropped(to: outputBounds)
+        // 4. Optional keyboard-shortcut overlay pill drawn in output space (unaffected by auto-zoom).
+        guard plan.showKeyboardShortcuts,
+              let shortcutState = plan.shortcutTimeline.state(at: time),
+              let pillAssets = shortcutPillAssets(
+                  display: shortcutState.display,
+                  repeatCount: shortcutState.repeatCount,
+                  outputHeight: Double(plan.outputSize.height)
+              ) else {
+            return framedOutput
+        }
+
+        return ShortcutOverlayRenderer.composite(
+            state: shortcutState,
+            onto: framedOutput,
+            outputSize: plan.outputSize,
+            assets: pillAssets
+        )
     }
 
     private func overlayCursor(
@@ -252,6 +279,39 @@ nonisolated final class RecordingFrameRenderer: Sendable {
         cache.withLock { state in
             state.pointerKey = key
             state.pointerGlyph = rendered
+        }
+        return rendered
+    }
+
+    private func shortcutPillAssets(
+        display: String,
+        repeatCount: Int,
+        outputHeight: Double
+    ) -> ShortcutOverlayRenderer.PillAssets? {
+        let roundedHeight = max(2, Int(outputHeight.rounded()))
+        let key = ShortcutPillCacheKey(
+            display: display,
+            repeatCount: repeatCount,
+            roundedOutputHeight: roundedHeight
+        )
+
+        if let cached = cache.withLock({ state -> ShortcutOverlayRenderer.PillAssets? in
+            state.shortcutPillKey == key ? state.shortcutPillAssets : nil
+        }) {
+            return cached
+        }
+
+        guard let rendered = ShortcutOverlayRenderer.renderPillAssets(
+            display: display,
+            repeatCount: repeatCount,
+            outputHeight: Double(roundedHeight)
+        ) else {
+            return nil
+        }
+
+        cache.withLock { state in
+            state.shortcutPillKey = key
+            state.shortcutPillAssets = rendered
         }
         return rendered
     }

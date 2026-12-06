@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -8764,13 +8765,15 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
         check(!detector.ingest(level: 0.0, at: 10.0), "#49: silence starts at t=10")
         check(!detector.ingest(level: 0.01, at: 14.99), "#49: below threshold for 4.99s does not warn yet")
         check(detector.ingest(level: 0.019, at: 15.0), "#49: below threshold for 5.0s triggers warning")
-        check(!detector.ingest(level: 0.02, at: 15.1), "#49: sample at threshold clears warning immediately")
-        check(!detector.ingest(level: 0.0, at: 15.2), "#49: new silence starts fresh")
-        check(!detector.ingest(level: 0.0, at: 20.1), "#49: new silence at 4.9s still not silent")
-        check(detector.ingest(level: 0.0, at: 20.2), "#49: new silence at 5.0s triggers again")
-        check(detector.ingest(level: .nan, at: 20.5), "#49: NaN sample treated as silent")
+        check(detector.ingest(level: 0.02, at: 15.1), "#49: single sample at threshold does not clear warning immediately (hysteresis)")
+        check(detector.ingest(level: 0.05, at: 16.05), "#49: 0.95s above threshold still keeps warning active")
+        check(!detector.ingest(level: 0.02, at: 16.1), "#49: sustained 1.0s above threshold clears silence warning")
+        check(!detector.ingest(level: 0.0, at: 16.2), "#49: new silence starts fresh")
+        check(!detector.ingest(level: 0.0, at: 21.1), "#49: new silence at 4.9s still not silent")
+        check(detector.ingest(level: 0.0, at: 21.2), "#49: new silence at 5.0s triggers again")
+        check(detector.ingest(level: .nan, at: 21.5), "#49: NaN sample treated as silent")
         detector.reset()
-        check(!detector.isSilent && detector.silenceStartedAt == nil, "#49: reset clears silence state")
+        check(!detector.isSilent && detector.silenceStartedAt == nil && detector.recoveryStartedAt == nil, "#49: reset clears silence state")
 
         var warning = RecordingMicWarningState()
         warning.start(activeDeviceID: "mic-a")
@@ -8789,7 +8792,9 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
         warning.ingestLevel(0.0, at: 26.0)
         check(warning.isWarningActive, "#49: 5s of silence after resume triggers warning")
         warning.ingestLevel(0.25, at: 26.2)
-        check(!warning.isWarningActive, "#49: speech clears silence warning")
+        check(warning.isWarningActive, "#49: single speech sample does not clear silence warning immediately")
+        warning.ingestLevel(0.25, at: 27.2)
+        check(!warning.isWarningActive, "#49: sustained speech for 1s clears silence warning")
 
         // Disconnecting unrelated mic does not trigger warning; disconnecting active mic does immediately.
         warning.handleDeviceListChanged(availableDeviceIDs: ["mic-a"], disconnectedDeviceID: "mic-other")
@@ -8877,14 +8882,16 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
         check(coordinator.diskSpaceStatus == .low(availableBytes: 1_500_000_000), "#49: HUD receives pre-start low disk warning under 2 GB")
         check(!coordinator.showsMicrophoneWarning, "#49: mic warning starts inactive with connected mic")
 
-        // Simulate 5 s of silence -> warning appears, then speech clears it.
+        // Simulate 5 s of silence -> warning appears, then sustained 1 s speech clears it (hysteresis).
         coordinator.handleMicrophoneLevelSample(0.0, at: 100.0)
         coordinator.handleMicrophoneLevelSample(0.0, at: 104.9)
         check(!coordinator.showsMicrophoneWarning, "#49: coordinator does not warn before 5s silence")
         coordinator.handleMicrophoneLevelSample(0.0, at: 105.0)
         check(coordinator.showsMicrophoneWarning, "#49: coordinator warns after 5s silence")
         coordinator.handleMicrophoneLevelSample(0.3, at: 105.2)
-        check(!coordinator.showsMicrophoneWarning, "#49: coordinator clears silence warning on input")
+        check(coordinator.showsMicrophoneWarning, "#49: coordinator keeps silence warning on a single sample")
+        coordinator.handleMicrophoneLevelSample(0.3, at: 106.2)
+        check(!coordinator.showsMicrophoneWarning, "#49: coordinator clears silence warning after 1s of input")
 
         // Simulate active mic disconnect mid-recording -> warning appears, recording continues!
         connectedMics = [RecordingAudioInputDevice(id: "mic-2", name: "MacBook Pro Microphone", isDefault: true)]
@@ -9108,6 +9115,994 @@ private func saveCleanRecordingsScreenshots(to dir: URL) throws {
     }
 }
 
+// MARK: - #49 Review Extras & UI-8 Keyboard Shortcut Overlay (#51)
+
+private func testIssue49ReviewExtras() async throws {
+    print("Running testIssue49ReviewExtras...")
+
+    // 1. RecordingCaptureFilterPlanner.isFinderDesktopWindow compares strictly against desktopIconWindowLevel.
+    do {
+        let desktopIconWin = RecordingCaptureWindowDescriptor(
+            windowID: 1,
+            ownerProcessID: 300,
+            ownerBundleIdentifier: RecordingCaptureFilterPlanner.finderBundleID,
+            windowLayer: RecordingCaptureFilterPlanner.desktopIconWindowLevel,
+            title: ""
+        )
+        let belowNormalFinderWin = RecordingCaptureWindowDescriptor(
+            windowID: 2,
+            ownerProcessID: 300,
+            ownerBundleIdentifier: RecordingCaptureFilterPlanner.finderBundleID,
+            windowLayer: RecordingCaptureFilterPlanner.normalWindowLevel - 1,
+            title: "Finder Helper"
+        )
+        let normalFinderWin = RecordingCaptureWindowDescriptor(
+            windowID: 3,
+            ownerProcessID: 300,
+            ownerBundleIdentifier: RecordingCaptureFilterPlanner.finderBundleID,
+            windowLayer: RecordingCaptureFilterPlanner.normalWindowLevel,
+            title: "Documents"
+        )
+        let nonFinderDesktopWin = RecordingCaptureWindowDescriptor(
+            windowID: 4,
+            ownerProcessID: 400,
+            ownerBundleIdentifier: "com.apple.dock",
+            windowLayer: RecordingCaptureFilterPlanner.desktopIconWindowLevel,
+            title: ""
+        )
+
+        check(RecordingCaptureFilterPlanner.isFinderDesktopWindow(desktopIconWin), "#49 review: Finder desktopIconWindowLevel matches")
+        check(!RecordingCaptureFilterPlanner.isFinderDesktopWindow(belowNormalFinderWin), "#49 review: Finder window at normalWindowLevel - 1 does not match desktopIconWindowLevel")
+        check(!RecordingCaptureFilterPlanner.isFinderDesktopWindow(normalFinderWin), "#49 review: normal Finder window does not match")
+        check(!RecordingCaptureFilterPlanner.isFinderDesktopWindow(nonFinderDesktopWin), "#49 review: non-Finder window at desktopIconWindowLevel does not match")
+    }
+
+    // 2. Mic silence hysteresis: brief spikes above threshold do not clear warning; 1s sustained audio does.
+    do {
+        var warning = RecordingMicWarningState()
+        warning.start(activeDeviceID: "mic-1")
+        warning.ingestLevel(0.0, at: 0.0)
+        warning.ingestLevel(0.0, at: 5.0)
+        check(warning.isWarningActive, "#49 review: 5s silence activates warning")
+
+        // Brief spike for 0.6s followed by silence resets recovery timer.
+        warning.ingestLevel(0.4, at: 5.1)
+        warning.ingestLevel(0.4, at: 5.7)
+        check(warning.isWarningActive, "#49 review: 0.6s above threshold keeps warning active")
+        warning.ingestLevel(0.0, at: 5.8)
+        warning.ingestLevel(0.4, at: 6.0)
+        warning.ingestLevel(0.4, at: 6.9)
+        check(warning.isWarningActive, "#49 review: 0.9s after dip still keeps warning active")
+        warning.ingestLevel(0.4, at: 7.0)
+        check(!warning.isWarningActive, "#49 review: 1.0s continuous audio clears silence warning")
+    }
+
+    // 3. Pre-start critical disk space (< 500 MB) refuses to start instead of starting and stopping after ~5s.
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue49-disk-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        var sessionCreated = 0
+        var selectTargetCalls = 0
+        var notifications: [(String, String)] = []
+        let freeBytes = Mutex<Int64?>(320_000_000) // 320 MB < 500 MB
+
+        var deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in
+                selectTargetCalls += 1
+                return makeStubTarget(mode: mode)
+            },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            countdownDuration: { .off },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                sessionCreated += 1
+                return CleanRecordingsStubSession(outputURL: outputURL)
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { title, body in notifications.append((title, body)) }
+        )
+        deps.availableDiskSpaceBytes = { _ in freeBytes.withLock { $0 } }
+        deps.probeSaveFolderURL = { tempDir }
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+
+        check(coordinator.state.isIdle, "#49 review: critical disk space (< 500 MB) keeps coordinator idle")
+        check(sessionCreated == 0, "#49 review: critical disk space never starts a recording session")
+        check(selectTargetCalls == 0, "#49 review: pre-start disk check refuses before target selection")
+        check(notifications.contains { $0.0 == "Not enough disk space" && $0.1.contains("500 MB") }, "#49 review: critical pre-start posts disk warning notification")
+
+        // Also test when space drops below 500 MB during target selection (guarded in beginRecording ~770).
+        notifications.removeAll()
+        freeBytes.withLock { $0 = 1_500_000_000 }
+        deps.selectTarget = { mode in
+            freeBytes.withLock { $0 = 250_000_000 }
+            return makeStubTarget(mode: mode)
+        }
+        let coordinator2 = RecordingCoordinator(dependencies: deps)
+        await coordinator2.start(.screen)
+
+        check(coordinator2.state.isIdle, "#49 review: mid-selection disk drop (< 500 MB) returns to idle")
+        check(sessionCreated == 0, "#49 review: mid-selection disk drop never starts session")
+        check(notifications.contains { $0.0 == "Not enough disk space" && $0.1.contains("500 MB") }, "#49 review: mid-selection disk drop posts disk warning notification")
+    }
+
+    // 4. Hidden HUD re-shows when a NEW mic or disk warning appears (but not on repeat samples of an existing warning).
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue49-hud-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        var showHUDCount = 0
+        var hideHUDCount = 0
+        let freeBytes = Mutex<Int64?>(10_000_000_000)
+
+        var deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { true },
+            requestMicrophoneAccess: { true },
+            countdownDuration: { .off },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in CleanRecordingsStubSession(outputURL: outputURL) },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { _, _ in }
+        )
+        deps.showsRecordingControls = { true }
+        deps.showControls = { _ in showHUDCount += 1 }
+        deps.hideControls = { hideHUDCount += 1 }
+        deps.availableDiskSpaceBytes = { _ in freeBytes.withLock { $0 } }
+        deps.diskSpacePollInterval = .milliseconds(30)
+        deps.availableMicrophones = { [RecordingAudioInputDevice(id: "mic-1", name: "Studio Mic", isDefault: true)] }
+        deps.selectedMicrophoneDeviceID = { "mic-1" }
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.screen)
+        check(showHUDCount == 1 && !coordinator.areControlsHidden, "#49 review: HUD shown initially")
+
+        // User hides HUD.
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden && hideHUDCount == 1, "#49 review: HUD hidden by user")
+
+        // New mic silence warning appears -> HUD must show again!
+        coordinator.handleMicrophoneLevelSample(0.0, at: 10.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 15.0)
+        check(coordinator.showsMicrophoneWarning, "#49 review: mic warning activated")
+        check(!coordinator.areControlsHidden && showHUDCount == 2, "#49 review: hidden HUD re-shown on new mic warning")
+
+        // User hides HUD again while mic warning is STILL active -> subsequent silent sample must NOT pop it back up.
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden && hideHUDCount == 2, "#49 review: HUD hidden while mic warning active")
+        coordinator.handleMicrophoneLevelSample(0.0, at: 15.5)
+        check(coordinator.areControlsHidden && showHUDCount == 2, "#49 review: ongoing mic warning does not re-open hidden HUD")
+
+        // Clear mic warning (1s sustained audio), keep HUD hidden, then trigger a NEW disk warning (< 2 GB) -> HUD must show again!
+        coordinator.handleMicrophoneLevelSample(0.4, at: 16.0)
+        coordinator.handleMicrophoneLevelSample(0.4, at: 17.0)
+        check(!coordinator.showsMicrophoneWarning, "#49 review: mic warning cleared after 1s audio")
+        check(coordinator.areControlsHidden, "#49 review: clearing warning keeps HUD hidden")
+
+        freeBytes.withLock { $0 = 1_200_000_000 } // < 2 GB low disk warning
+        let deadline = ContinuousClock.now + .seconds(2)
+        while coordinator.areControlsHidden && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        check(coordinator.diskSpaceStatus.showsWarning, "#49 review: low disk warning became active")
+        check(!coordinator.areControlsHidden && showHUDCount == 3, "#49 review: hidden HUD re-shown on new disk warning")
+
+        await coordinator.stop()
+    }
+}
+
+private func testShortcutOverlayIssue51(screenshotDir: URL?) async throws {
+    print("Running testShortcutOverlayIssue51...")
+
+    // 1. Setting defaults to off.
+    check(AppPreferences.defaultRecordingShowKeyboardShortcuts == false, "#51: shortcut overlay defaults to off")
+    check(RecordingToolbarState().showKeyboardShortcuts == false, "#51: toolbar state defaults shortcut overlay to off")
+
+    // 2. Privacy filter: plain typing never stored (including Shift + letter/digit/symbol/Space), combos & special keys stored as glyphs.
+    do {
+        let usMap: [UInt16: String] = [
+            UInt16(kVK_ANSI_A): "a",
+            UInt16(kVK_ANSI_C): "c",
+            UInt16(kVK_ANSI_I): "i",
+            UInt16(kVK_ANSI_S): "s",
+            UInt16(kVK_ANSI_T): "t",
+            UInt16(kVK_ANSI_V): "v",
+            UInt16(kVK_ANSI_Z): "z",
+            UInt16(kVK_ANSI_4): "4",
+            UInt16(kVK_ANSI_Slash): "/",
+        ]
+        let usResolver: (UInt16) -> String? = { usMap[$0] }
+
+        // Plain typing (no modifiers or Shift only) MUST return nil.
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_A), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: plain letter 'a' is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_A), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift + letter ('A') is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_4), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: plain digit '4' is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_4), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift + digit ('$') is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_Slash), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: plain symbol '/' is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_Slash), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift + symbol ('?') is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Space), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: plain Space is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Space), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift + Space is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Command), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: bare Command key is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_CapsLock), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Caps Lock is never stored")
+
+        // Modifier combos stored as display glyphs in Apple HIG order (⌃⌥⇧⌘).
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_C), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌘C", "#51: Command+C -> ⌘C")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_4), modifiers: [.shift, .command], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⇧⌘4", "#51: Shift+Command+4 -> ⇧⌘4")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_I), modifiers: [.option, .command], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥⌘I", "#51: Option+Command+I -> ⌥⌘I")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_T), modifiers: [.control, .option, .shift, .command], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌃⌥⇧⌘T", "#51: all modifiers follow ⌃⌥⇧⌘ order")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Space), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌘Space", "#51: Command+Space -> ⌘Space")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_A), modifiers: .control, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌃A", "#51: Control+A -> ⌃A")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_S), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥S", "#51: Option+S -> ⌥S")
+
+        // Special keys (with or without modifiers).
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Return), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == "↩", "#51: Return -> ↩")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Escape), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⎋", "#51: Escape -> ⎋")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Tab), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⇧⇥", "#51: Shift+Tab -> ⇧⇥")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Delete), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌘⌫", "#51: Command+Delete -> ⌘⌫")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_LeftArrow), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥←", "#51: Option+Left -> ⌥←")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_F5), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == "F5", "#51: F5 -> F5")
+
+        // Auto-repeat suppressed.
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_Z), modifiers: .command, isSecureInputEnabled: false, isAutoRepeat: true, keyCapResolver: usResolver) == nil, "#51: auto-repeat keydown suppressed")
+
+        // Secure Event Input respected for BOTH combos and special keys.
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_C), modifiers: .command, isSecureInputEnabled: true, keyCapResolver: usResolver) == nil, "#51: secure input blocks modifier combo")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Return), modifiers: [], isSecureInputEnabled: true, keyCapResolver: usResolver) == nil, "#51: secure input blocks special keys")
+
+        // Keyboard layout mapping (e.g. AZERTY where physical kVK_ANSI_A is 'q' and kVK_ANSI_W is 'z').
+        let azertyResolver: (UInt16) -> String? = { code in
+            switch code {
+            case UInt16(kVK_ANSI_A): "q"
+            case UInt16(kVK_ANSI_W): "z"
+            default: nil
+            }
+        }
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_A), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: azertyResolver) == "⌘Q", "#51: keyboard layout mapping maps physical ANSI A to ⌘Q on AZERTY")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_W), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: azertyResolver) == "⌘Z", "#51: keyboard layout mapping maps physical ANSI W to ⌘Z on AZERTY")
+
+        // Live macOS UCKeyTranslate / TISCopyCurrentKeyboardLayoutInputSource returns a printable keycap for ANSI C.
+        let liveKeyCap = RecordingShortcutFormatter.currentLayoutKeyCap(for: UInt16(kVK_ANSI_C))
+        check(liveKeyCap?.isEmpty == false, "#51: live UCKeyTranslate resolves a keycap glyph for current keyboard layout")
+    }
+
+    // 3. RecordingEventMonitor respects setting off, setting on, plain typing filter, and secure input;
+    //    when setting is off, JSON sidecar writes nothing new.
+    do {
+        let mapper = RecordingCoordinateMapper(
+            primaryDisplayHeight: 900,
+            sourceFrameCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            videoWidth: 1440,
+            videoHeight: 900
+        )
+        let source = RecordingEventLog.SourceMetadata(
+            mode: .screen,
+            displayID: 1,
+            windowID: nil,
+            windowTitle: nil,
+            applicationName: nil,
+            initialGeometry: .init(
+                t: 0,
+                sourceRect: .init(x: 0, y: 0, width: 1440, height: 900),
+                displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+                scaleFactor: 1.0
+            )
+        )
+        let audio = RecordingEventLog.AudioMetadata(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false)
+
+        // Setting OFF: nothing new written even when shortcuts are pressed.
+        let offWriter = RecordingEventLogWriter()
+        offWriter.recordVideoFrame(ptsSeconds: 100.0)
+        var resolverCalledWhenOff = false
+        let offMonitor = RecordingEventMonitor(
+            mapper: mapper,
+            writer: offWriter,
+            trackedWindowID: nil,
+            displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            scaleFactor: 1.0,
+            recordShortcuts: false,
+            isSecureInputEnabled: { false },
+            keyCapResolver: { _ in
+                resolverCalledWhenOff = true
+                return "C"
+            }
+        )
+        offMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_ANSI_C), modifiers: .command, hostTime: 101.0)
+        offMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_Return), modifiers: [], hostTime: 102.0)
+
+        let offLog = offWriter.buildLog(
+            videoFileName: "off.mp4",
+            source: source,
+            videoWidth: 1440,
+            videoHeight: 900,
+            targetFrameRate: 60,
+            scaleFactor: 1.0,
+            audio: audio,
+            keyTimingEnabled: true,
+            encodedDuration: 5.0,
+            stopHostTime: 105.0
+        )
+        check(!resolverCalledWhenOff, "#51: keyCapResolver is never called when setting is off")
+        check(offLog.shortcutEvents == nil, "#51: shortcutEvents is nil when setting is off")
+        check(offLog.events.count == 2, "#51: keyDown timing still recorded identically when setting is off")
+        let offJSONData = try offLog.encodeJSON()
+        let offJSONObj = try JSONSerialization.jsonObject(with: offJSONData) as? [String: Any]
+        check(offJSONObj?["shortcutEvents"] == nil, "#51: encoded JSON omits shortcutEvents key when setting is off")
+
+        // Setting ON: records combos & special keys, drops plain typing & secure input.
+        let onWriter = RecordingEventLogWriter()
+        onWriter.recordVideoFrame(ptsSeconds: 200.0)
+        var secureActive = false
+        let onMonitor = RecordingEventMonitor(
+            mapper: mapper,
+            writer: onWriter,
+            trackedWindowID: nil,
+            displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            scaleFactor: 1.0,
+            recordShortcuts: true,
+            isSecureInputEnabled: { secureActive },
+            keyCapResolver: { code in
+                switch code {
+                case UInt16(kVK_ANSI_P): "p"
+                case UInt16(kVK_ANSI_C): "c"
+                case UInt16(kVK_ANSI_4): "4"
+                default: nil
+                }
+            }
+        )
+        // Plain typing + Shift+letter -> never stored.
+        onMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_ANSI_P), modifiers: [], hostTime: 200.5)
+        onMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_ANSI_P), modifiers: .shift, hostTime: 200.7)
+        // Combos -> stored as display glyphs.
+        onMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_ANSI_C), modifiers: .command, hostTime: 201.0)
+        onMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_ANSI_4), modifiers: [.shift, .command], hostTime: 202.0)
+        // Secure input active -> record nothing!
+        secureActive = true
+        onMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_ANSI_C), modifiers: .command, hostTime: 202.5)
+        onMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_Return), modifiers: [], hostTime: 202.7)
+        secureActive = false
+        onMonitor.handleKeyDownForTesting(keyCode: UInt16(kVK_Return), modifiers: [], hostTime: 203.0)
+
+        let onLog = onWriter.buildLog(
+            createdAt: Date(timeIntervalSince1970: 1_796_500_000),
+            videoFileName: "on.mp4",
+            source: source,
+            videoWidth: 1440,
+            videoHeight: 900,
+            targetFrameRate: 60,
+            scaleFactor: 1.0,
+            audio: audio,
+            keyTimingEnabled: true,
+            encodedDuration: 5.0,
+            stopHostTime: 205.0
+        )
+        let expectedShortcuts = [
+            RecordingEventLog.ShortcutEvent(t: 1.0, display: "⌘C"),
+            RecordingEventLog.ShortcutEvent(t: 2.0, display: "⇧⌘4"),
+            RecordingEventLog.ShortcutEvent(t: 3.0, display: "↩"),
+        ]
+        check(onLog.shortcutEvents == expectedShortcuts, "#51: monitor records only eligible non-secure shortcuts as display glyphs")
+
+        // Round-trip JSON contains ONLY 't' and 'display' keys (never keyCode/rawKey).
+        let encoded = try onLog.encodeJSON()
+        let decoded = try RecordingEventLog.decodeJSON(encoded)
+        check(decoded == onLog, "#51: RecordingEventLog with shortcutEvents round-trips cleanly")
+        let onObj = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        let rawShortcuts = onObj?["shortcutEvents"] as? [[String: Any]] ?? []
+        check(rawShortcuts.count == 3, "#51: JSON contains 3 shortcutEvents")
+        for item in rawShortcuts {
+            check(Set(item.keys) == ["t", "display"], "#51: each shortcutEvent JSON object only stores 't' and 'display'")
+        }
+    }
+
+    // 4. All legacy sidecar fixtures in scripts/fixtures/recording/ decode unchanged.
+    do {
+        let fixturesDir = URL(filePath: #filePath)
+            .deletingLastPathComponent()
+            .appending(path: "fixtures/recording", directoryHint: .isDirectory)
+        let files = try FileManager.default.contentsOfDirectory(
+            at: fixturesDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ).sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        let eventFixtures = files.filter { $0.lastPathComponent.hasSuffix(".events.json") }
+        check(eventFixtures.count >= 7, "#51: found all recording fixture .events.json files (\(eventFixtures.count))")
+        for url in eventFixtures {
+            let data = try Data(contentsOf: url)
+            let decoded = try RecordingEventLog.decodeJSON(data)
+            check(decoded.shortcutEvents == nil, "#51: legacy fixture \(url.lastPathComponent) decodes with nil shortcutEvents")
+        }
+
+        let editFixture = fixturesDir.appending(path: "topbar-hover-nav-26s.macsnap-edit.json")
+        let editProject = try RecordingEditProject.load(from: editFixture)
+        check(editProject.showKeyboardShortcuts == true, "#51: legacy .macsnap-edit.json decodes with showKeyboardShortcuts defaulting to true")
+    }
+
+    // 5. Pause/resume mapping of shortcut events (both pause-span fallback and exact segment mapping).
+    do {
+        let source = RecordingEventLog.SourceMetadata(
+            mode: .screen,
+            displayID: 1,
+            windowID: nil,
+            windowTitle: nil,
+            applicationName: nil,
+            initialGeometry: .init(
+                t: 0,
+                sourceRect: .init(x: 0, y: 0, width: 1280, height: 720),
+                displayBounds: .init(x: 0, y: 0, width: 1280, height: 720),
+                scaleFactor: 1.0
+            )
+        )
+        let audio = RecordingEventLog.AudioMetadata(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false)
+
+        // (a) Pause-span fallback: anchor 100.0, paused 102.0...106.0 (4s pause), stop 110.0 (6s video).
+        let pauseWriter = RecordingEventLogWriter()
+        pauseWriter.recordVideoFrame(ptsSeconds: 100.0)
+        pauseWriter.appendShortcut(hostTime: 99.5, display: "⌘A")  // pre-start -> dropped
+        pauseWriter.appendShortcut(hostTime: 101.0, display: "⌘C") // t = 1.0
+        pauseWriter.recordPause(fromHostTime: 102.0, toHostTime: 106.0)
+        pauseWriter.appendShortcut(hostTime: 103.5, display: "⌘X") // inside pause -> dropped
+        pauseWriter.appendShortcut(hostTime: 107.5, display: "⌘V") // shifted by -4.0 -> t = 3.5
+
+        let pauseLog = pauseWriter.buildLog(
+            videoFileName: "paused.mp4",
+            source: source,
+            videoWidth: 1280,
+            videoHeight: 720,
+            targetFrameRate: 60,
+            scaleFactor: 1.0,
+            audio: audio,
+            keyTimingEnabled: true,
+            encodedDuration: 6.0,
+            stopHostTime: 110.0
+        )
+        check(pauseLog.shortcutEvents?.count == 2, "#51: pause fallback drops pre-start & paused shortcuts")
+        if let list = pauseLog.shortcutEvents, list.count == 2 {
+            check(list[0].display == "⌘C", "#51: first shortcut before pause kept")
+            checkApprox(list[0].t, 1.0, tolerance: 1e-6, "#51: pre-pause timestamp preserved")
+            check(list[1].display == "⌘V", "#51: post-pause shortcut kept")
+            checkApprox(list[1].t, 3.5, tolerance: 1e-6, "#51: post-pause timestamp shifted by paused duration")
+        }
+
+        // (b) Exact joined-segment mapping: seg1 [100..103] @ fileOffset 0.0, seg2 [108..112] @ fileOffset 3.0.
+        let segWriter = RecordingEventLogWriter()
+        segWriter.setSegments([
+            RecordingTimelineSegment(startHostTime: 100.0, fileOffset: 0.0, duration: 3.0),
+            RecordingTimelineSegment(startHostTime: 108.0, fileOffset: 3.0, duration: 4.0),
+        ])
+        segWriter.appendShortcut(hostTime: 101.5, display: "⌘C") // seg1 -> 1.5
+        segWriter.appendShortcut(hostTime: 105.0, display: "⌘X") // between segments -> dropped
+        segWriter.appendShortcut(hostTime: 109.25, display: "⌘V") // seg2 -> 3.0 + 1.25 = 4.25
+        segWriter.appendShortcut(hostTime: 113.0, display: "⌘Q") // after last segment -> dropped
+
+        let segLog = segWriter.buildLog(
+            videoFileName: "segmented.mp4",
+            source: source,
+            videoWidth: 1280,
+            videoHeight: 720,
+            targetFrameRate: 60,
+            scaleFactor: 1.0,
+            audio: audio,
+            keyTimingEnabled: true,
+            encodedDuration: 7.0,
+            stopHostTime: 112.0
+        )
+        check(segLog.shortcutEvents?.count == 2, "#51: segment mapping drops between/after-segment shortcuts")
+        if let list = segLog.shortcutEvents, list.count == 2 {
+            check(list[0].display == "⌘C", "#51: segment 1 shortcut kept")
+            checkApprox(list[0].t, 1.5, tolerance: 1e-6, "#51: segment 1 timestamp mapped")
+            check(list[1].display == "⌘V", "#51: segment 2 shortcut kept")
+            checkApprox(list[1].t, 4.25, tolerance: 1e-6, "#51: segment 2 timestamp mapped with fileOffset")
+        }
+    }
+
+    // 6. Overlay timing (1.2s, fade in/out) and repeat stacking ("⌘Z ×3").
+    do {
+        let timeline = ShortcutOverlayTimeline(events: [
+            .init(t: 1.0, display: "⌘Z"),
+            .init(t: 1.3, display: "⌘Z"),
+            .init(t: 1.6, display: "⌘Z"),
+            .init(t: 4.0, display: "⌘C"),
+            .init(t: 4.5, display: "⌘V"),
+            .init(t: 8.0, display: "⌘Z"),
+        ])
+
+        // Before first shortcut: hidden.
+        check(timeline.state(at: 0.99) == nil, "#51: hidden before first shortcut")
+
+        // Fade-in at start of ⌘Z (1.0 .. 1.14).
+        let fadeIn = timeline.state(at: 1.05)
+        check(fadeIn?.formattedLabel == "⌘Z", "#51: first press shows ⌘Z without premature repeat count")
+        check((fadeIn?.opacity ?? 0) > 0.1 && (fadeIn?.opacity ?? 1) < 0.95, "#51: fades in smoothly during fadeInDuration")
+
+        // Stacked count increments live as each press arrives!
+        let secondPress = timeline.state(at: 1.35)
+        check(secondPress?.formattedLabel == "⌘Z ×2", "#51: second quick press stacks to ⌘Z ×2")
+        checkApprox(secondPress?.opacity ?? 0, 1.0, tolerance: 1e-6, "#51: stacked press holds full opacity")
+
+        let thirdPress = timeline.state(at: 1.70)
+        check(thirdPress?.formattedLabel == "⌘Z ×3", "#51: third quick press stacks to ⌘Z ×3")
+        checkApprox(thirdPress?.opacity ?? 0, 1.0, tolerance: 1e-6, "#51: holds full opacity through hold window")
+
+        // Extends expiry to 1.6 + 1.2 = 2.8; fades out between 2.52 and 2.80.
+        let fadingOut = timeline.state(at: 2.70)
+        check(fadingOut?.formattedLabel == "⌘Z ×3", "#51: keeps ⌘Z ×3 during fade-out")
+        check((fadingOut?.opacity ?? 0) > 0.05 && (fadingOut?.opacity ?? 1) < 0.9, "#51: fades out smoothly before 2.8s")
+        check(timeline.state(at: 2.80) == nil, "#51: hidden at expiry 2.8s")
+
+        // Different shortcut interrupts previous cue cleanly.
+        check(timeline.state(at: 4.49)?.formattedLabel == "⌘C", "#51: ⌘C visible right before ⌘V")
+        check(timeline.state(at: 4.55)?.formattedLabel == "⌘V", "#51: ⌘V replaces ⌘C cleanly")
+        check(timeline.state(at: 5.70) == nil, "#51: ⌘V expires at 4.5 + 1.2 = 5.7s")
+
+        // Repeat after expiry starts fresh count = 1.
+        check(timeline.state(at: 8.2)?.formattedLabel == "⌘Z", "#51: later ⌘Z starts fresh without old stack count")
+    }
+
+    // 7. Output-space rendering (unaffected by auto-zoom) & Editor toggle + Undo/Redo + E2E export.
+    do {
+        let sourceSize = CGSize(width: 1280, height: 720)
+        let shortcutEvent = RecordingEventLog.ShortcutEvent(t: 1.0, display: "⌘Z")
+        let log = RecordingEventLog(
+            createdAt: Date(timeIntervalSince1970: 1_796_600_000),
+            videoFileName: "shortcuts.mp4",
+            source: .init(
+                mode: .screen,
+                displayID: 1,
+                windowID: nil,
+                windowTitle: nil,
+                applicationName: nil,
+                initialGeometry: .init(
+                    t: 0,
+                    sourceRect: .init(x: 0, y: 0, width: 1280, height: 720),
+                    displayBounds: .init(x: 0, y: 0, width: 1280, height: 720),
+                    scaleFactor: 1.0
+                )
+            ),
+            video: .init(width: 1280, height: 720, targetFrameRate: 30, duration: 3.0, scaleFactor: 1.0, showsSystemCursor: false),
+            audio: .init(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false),
+            keyTimingEnabled: true,
+            cursorSamples: [.init(t: 0, x: 100, y: 100, inside: true)],
+            events: [],
+            geometryUpdates: [],
+            shortcutEvents: [shortcutEvent, .init(t: 1.2, display: "⌘Z"), .init(t: 1.4, display: "⌘Z")]
+        )
+
+        let zoomSegment = ZoomSegment(startTime: 0.0, endTime: 3.0, zoomLevel: 2.2, focus: ZoomFocusPoint(x: 0.25, y: 0.25))
+        let unzoomedPlan = RecordingRenderPlan.make(
+            eventLog: log,
+            overrideSegments: [],
+            sourceSize: sourceSize,
+            duration: 3.0,
+            frameRate: 30,
+            config: RecordingExportConfig(
+                codec: .h264,
+                resolution: .source,
+                autoZoomEnabled: false,
+                plannerConfig: .default,
+                cursorStyle: RecordingCursorStyle(size: .normal, showClickHighlight: false, hideWhenIdle: true, idleHideDelaySeconds: 0.1, smoothingEnabled: true),
+                frameStyle: .none,
+                showKeyboardShortcuts: true
+            )
+        )
+        let zoomedPlan = RecordingRenderPlan.make(
+            eventLog: log,
+            overrideSegments: [zoomSegment],
+            sourceSize: sourceSize,
+            duration: 3.0,
+            frameRate: 30,
+            config: RecordingExportConfig(
+                codec: .h264,
+                resolution: .source,
+                autoZoomEnabled: true,
+                plannerConfig: .default,
+                cursorStyle: RecordingCursorStyle(size: .normal, showClickHighlight: false, hideWhenIdle: true, idleHideDelaySeconds: 0.1, smoothingEnabled: true),
+                frameStyle: .none,
+                showKeyboardShortcuts: true
+            )
+        )
+        let hiddenPlan = RecordingRenderPlan.make(
+            eventLog: log,
+            overrideSegments: [],
+            sourceSize: sourceSize,
+            duration: 3.0,
+            frameRate: 30,
+            config: RecordingExportConfig(
+                codec: .h264,
+                resolution: .source,
+                autoZoomEnabled: false,
+                plannerConfig: .default,
+                cursorStyle: RecordingCursorStyle(size: .normal, showClickHighlight: false, hideWhenIdle: true, idleHideDelaySeconds: 0.1, smoothingEnabled: true),
+                frameStyle: .none,
+                showKeyboardShortcuts: false
+            )
+        )
+
+        let renderer = RecordingFrameRenderer()
+        let uniformSource = CIImage(color: CIColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0))
+            .cropped(to: CGRect(origin: .zero, size: sourceSize))
+        let ciContext = CIContext(options: [.cacheIntermediates: false])
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+        let unzoomedImg = renderer.renderFrame(sourceImage: uniformSource, at: 1.6, plan: unzoomedPlan)
+        let zoomedImg = renderer.renderFrame(sourceImage: uniformSource, at: 1.6, plan: zoomedPlan)
+        let hiddenImg = renderer.renderFrame(sourceImage: uniformSource, at: 1.6, plan: hiddenPlan)
+
+        // Sample bottom-center region (where pill sits) to verify pill is rendered & unaffected by 2.2x auto-zoom.
+        let sampleRect = CGRect(x: 540, y: 24, width: 200, height: 80)
+        func renderBytes(_ image: CIImage) -> [UInt8] {
+            var buf = [UInt8](repeating: 0, count: Int(sampleRect.width) * Int(sampleRect.height) * 4)
+            ciContext.render(image, toBitmap: &buf, rowBytes: Int(sampleRect.width) * 4, bounds: sampleRect, format: .RGBA8, colorSpace: sRGB)
+            return buf
+        }
+        let unzoomedBytes = renderBytes(unzoomedImg)
+        let zoomedBytes = renderBytes(zoomedImg)
+        let hiddenBytes = renderBytes(hiddenImg)
+
+        let pillPixelsUnzoomed = stride(from: 0, to: unzoomedBytes.count, by: 4).count(where: { unzoomedBytes[$0] < 160 })
+        let pillPixelsHidden = stride(from: 0, to: hiddenBytes.count, by: 4).count(where: { hiddenBytes[$0] < 160 })
+        var maxChannelDiff = 0
+        for idx in 0..<unzoomedBytes.count {
+            maxChannelDiff = max(maxChannelDiff, abs(Int(unzoomedBytes[idx]) - Int(zoomedBytes[idx])))
+        }
+        check(pillPixelsUnzoomed > 1500, "#51: shortcut pill renders visibly at bottom center (pillPixels=\(pillPixelsUnzoomed))")
+        check(pillPixelsHidden == 0, "#51: showKeyboardShortcuts == false hides pill completely")
+        check(maxChannelDiff == 0, "#51: shortcut pill in output space is byte-identical at 1.0x and 2.2x auto-zoom (maxDiff=\(maxChannelDiff))")
+
+        // Editor model toggle + Undo/Redo + persistence.
+        let tempURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue51-editor-\(UUID().uuidString).mp4")
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let editorModel = RecordingEditorModel(masterVideoURL: tempURL, persistsToDisk: false)
+        editorModel.configureForTesting(duration: 3.0, sourceSize: sourceSize, eventLog: log)
+
+        check(editorModel.hasRecordedShortcuts, "#51: editor detects recorded shortcuts")
+        check(editorModel.recordedShortcutCount == 3, "#51: editor counts recorded shortcuts")
+        check(editorModel.project.showKeyboardShortcuts == true, "#51: editor enables shortcut overlay by default when recorded")
+        check(editorModel.renderPlan?.showKeyboardShortcuts == true, "#51: live preview render plan enables shortcut overlay")
+
+        editorModel.setShowKeyboardShortcuts(false, undoManager: undoManager)
+        check(editorModel.project.showKeyboardShortcuts == false, "#51: editor toggle disables shortcut overlay")
+        check(editorModel.renderPlan?.showKeyboardShortcuts == false, "#51: live preview render plan updates immediately when toggled off")
+
+        editorModel.performUndo(using: undoManager)
+        check(editorModel.project.showKeyboardShortcuts == true, "#51: undo restores shortcut overlay toggle")
+        check(editorModel.renderPlan?.showKeyboardShortcuts == true, "#51: undo restores live preview shortcut overlay")
+
+        editorModel.performRedo(using: undoManager)
+        check(editorModel.project.showKeyboardShortcuts == false, "#51: redo re-applies shortcut overlay toggle")
+
+        let projectData = try editorModel.project.encodeJSON()
+        let decodedProject = try RecordingEditProject.decodeJSON(projectData)
+        check(decodedProject.showKeyboardShortcuts == false, "#51: RecordingEditProject persists showKeyboardShortcuts")
+        editorModel.tearDown(undoManager: undoManager)
+
+        // End-to-end MP4 export with shortcuts renders the overlay into the exported video.
+        let e2eDir = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue51-e2e-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: e2eDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: e2eDir) }
+
+        let masterURL = e2eDir.appending(path: "take.mp4")
+        let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: masterURL)
+        try await generateSyntheticMP4(at: masterURL, width: 640, height: 360, fps: 30, frameCount: 60, renderWorkspacePattern: true)
+        let e2eLog = RecordingEventLog(
+            createdAt: .now,
+            videoFileName: masterURL.lastPathComponent,
+            source: log.source,
+            video: .init(width: 640, height: 360, targetFrameRate: 30, duration: 2.0, scaleFactor: 1.0, showsSystemCursor: false),
+            audio: log.audio,
+            keyTimingEnabled: true,
+            cursorSamples: [.init(t: 0, x: 320, y: 180, inside: true)],
+            events: [],
+            geometryUpdates: [],
+            shortcutEvents: [.init(t: 0.4, display: "⌘C")]
+        )
+        try RecordingEventLogWriter.write(e2eLog, to: sidecarURL)
+        let exportResult = try await RecordingExporter.export(
+            masterVideoURL: masterURL,
+            eventLogURL: sidecarURL,
+            config: RecordingExportConfig(
+                codec: .h264,
+                resolution: .source,
+                autoZoomEnabled: false,
+                plannerConfig: .default,
+                cursorStyle: .default,
+                frameStyle: .none,
+                showKeyboardShortcuts: true
+            )
+        )
+        check(FileManager.default.fileExists(atPath: exportResult.outputURL.path(percentEncoded: false)), "#51: E2E export with shortcuts succeeds")
+        check(exportResult.outputSize == CGSize(width: 640, height: 360), "#51: E2E export preserves output size")
+    }
+
+    // 8. Offscreen screenshots for PR #51 (exported frames on light & dark content, Settings, and Editor Inspector).
+    if let dir = screenshotDir {
+        try saveShortcutOverlayScreenshots(to: dir)
+    }
+}
+
+private func saveShortcutOverlayScreenshots(to dir: URL) throws {
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let ciContext = CIContext(options: [.cacheIntermediates: false])
+    let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    func writeCIImage(_ image: CIImage, size: CGSize, to url: URL) throws {
+        guard let cgImage = ciContext.createCGImage(image, from: CGRect(origin: .zero, size: size), format: .RGBA8, colorSpace: sRGB) else {
+            throw NSError(domain: "ShortcutScreenshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to rasterize CIImage"])
+        }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(domain: "ShortcutScreenshot", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG"])
+        }
+        try png.write(to: url, options: .atomic)
+    }
+
+    func makeMockFrameImage(isDark: Bool, size: CGSize) throws -> CIImage {
+        let view = ZStack {
+            LinearGradient(
+                colors: isDark
+                    ? [Color(red: 0.10, green: 0.11, blue: 0.14), Color(red: 0.14, green: 0.16, blue: 0.21)]
+                    : [Color(red: 0.90, green: 0.92, blue: 0.96), Color(red: 0.95, green: 0.96, blue: 0.98)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            RoundedRectangle(cornerRadius: 16)
+                .fill(isDark ? Color(red: 0.13, green: 0.14, blue: 0.17) : Color.white)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16)
+                        .strokeBorder(isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.10), lineWidth: 1)
+                }
+                .overlay(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack(spacing: 8) {
+                            Circle().fill(.red.opacity(0.85)).frame(width: 12, height: 12)
+                            Circle().fill(.yellow.opacity(0.85)).frame(width: 12, height: 12)
+                            Circle().fill(.green.opacity(0.85)).frame(width: 12, height: 12)
+                            Spacer()
+                            Text(isDark ? "RecordingFrameRenderer.swift — MacSnap" : "Product Launch Notes — Notes")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        Divider()
+                        HStack(alignment: .top, spacing: 24) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(0..<6, id: \.self) { row in
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(row == 1 ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.08))
+                                        .frame(width: 180, height: 22)
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text(isDark ? "func renderFrame(sourceImage:at:plan:)" : "Keyboard Shortcut Overlay")
+                                    .font(.system(size: 24, weight: .semibold, design: isDark ? .monospaced : .default))
+                                    .foregroundStyle(.primary)
+                                Text(isDark
+                                     ? "Composes output-space keycap pills after auto-zoom and frame styling."
+                                     : "Privacy-first: modifier combos and special keys only — plain typing is never stored.")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.secondary)
+                                ForEach(0..<5, id: \.self) { idx in
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.primary.opacity(idx == 2 ? 0.14 : 0.07))
+                                        .frame(width: CGFloat(640 - idx * 45), height: 18)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                    .padding(24)
+                }
+                .padding(44)
+                .shadow(color: .black.opacity(isDark ? 0.45 : 0.14), radius: 22, y: 10)
+        }
+        .frame(width: size.width, height: size.height)
+        .environment(\.colorScheme, isDark ? .dark : .light)
+
+        let appearance: NSAppearance.Name = isDark ? .darkAqua : .aqua
+        let nsAppearance = NSAppearance(named: appearance)
+        let hostingView = NSHostingView(rootView: view)
+        hostingView.frame = CGRect(origin: .zero, size: size)
+        hostingView.appearance = nsAppearance
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date.now.addingTimeInterval(0.05))
+        hostingView.layoutSubtreeIfNeeded()
+        guard let rep = hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds) else {
+            throw NSError(domain: "ShortcutScreenshot", code: 3, userInfo: [NSLocalizedDescriptionKey: "No bitmap rep"])
+        }
+        nsAppearance?.performAsCurrentDrawingAppearance {
+            hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+        }
+        guard let cg = rep.cgImage else {
+            throw NSError(domain: "ShortcutScreenshot", code: 4, userInfo: [NSLocalizedDescriptionKey: "No CGImage"])
+        }
+        return CIImage(cgImage: cg)
+    }
+
+    let frameSize = CGSize(width: 1280, height: 720)
+    let renderer = RecordingFrameRenderer()
+    let baseSource = RecordingEventLog.SourceMetadata(
+        mode: .screen,
+        displayID: 1,
+        windowID: nil,
+        windowTitle: nil,
+        applicationName: nil,
+        initialGeometry: .init(
+            t: 0,
+            sourceRect: .init(x: 0, y: 0, width: 1280, height: 720),
+            displayBounds: .init(x: 0, y: 0, width: 1280, height: 720),
+            scaleFactor: 1.0
+        )
+    )
+    let baseVideo = RecordingEventLog.VideoMetadata(width: 1280, height: 720, targetFrameRate: 60, duration: 5.0, scaleFactor: 1.0, showsSystemCursor: false)
+    let baseAudio = RecordingEventLog.AudioMetadata(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false)
+
+    // 1. Exported frame over LIGHT content showing "⇧⌘4"
+    do {
+        let lightSource = try makeMockFrameImage(isDark: false, size: frameSize)
+        let lightLog = RecordingEventLog(
+            createdAt: .now,
+            videoFileName: "light.mp4",
+            source: baseSource,
+            video: baseVideo,
+            audio: baseAudio,
+            keyTimingEnabled: true,
+            cursorSamples: [.init(t: 0.0, x: 760, y: 310, inside: true)],
+            events: [],
+            geometryUpdates: [],
+            shortcutEvents: [.init(t: 1.0, display: "⇧⌘4")]
+        )
+        let plan = RecordingRenderPlan.make(
+            eventLog: lightLog,
+            overrideSegments: [],
+            sourceSize: frameSize,
+            duration: 5.0,
+            frameRate: 60,
+            config: RecordingExportConfig(
+                codec: .h264,
+                resolution: .source,
+                autoZoomEnabled: false,
+                plannerConfig: .default,
+                cursorStyle: .default,
+                frameStyle: .none,
+                showKeyboardShortcuts: true
+            )
+        )
+        let rendered = renderer.renderFrame(sourceImage: lightSource, at: 1.35, plan: plan)
+        try writeCIImage(rendered, size: frameSize, to: dir.appending(path: "exported-frame-light.png"))
+    }
+
+    // 2. Exported frame over DARK content (with auto-zoom active!) showing stacked "⌘Z ×3"
+    do {
+        let darkSource = try makeMockFrameImage(isDark: true, size: frameSize)
+        let darkLog = RecordingEventLog(
+            createdAt: .now,
+            videoFileName: "dark.mp4",
+            source: baseSource,
+            video: baseVideo,
+            audio: baseAudio,
+            keyTimingEnabled: true,
+            cursorSamples: [.init(t: 0.0, x: 540, y: 260, inside: true)],
+            events: [],
+            geometryUpdates: [],
+            shortcutEvents: [
+                .init(t: 1.0, display: "⌘Z"),
+                .init(t: 1.25, display: "⌘Z"),
+                .init(t: 1.50, display: "⌘Z"),
+            ]
+        )
+        let zoomSeg = ZoomSegment(startTime: 0.5, endTime: 4.0, zoomLevel: 1.5, focus: ZoomFocusPoint(x: 0.42, y: 0.36))
+        let plan = RecordingRenderPlan.make(
+            eventLog: darkLog,
+            overrideSegments: [zoomSeg],
+            sourceSize: frameSize,
+            duration: 5.0,
+            frameRate: 60,
+            config: RecordingExportConfig(
+                codec: .h264,
+                resolution: .source,
+                autoZoomEnabled: true,
+                plannerConfig: .default,
+                cursorStyle: .default,
+                frameStyle: .framedDefault,
+                showKeyboardShortcuts: true
+            )
+        )
+        let rendered = renderer.renderFrame(sourceImage: darkSource, at: 1.75, plan: plan)
+        try writeCIImage(rendered, size: frameSize, to: dir.appending(path: "exported-frame-dark-stacked.png"))
+    }
+
+    // 3. Settings → Recording → Cursor & Events section (Light & Dark) using ephemeral UserDefaults.
+    let suiteName = "com.choiruladamm.macsnap.screenshot.\(UUID().uuidString)"
+    let ephemeralDefaults = UserDefaults(suiteName: suiteName) ?? .standard
+    defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+    ephemeralDefaults.set(true, forKey: AppPreferences.recordingShowKeyboardShortcutsKey)
+
+    let appearances: [(suffix: String, appearance: NSAppearance.Name)] = [
+        ("light", .aqua),
+        ("dark", .darkAqua),
+    ]
+    for entry in appearances {
+        let settingsSection = Form {
+            RecordingCursorAndEventsSettingsSection(
+                hasInputMonitoring: true,
+                requestedInputMonitoring: false,
+                onRequestInputMonitoring: {},
+                onOpenInputMonitoringSettings: {}
+            )
+        }
+        .formStyle(.grouped)
+        .defaultAppStorage(ephemeralDefaults)
+
+        try renderOffscreenView(
+            settingsSection,
+            size: CGSize(width: SettingsLayout.windowWidth, height: 370),
+            appearance: entry.appearance,
+            to: dir.appending(path: "settings-shortcuts-\(entry.suffix).png")
+        )
+
+        // 4. Editor Inspector showing the recording-level Keyboard Shortcuts section (Light & Dark).
+        let inspectorLog = RecordingEventLog(
+            createdAt: .now,
+            videoFileName: "tutorial.mp4",
+            source: baseSource,
+            video: baseVideo,
+            audio: baseAudio,
+            keyTimingEnabled: true,
+            cursorSamples: [.init(t: 0, x: 400, y: 300, inside: true)],
+            events: [],
+            geometryUpdates: [],
+            shortcutEvents: [
+                .init(t: 1.0, display: "⌘C"),
+                .init(t: 2.2, display: "⇧⌘4"),
+                .init(t: 3.0, display: "⌘Z"),
+            ]
+        )
+        let inspectorProject = RecordingEditProject(
+            segments: [
+                ZoomSegment(startTime: 1.0, endTime: 4.5, zoomLevel: 1.8, focus: .center),
+                ZoomSegment(startTime: 6.5, endTime: 10.0, zoomLevel: 1.8, focus: .center),
+            ],
+            trimRange: .full(duration: 12.0),
+            showKeyboardShortcuts: true
+        )
+        let editorModel = RecordingEditorModel(
+            masterVideoURL: URL(filePath: "/tmp/macsnap-preview.mp4"),
+            persistsToDisk: false
+        )
+        editorModel.configureForTesting(
+            duration: 12.0,
+            sourceSize: frameSize,
+            eventLog: inspectorLog,
+            project: inspectorProject
+        )
+        try renderOffscreenView(
+            RecordingEditorInspectorView(model: editorModel),
+            size: CGSize(width: RecordingEditorInspectorView.width, height: 680),
+            appearance: entry.appearance,
+            to: dir.appending(path: "inspector-shortcuts-\(entry.suffix).png")
+        )
+        editorModel.tearDown()
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -9121,6 +10116,7 @@ struct RecordingCoreTestRunner {
         var polishScreenshotDir: URL?
         var recordingStartScreenshotDir: URL?
         var cleanRecordingsScreenshotDir: URL?
+        var shortcutOverlayScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -9132,6 +10128,9 @@ struct RecordingCoreTestRunner {
         }
         if let flagIndex = args.firstIndex(of: "--save-clean-recordings-screenshots"), flagIndex + 1 < args.count {
             cleanRecordingsScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-shortcut-overlay-screenshots"), flagIndex + 1 < args.count {
+            shortcutOverlayScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -9160,6 +10159,8 @@ struct RecordingCoreTestRunner {
             try await testPausedSegmentSecondReviewIssue47()
             try await testRecordingStartIssue48(screenshotDir: recordingStartScreenshotDir)
             try await testCleanRecordingsIssue49(screenshotDir: cleanRecordingsScreenshotDir)
+            try await testIssue49ReviewExtras()
+            try await testShortcutOverlayIssue51(screenshotDir: shortcutOverlayScreenshotDir)
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
             try await testExporterMoveFailureCleanupAndRetry()

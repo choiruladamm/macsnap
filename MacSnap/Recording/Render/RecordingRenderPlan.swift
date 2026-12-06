@@ -14,6 +14,8 @@ nonisolated struct RecordingRenderPlan: Sendable {
     let cursorTimeline: CursorTimeline
     let cursorStyle: RecordingCursorStyle
     let frameStyle: RecordingFrameStyle
+    let shortcutTimeline: ShortcutOverlayTimeline
+    let showKeyboardShortcuts: Bool
 
     /// Resolves the output frame rate for a render plan.
     ///
@@ -89,6 +91,8 @@ nonisolated struct RecordingRenderPlan: Sendable {
             style: config.cursorStyle
         )
 
+        let shortcutTimeline = ShortcutOverlayTimeline(events: eventLog?.shortcutEvents ?? [])
+
         return RecordingRenderPlan(
             sourceSize: sourceSize,
             outputSize: outputSize,
@@ -99,7 +103,9 @@ nonisolated struct RecordingRenderPlan: Sendable {
             cameraTimeline: cameraTimeline,
             cursorTimeline: cursorTimeline,
             cursorStyle: config.cursorStyle,
-            frameStyle: config.frameStyle
+            frameStyle: config.frameStyle,
+            shortcutTimeline: shortcutTimeline,
+            showKeyboardShortcuts: config.showKeyboardShortcuts && !shortcutTimeline.isEmpty
         )
     }
 }
