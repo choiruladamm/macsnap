@@ -47,7 +47,13 @@ lsregister:
 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
 ```
 
-Relaunch main: `pkill -x MacSnap; open build/Build/Products/Debug/MacSnap.app` (from the main checkout).
+Relaunch main (from the main checkout), **through Finder**:
+
+```bash
+pkill -x MacSnap; osascript -e 'tell application "Finder" to open POSIX file "'"$PWD"'/build/Build/Products/Debug/MacSnap.app"'
+```
+
+Don't launch the app the user will test with plain `open` from an agent shell. The agent host counts it as the agent's process and SIGKILLs it when the agent session restarts (the log says `exited due to SIGKILL | sent by T3 Code`), so it looks like the app crashed mid-test. Plain `open` is fine for the coordinator's own short checks.
 
 ## Protected (never touch)
 
