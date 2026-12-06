@@ -19,12 +19,22 @@ nonisolated enum RecordingExportError: LocalizedError, Equatable, Sendable {
         }
     }
 
+    /// "The data isn’t in the correct format." → "the data isn’t in the correct format"
+    private static func eventLogUnreadableDescription(reason: String) -> String {
+        let stripped = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = stripped.hasSuffix(".") ? String(stripped.dropLast()) : stripped
+        let fragment = trimmed.prefix(1).lowercased() + trimmed.dropFirst()
+        return fragment.isEmpty
+            ? "Cursor and zoom data couldn’t be read."
+            : "Cursor and zoom data couldn’t be read: \(fragment)."
+    }
+
     var errorDescription: String? {
         switch self {
         case let .masterFileMissing(url):
             "Recording file not found: \(url.lastPathComponent)"
         case let .eventLogUnreadable(_, reason):
-            "Cursor and zoom data couldn’t be read (\(reason.hasSuffix(".") ? String(reason.dropLast()) : reason))."
+            Self.eventLogUnreadableDescription(reason: reason)
         case let .eventLogUnsupportedSchemaVersion(found, maxSupported):
             "Cursor and zoom data uses a newer format (v\(found); this version of MacSnap supports up to v\(maxSupported))."
         case let .gifDurationExceedsLimit(duration, maxDuration):

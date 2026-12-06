@@ -73,26 +73,32 @@ nonisolated final class RecordingEventLogWriter {
         pauses.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
     }
 
-    /// Maps host time to seconds in the joined file. Segment k starts at the sum of the earlier segments'
-    /// encoded durations. Time between segments (the static tail before a pause, the pause itself, and the
-    /// wait for the first frame after resume) is not in the file: `nil`, or the next segment's start when
-    /// `clampBetweenSegments` is set. Before the first segment the result is negative, like `hostTime - anchor`.
+    /// Maps host time to seconds in the joined file using each segment's `fileOffset`. Time outside every
+    /// segment (the static tail before a pause, the pause itself, the wait for the first frame after
+    /// resume, and anything after a take that ended paused) is not in the file: `nil`, or the nearest
+    /// content point when `clampBetweenSegments` is set.
     func segmentVideoTime(forHostTime hostTime: Double, clampBetweenSegments: Bool = false) -> Double? {
-        var offset = 0.0
         for (index, segment) in segments.enumerated() {
             if hostTime < segment.startHostTime {
-                return index == 0 ? hostTime - segment.startHostTime : (clampBetweenSegments ? offset : nil)
+                if index == 0 {
+                    let lead = hostTime - segment.startHostTime
+                    if lead >= -Self.preStartClampWindowSeconds {
+                        return segment.fileOffset
+                    }
+                    return (clampBetweenSegments && segment.fileOffset > 0) ? segment.fileOffset : nil
+                }
+                return clampBetweenSegments ? segment.fileOffset : nil
             }
             let local = hostTime - segment.startHostTime
             guard let duration = segment.duration else {
-                return offset + local
+                return segment.fileOffset + local
             }
             if local <= duration {
-                return offset + local
+                return segment.fileOffset + local
             }
-            offset += duration
         }
-        return clampBetweenSegments ? offset : nil
+        guard clampBetweenSegments, let last = segments.last else { return nil }
+        return last.fileOffset + (last.duration ?? 0)
     }
 
     /// Maps host time onto the gapless output timeline. Inside a pause returns `nil`, or the resume
