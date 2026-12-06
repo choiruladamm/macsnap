@@ -16,88 +16,69 @@ struct RecordingZoomSegmentBlockView: View {
     let onDelete: () -> Void
     let onResetFocus: () -> Void
 
-    static let height = 26.0
+    static let height = RecordingZoomTrackGeometry.blockHeight
     private static let cornerRadius = 6.0
 
     @State private var dragStartSegmentStart: Double?
     @State private var dragStartSegmentEnd: Double?
     @State private var isHovered = false
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    private var blockWidth: Double {
-        guard totalDuration > 0 else { return 0 }
-        let segmentLength = max(0.0, segment.endTime - segment.startTime)
-        return max(18.0, (segmentLength / totalDuration) * trackWidth)
-    }
-
-    private var leadingOffset: Double {
-        guard totalDuration > 0 else { return 0 }
-        return (segment.startTime / totalDuration) * trackWidth
+    private var blockFrame: RecordingZoomTrackGeometry.BlockFrame {
+        RecordingZoomTrackGeometry.blockFrame(
+            for: segment,
+            trackWidth: trackWidth,
+            totalDuration: totalDuration
+        )
     }
 
     var body: some View {
+        let frame = blockFrame
+        let handleWidth = RecordingZoomTrackGeometry.resizeHandleWidth(forBlockWidth: frame.width)
+
         ZStack {
             RoundedRectangle(cornerRadius: Self.cornerRadius)
                 .fill(fillStyle)
                 .overlay {
                     RoundedRectangle(cornerRadius: Self.cornerRadius)
-                        .strokeBorder(strokeStyle, lineWidth: isSelected ? 2 : 1)
+                        .strokeBorder(strokeStyle, lineWidth: strokeLineWidth)
                 }
 
             HStack(spacing: 4) {
-                if blockWidth >= 52 {
+                if frame.width >= 52 {
                     Image(systemName: segment.sourceSymbol)
                         .font(.caption2)
                         .accessibilityHidden(true)
                 }
-                if blockWidth >= 36 {
+                if frame.width >= 36 {
                     Text("\(segment.zoomLevel.formatted(.number.precision(.fractionLength(1))))×")
                         .font(.caption2.weight(.semibold))
                         .monospacedDigit()
                         .lineLimit(1)
                 }
-                if isSelected && differentiateWithoutColor && blockWidth >= 68 {
+                if isSelected && differentiateWithoutColor && frame.width >= 68 {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.caption2)
                         .accessibilityHidden(true)
                 }
             }
-            .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary.opacity(0.8)))
+            .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary.opacity(0.85)))
             .padding(.horizontal, 10)
             .allowsHitTesting(false)
 
             HStack(spacing: 0) {
-                resizeHandle(edge: .leading)
+                resizeHandle(edge: .leading, width: handleWidth)
                 Spacer(minLength: 0)
-                resizeHandle(edge: .trailing)
+                resizeHandle(edge: .trailing, width: handleWidth)
             }
         }
-        .frame(width: blockWidth, height: Self.height)
+        .frame(width: frame.width, height: Self.height)
         .opacity(isGlobalZoomEnabled ? 1.0 : 0.42)
-        .offset(x: leadingOffset)
         .contentShape(.rect(cornerRadius: Self.cornerRadius))
         .onHover { isHovered = $0 }
-        .onTapGesture {
-            onSelect()
-        }
-        .gesture(
-            DragGesture(minimumDistance: 3, coordinateSpace: .global)
-                .onChanged { value in
-                    guard totalDuration > 0, trackWidth > 1 else { return }
-                    if dragStartSegmentStart == nil {
-                        onSelect()
-                        onBeginDrag()
-                        dragStartSegmentStart = segment.startTime
-                    }
-                    let deltaSeconds = (Double(value.translation.width) / trackWidth) * totalDuration
-                    let targetStart = (dragStartSegmentStart ?? segment.startTime) + deltaSeconds
-                    onMove(targetStart)
-                }
-                .onEnded { _ in
-                    dragStartSegmentStart = nil
-                    onCommitDrag("Move Zoom Segment")
-                }
-        )
+        .onTapGesture(perform: onSelect)
+        .gesture(moveDragGesture)
         .contextMenu {
             Button("Center Focus", systemImage: "scope", action: onResetFocus)
             Divider()
@@ -111,23 +92,59 @@ struct RecordingZoomSegmentBlockView: View {
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default, onSelect)
         .accessibilityAction(named: "Delete Zoom Segment", onDelete)
+        // Position via leading padding after all hit-testing and accessibility modifiers so
+        // pointer hits, hover tracking, tooltips, and context menus align with the drawn block.
+        .padding(.leading, frame.minX)
+    }
+
+    private var moveDragGesture: some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .onChanged { value in
+                guard totalDuration > 0, trackWidth > 1 else { return }
+                if dragStartSegmentStart == nil {
+                    onSelect()
+                    onBeginDrag()
+                    dragStartSegmentStart = segment.startTime
+                }
+                let deltaSeconds = (Double(value.translation.width) / trackWidth) * totalDuration
+                let targetStart = (dragStartSegmentStart ?? segment.startTime) + deltaSeconds
+                onMove(targetStart)
+            }
+            .onEnded { _ in
+                dragStartSegmentStart = nil
+                onCommitDrag("Move Zoom Segment")
+            }
+    }
+
+    private var isIncreasedContrast: Bool {
+        colorSchemeContrast == .increased
     }
 
     private var fillStyle: Color {
         if isSelected {
             Color.accentColor
         } else if isHovered {
-            Color.accentColor.opacity(0.32)
+            Color.accentColor.opacity(isIncreasedContrast ? 0.42 : 0.32)
         } else {
-            Color.accentColor.opacity(0.2)
+            Color.accentColor.opacity(isIncreasedContrast ? 0.3 : 0.2)
         }
     }
 
     private var strokeStyle: Color {
         if isSelected {
-            Color.accentColor.mix(with: .white, by: 0.35)
+            isIncreasedContrast ? .white : Color.accentColor.mix(with: .white, by: 0.35)
+        } else if isIncreasedContrast {
+            Color.accentColor.opacity(isHovered ? 1.0 : 0.85)
         } else {
             Color.accentColor.opacity(isHovered ? 0.8 : 0.5)
+        }
+    }
+
+    private var strokeLineWidth: Double {
+        if isSelected {
+            2
+        } else {
+            isIncreasedContrast ? 1.5 : 1
         }
     }
 
@@ -136,12 +153,12 @@ struct RecordingZoomSegmentBlockView: View {
         case trailing
     }
 
-    private func resizeHandle(edge: Edge) -> some View {
+    private func resizeHandle(edge: Edge, width: Double) -> some View {
         Capsule()
-            .fill(isSelected ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(Color.accentColor.opacity(0.7)))
+            .fill(isSelected ? AnyShapeStyle(.white.opacity(0.95)) : AnyShapeStyle(Color.accentColor.opacity(isIncreasedContrast ? 0.95 : 0.75)))
             .frame(width: 3, height: 12)
             .opacity(isSelected || isHovered ? 1 : 0)
-            .frame(width: 10, height: Self.height)
+            .frame(width: width, height: Self.height)
             .contentShape(.rect)
             .pointerStyle(.frameResize(position: edge == .leading ? .leading : .trailing))
             .gesture(
