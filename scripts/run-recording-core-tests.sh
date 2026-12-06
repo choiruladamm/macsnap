@@ -31,6 +31,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCoordinateMapper.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineClock.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLogWriter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineSegment.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomSensitivity.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomStyle.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomFocusPoint.swift" \

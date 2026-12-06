@@ -39,9 +39,12 @@ nonisolated final class RecordingEventLogWriter {
     private var rawCursorSamples: [RawCursorSample] = []
     private var rawEvents: [RawInputEvent] = []
     private var rawGeometryUpdates: [RawGeometrySnapshot] = []
-    /// Host-time spans where writing was paused. The output file has no frames for them, so samples inside
-    /// are dropped and everything after is shifted back by the paused time.
+    /// Host-time spans where writing was paused. Fallback mapping for sessions that can't report segments:
+    /// samples inside are dropped and everything after is shifted back by the paused time.
     private(set) var pauses: [ClosedRange<Double>] = []
+    /// Exact mapping for a paused take, from the session: where each joined segment starts in host time
+    /// and how long it is in the file. Overrides `pauses` when set.
+    private(set) var segments: [RecordingTimelineSegment] = []
 
     /// Minimum tolerance before frame 0 so clicks that coincide with the exact start instant are clamped to 0.0
     /// while stale pre-start events are dropped.
@@ -61,8 +64,35 @@ nonisolated final class RecordingEventLogWriter {
         pauses.append(start...end)
     }
 
+    /// Segments must be in recording order. Empty segments (no frames) are ignored.
+    func setSegments(_ segments: [RecordingTimelineSegment]) {
+        self.segments = segments
+    }
+
     var totalPausedSeconds: Double {
         pauses.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+    }
+
+    /// Maps host time to seconds in the joined file. Segment k starts at the sum of the earlier segments'
+    /// encoded durations. Time between segments (the static tail before a pause, the pause itself, and the
+    /// wait for the first frame after resume) is not in the file: `nil`, or the next segment's start when
+    /// `clampBetweenSegments` is set. Before the first segment the result is negative, like `hostTime - anchor`.
+    func segmentVideoTime(forHostTime hostTime: Double, clampBetweenSegments: Bool = false) -> Double? {
+        var offset = 0.0
+        for (index, segment) in segments.enumerated() {
+            if hostTime < segment.startHostTime {
+                return index == 0 ? hostTime - segment.startHostTime : (clampBetweenSegments ? offset : nil)
+            }
+            let local = hostTime - segment.startHostTime
+            guard let duration = segment.duration else {
+                return offset + local
+            }
+            if local <= duration {
+                return offset + local
+            }
+            offset += duration
+        }
+        return clampBetweenSegments ? offset : nil
     }
 
     /// Maps host time onto the gapless output timeline. Inside a pause returns `nil`, or the resume
@@ -187,7 +217,14 @@ nonisolated final class RecordingEventLogWriter {
     ) -> RecordingEventLog {
         let hasEncodedDuration = encodedDuration.map { $0.isFinite && $0 > 0 } ?? false
         let rawDuration = clock.resolvedDuration(encodedDuration: encodedDuration, stopHostTime: stopHostTime)
-        let duration = hasEncodedDuration ? rawDuration : max(0, rawDuration - totalPausedSeconds)
+        let duration: Double
+        if hasEncodedDuration {
+            duration = rawDuration
+        } else if !segments.isEmpty {
+            duration = max(0, segmentVideoTime(forHostTime: stopHostTime, clampBetweenSegments: true) ?? 0)
+        } else {
+            duration = max(0, rawDuration - totalPausedSeconds)
+        }
         let anchor = clock.resolvedAnchorHostTime
 
         let cursorSamples: [RecordingEventLog.CursorSample] = rawCursorSamples.compactMap { sample in
@@ -271,9 +308,18 @@ nonisolated final class RecordingEventLogWriter {
         maxDuration: Double,
         clampInsidePause: Bool = false
     ) -> Double? {
-        guard let anchor, hostTime.isFinite,
-              let shiftedHostTime = unpausedHostTime(hostTime, clampInsidePause: clampInsidePause) else { return nil }
-        let delta = shiftedHostTime - anchor
+        guard hostTime.isFinite else { return nil }
+        let delta: Double
+        if !segments.isEmpty {
+            guard let videoTime = segmentVideoTime(forHostTime: hostTime, clampBetweenSegments: clampInsidePause) else {
+                return nil
+            }
+            delta = videoTime
+        } else {
+            guard let anchor,
+                  let shiftedHostTime = unpausedHostTime(hostTime, clampInsidePause: clampInsidePause) else { return nil }
+            delta = shiftedHostTime - anchor
+        }
         if delta < -Self.preStartClampWindowSeconds {
             return nil
         }

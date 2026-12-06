@@ -6796,6 +6796,7 @@ private final class PausableStubSession: RecordingSession {
     var stopCount = 0
     var discardCount = 0
     var startHostTime: Double?
+    var segments: [RecordingTimelineSegment] = []
 
     init(outputURL: URL) {
         self.outputURL = outputURL
@@ -6820,7 +6821,8 @@ private final class PausableStubSession: RecordingSession {
             firstVideoFramePTS: nil,
             fallbackStartHostTime: startHostTime,
             lastVideoFramePTS: nil,
-            recordedDuration: nil
+            recordedDuration: nil,
+            segments: segments
         ))
     }
 
@@ -7116,6 +7118,146 @@ private func testJoinPausedSegmentsIssue47() async throws {
     check(leftovers.isEmpty, "#47: no temporary join file is left behind")
 }
 
+private func testPausedSegmentTimelineIssue47Review() async throws {
+    print("Running testPausedSegmentTimelineIssue47Review...")
+    let point = RecordingCoordinateMapper.MappedPoint(x: 10, y: 10, insideFrame: true)
+
+    // Static tail: segment 0's last frame is at 101.8 but Pause was clicked at 102. The joined file butts
+    // segment 1 (first frame 105) right after 1.8 s of video, so the wall-clock pause span (3 s) is wrong.
+    let writer = RecordingEventLogWriter()
+    writer.setFallbackStart(hostTime: 100.0)
+    writer.recordVideoFrame(ptsSeconds: 100.0)
+    writer.recordPause(fromHostTime: 102.0, toHostTime: 105.0)
+    writer.setSegments([
+        RecordingTimelineSegment(startHostTime: 100.0, duration: 1.8),
+        RecordingTimelineSegment(startHostTime: 105.0, duration: nil),
+    ])
+    checkApprox(writer.segmentVideoTime(forHostTime: 101.0) ?? -1, 1.0, "#47 review: time inside segment 0 is unchanged")
+    check(writer.segmentVideoTime(forHostTime: 101.9) == nil, "#47 review: time after segment 0's last frame is not in the file")
+    checkApprox(writer.segmentVideoTime(forHostTime: 101.9, clampBetweenSegments: true) ?? -1, 1.8, "#47 review: clamped gap time maps to the join point")
+    checkApprox(writer.segmentVideoTime(forHostTime: 106.0) ?? -1, 2.8, "#47 review: time after resume is offset by segment 0's encoded length")
+
+    writer.appendMouseDown(hostTime: 101.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendMouseDown(hostTime: 101.9, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendMouseDown(hostTime: 106.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendGeometryUpdate(
+        hostTime: 104.0,
+        sourceRectCG: CGRect(x: 50, y: 50, width: 640, height: 360),
+        displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    let log = writer.buildLog(
+        videoFileName: "paused.mp4",
+        source: .init(
+            mode: .screen, displayID: 1, windowID: nil, windowTitle: nil, applicationName: nil,
+            initialGeometry: .init(
+                t: 0,
+                sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+                displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+                scaleFactor: 2.0
+            )
+        ),
+        videoWidth: 1280, videoHeight: 720, targetFrameRate: 60, scaleFactor: 2.0,
+        audio: .init(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false),
+        keyTimingEnabled: false,
+        encodedDuration: nil,
+        stopHostTime: 108.0
+    )
+    let clicks = log.events.map(\.timestamp)
+    check(clicks.count == 2, "#47 review: click between segments is dropped (got \(clicks.count))")
+    if clicks.count == 2 {
+        checkApprox(clicks[0], 1.0, "#47 review: click before the pause keeps its time")
+        checkApprox(clicks[1], 2.8, "#47 review: click after resume lines up with the joined timeline")
+    }
+    let geometry = log.geometryUpdates.map(\.t)
+    check(geometry.count == 2 && abs((geometry.last ?? -1) - 1.8) < 0.001, "#47 review: geometry change between segments clamps to the join point")
+    checkApprox(log.video.duration, 4.8, "#47 review: duration without an encoded length follows the segments")
+
+    // Segment table built from the bridge's first-frame times and the join's encoded durations.
+    let built = ScreenRecordingSession.timelineSegments(startHostTimes: [100, nil, 105, 109], durations: [1.8, 0, 2.0, 0])
+    check(built == [
+        RecordingTimelineSegment(startHostTime: 100, duration: 1.8),
+        RecordingTimelineSegment(startHostTime: 105, duration: nil),
+    ], "#47 review: segments without frames are skipped and the last kept one is open-ended (got \(built))")
+
+    // Resume on a static screen: no frame for longer than the old 5 s start timeout. Nothing waits for one;
+    // the segment simply has no start until its first real frame arrives.
+    let unexpectedFailures = Mutex<Int>(0)
+    let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in unexpectedFailures.withLock { $0 += 1 } })
+    bridge.handleRecordingDidStart()
+    bridge.handleVideoFrame(ptsSeconds: 100.0)
+    bridge.handleVideoFrame(ptsSeconds: 101.8)
+    check(bridge.currentSegmentHasFrames, "#47 review: first segment has frames")
+    bridge.prepareForNextSegment(addedAtHostTime: 105.0)
+    check(!bridge.currentSegmentHasFrames, "#47 review: resumed segment has no frames yet")
+    bridge.handleVideoFrame(ptsSeconds: 104.9)
+    check(bridge.laterSegmentFirstFramePTS == [nil], "#47 review: a frame from before resume does not start the segment")
+    bridge.handleVideoFrame(ptsSeconds: 111.2)
+    bridge.handleVideoFrame(ptsSeconds: 111.4)
+    check(bridge.laterSegmentFirstFramePTS == [111.2], "#47 review: the segment starts at its first real frame, 6 s after resume")
+    check(bridge.currentTiming(recordedDuration: nil).firstVideoFramePTS == 100.0, "#47 review: take start is unchanged")
+    check(unexpectedFailures.withLock { $0 } == 0, "#47 review: a frameless resume is not a failure")
+
+    // Coordinator: the session's segment table overrides the wall-clock pause, and a resume that gets
+    // no frames keeps the take going until Stop.
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue47r-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+    let harness = Issue47Harness(folder: tempDir)
+    let coordinator = harness.coordinator
+    await coordinator.start(.screen)
+    guard let session = harness.sessions.first, let start = session.startHostTime else {
+        check(false, "#47 review: coordinator test needs a started session")
+        return
+    }
+    await coordinator.pause()
+    try await Task.sleep(for: .milliseconds(40))
+    await coordinator.resume()
+    check(coordinator.state.isRecording, "#47 review: resume without frames keeps recording")
+    let resumeHost = RecordingTimelineClock.currentHostTimeSeconds()
+    // Segment 0 ended 0.02 s after start; segment 1's first frame came 0.03 s after resume.
+    session.segments = [
+        RecordingTimelineSegment(startHostTime: start, duration: 0.02),
+        RecordingTimelineSegment(startHostTime: resumeHost + 0.03, duration: nil),
+    ]
+    try await Task.sleep(for: .milliseconds(80))
+    let clickHost = RecordingTimelineClock.currentHostTimeSeconds()
+    let expectedClick = 0.02 + (clickHost - (resumeHost + 0.03))
+    harness.writer?.appendMouseDown(hostTime: clickHost, mappedPoint: point, button: .left, clickCount: 1)
+    await coordinator.stop()
+    check(coordinator.state == .idle && session.stopCount == 1, "#47 review: stop still works after a frameless resume")
+    if let log = harness.presentedPostStop.first?.1 {
+        check(log.events.count == 1 && abs((log.events.first?.timestamp ?? -1) - expectedClick) < 0.001,
+              "#47 review: coordinator places events with the session's segments (got \(log.events.map(\.timestamp)))")
+    } else {
+        check(false, "#47 review: stop shows the post-stop card")
+    }
+
+    // Join failure keeps the later parts next to the recording instead of deleting them.
+    let output = tempDir.appending(path: "Recording 2026-12-06 at 10.42.18.mp4")
+    try Data("part1".utf8).write(to: output)
+    let segmentDir = tempDir.appending(path: "segments", directoryHint: .isDirectory)
+    try fm.createDirectory(at: segmentDir, withIntermediateDirectories: true)
+    let seg1 = segmentDir.appending(path: "segment-1.mp4")
+    let seg2 = segmentDir.appending(path: "segment-2.mp4")
+    let seg3 = segmentDir.appending(path: "segment-3.mp4")
+    try Data("part2".utf8).write(to: seg1)
+    try Data().write(to: seg2)
+    try Data("part3".utf8).write(to: seg3)
+    try Data("older".utf8).write(to: tempDir.appending(path: "Recording 2026-12-06 at 10.42.18 (part 2).mp4"))
+    let saved = ScreenRecordingSession.preserveUnjoinedSegments([seg1, seg2, seg3], besideOutput: output)
+    check(saved.map(\.lastPathComponent) == [
+        "Recording 2026-12-06 at 10.42.18 (part 2) 2.mp4",
+        "Recording 2026-12-06 at 10.42.18 (part 3).mp4",
+    ], "#47 review: later parts are saved beside the recording with unique names (got \(saved.map(\.lastPathComponent)))")
+    check(saved.allSatisfy { $0.deletingLastPathComponent().standardizedFileURL == tempDir.standardizedFileURL }, "#47 review: parts sit next to the recording")
+    check((try? String(contentsOf: saved.last!, encoding: .utf8)) == "part3", "#47 review: saved part keeps its content")
+    check((try? String(contentsOf: tempDir.appending(path: "Recording 2026-12-06 at 10.42.18 (part 2).mp4"), encoding: .utf8)) == "older", "#47 review: existing file is not overwritten")
+    let message = ScreenRecordingSessionError.segmentJoinFailed(savedParts: saved.map(\.lastPathComponent)).localizedDescription
+    check(message.contains("(part 3).mp4") && message.contains("(part 2) 2.mp4"), "#47 review: the error names the saved parts (got \(message))")
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -7156,6 +7298,7 @@ struct RecordingCoreTestRunner {
             try await testCoordinatorA1A2A4StateMachine()
             try await testCoordinatorPauseRestartDiscardIssue47()
             try await testJoinPausedSegmentsIssue47()
+            try await testPausedSegmentTimelineIssue47Review()
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
             try await testExporterMoveFailureCleanupAndRetry()

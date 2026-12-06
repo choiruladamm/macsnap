@@ -203,9 +203,9 @@ final class RecordingCoordinator {
     nonisolated static func formatElapsedTime(seconds: Int) -> String {
         let clamped = max(0, seconds)
         if clamped >= 3600 {
-            return Duration.seconds(clamped).formatted(.time(pattern: .hourMinuteSecond(padHourToLength: 2)))
+            return Duration.seconds(clamped).formatted(.time(pattern: .hourMinuteSecond(padHourToLength: 1)))
         }
-        return Duration.seconds(clamped).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2)))
+        return Duration.seconds(clamped).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1)))
     }
 
     func start(_ mode: RecordingSourceMode) async {
@@ -796,6 +796,10 @@ final class RecordingCoordinator {
             }
             if let firstPTS = sessionTiming.firstVideoFramePTS {
                 context.eventWriter.recordVideoFrame(ptsSeconds: firstPTS)
+            }
+            if !sessionTiming.segments.isEmpty {
+                // Exact per-part placement in the joined file; overrides the wall-clock pause spans.
+                context.eventWriter.setSegments(sessionTiming.segments)
             }
             if let lastPTS = sessionTiming.lastVideoFramePTS {
                 context.eventWriter.recordVideoFrame(ptsSeconds: lastPTS)
