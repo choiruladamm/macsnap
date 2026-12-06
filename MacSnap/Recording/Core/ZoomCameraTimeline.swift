@@ -139,7 +139,7 @@ nonisolated struct ZoomCameraTimeline: Sendable {
                     let allowDeadZoneFollow: Bool
                     if let kfIdx, kfIdx < segment.focusKeyframes.count {
                         let kf = segment.focusKeyframes[kfIdx]
-                        allowDeadZoneFollow = (kf.zoomLevel == nil) && (t >= kf.time + 0.15)
+                        allowDeadZoneFollow = !kf.isPanEaseOut && (t >= kf.time + 0.15)
                     } else {
                         allowDeadZoneFollow = true
                     }

@@ -6,16 +6,20 @@ import Foundation
 /// Pipeline stages:
 /// 1. **Attention signal extraction**: combines clicks, drags (`mouseDown`→`mouseUp` with travel),
 ///    scroll bursts, typing bursts, and cursor dwells derived purely from `cursorSamples`
-///    (requiring purposeful approach + travel from prior anchor and resting below speed threshold,
-///    ignoring initial rest, idle drift, and consecutive dwells on the same spot).
-/// 2. **Session grouping**: merges triggers separated by `<= sessionGapSeconds` into a single
-///    continuous session ending `idleZoomOutSeconds` after the last activity.
+///    (requiring purposeful approach + travel from prior anchor and resting below speed threshold;
+///    a lone dwell cannot start a session and requires either a local scanning pattern of ≥2 dwells
+///    within `dwellScanMaxGapSeconds` or an already-active session).
+/// 2. **Session grouping**: merges triggers separated by `<= sessionGapSeconds`, extends explicit
+///    actions by `idleZoomOutSeconds` and dwells by `dwellIdleZoomOutSeconds`, and enforces a
+///    `maxSessionDurationSeconds` cap unless clicks/typing within the viewport keep it alive.
 /// 3. **Anti-pump bridging**: bridges consecutive sessions whose unzoomed gap is shorter than
-///    `antiPumpMinGapSeconds`, eliminating jarring zoom-out→zoom-in cycles.
-/// 4. **Adaptive framing & keyframed panning**: picks per-session zoom from the bounding box of
-///    session focus points (with margin, clamped to `[minAdaptiveZoomLevel, config.zoomLevel]`),
-///    emits timed `focusKeyframes` (with a subtle ease-out pan waypoint on big cross-screen jumps),
-///    and derives deterministic UUIDs from segment content.
+///    `antiPumpMinGapSeconds` ONLY when the next focus lies within the current viewport and cap;
+///    for cross-screen jumps with a short gap, trims the preceding idle tail so the camera finishes
+///    zooming out cleanly without pumping.
+/// 4. **Per-keyframe sliding-window adaptive zoom & panning**: computes zoom per keyframe from a
+///    `±adaptiveZoomWindowSeconds` local window (stored as relative `zoomFactor` so user zoom-slider
+///    edits scale proportionally), inserts ease-out pan waypoints on big cross-screen jumps, and
+///    derives deterministic UUIDs from segment content.
 nonisolated enum ZoomPlanner {
     private struct FocusWaypoint {
         let time: Double
@@ -28,9 +32,15 @@ nonisolated enum ZoomPlanner {
         let endTime: Double
         let waypoints: [FocusWaypoint]
         let source: ZoomSegment.Source
+        /// Lone cursor dwells may extend an already-active in-viewport session, but cannot start one.
+        let canStartSession: Bool
 
         var focus: ZoomFocusPoint {
             waypoints.first?.focus ?? .center
+        }
+
+        var lastFocus: ZoomFocusPoint {
+            waypoints.last?.focus ?? focus
         }
     }
 
@@ -40,6 +50,14 @@ nonisolated enum ZoomPlanner {
         var endTime: Double
         var waypoints: [FocusWaypoint]
         var primarySource: ZoomSegment.Source
+
+        var firstFocus: ZoomFocusPoint {
+            waypoints.first?.focus ?? .center
+        }
+
+        var latestFocus: ZoomFocusPoint {
+            waypoints.last?.focus ?? .center
+        }
     }
 
     private struct PointerAnchor {
@@ -58,6 +76,7 @@ nonisolated enum ZoomPlanner {
     private static let dragWaypointIntervalSeconds = 0.25
     private static let bigJumpEaseLeadSeconds = 0.35
     private static let bigJumpMinSpanSeconds = 0.45
+    private static let minTrimmedTailSeconds = 0.45
 
     static func plan(
         log: RecordingEventLog,
@@ -84,6 +103,8 @@ nonisolated enum ZoomPlanner {
         guard !triggers.isEmpty else { return [] }
 
         let rawSessions = buildSessions(triggers: triggers, duration: duration, config: config)
+        guard !rawSessions.isEmpty else { return [] }
+
         let bridgedSessions = bridgePumpingSessions(rawSessions, config: config)
         return emitSegments(from: bridgedSessions, duration: duration, config: config)
     }
@@ -122,7 +143,10 @@ nonisolated enum ZoomPlanner {
                 return lhs.offset < rhs.offset
             }
             .map { _, sample in
-                NormalizedSample(
+                let inBounds = sample.inside
+                    && sample.x >= 0 && sample.x <= videoWidth
+                    && sample.y >= 0 && sample.y <= videoHeight
+                return NormalizedSample(
                     t: sample.t,
                     focus: ZoomFocusPoint(
                         pixelX: sample.x,
@@ -130,7 +154,7 @@ nonisolated enum ZoomPlanner {
                         videoWidth: videoWidth,
                         videoHeight: videoHeight
                     ),
-                    inside: sample.inside
+                    inside: inBounds
                 )
             }
 
@@ -147,7 +171,7 @@ nonisolated enum ZoomPlanner {
         for event in validEvents {
             switch event {
             case let .mouseDown(t, x, y, button, _, inside):
-                guard inside else { continue }
+                guard inside, x >= 0, x <= videoWidth, y >= 0, y <= videoHeight else { continue }
                 let focus = ZoomFocusPoint(pixelX: x, pixelY: y, videoWidth: videoWidth, videoHeight: videoHeight)
                 if let previous = activeDowns[button] {
                     mousePairs.append((previous.t, nil, previous.focus, previous.focus))
@@ -156,13 +180,14 @@ nonisolated enum ZoomPlanner {
                 clicksForCaret.append((t: t, focus: focus))
             case let .mouseUp(t, x, y, button, inside):
                 if let down = activeDowns.removeValue(forKey: button) {
-                    let endFocus = inside
+                    let upInside = inside && x >= 0 && x <= videoWidth && y >= 0 && y <= videoHeight
+                    let endFocus = upInside
                         ? ZoomFocusPoint(pixelX: x, pixelY: y, videoWidth: videoWidth, videoHeight: videoHeight)
                         : down.focus
                     mousePairs.append((down.t, max(down.t, t), down.focus, endFocus))
                 }
             case let .scroll(t, x, y, deltaX, deltaY, isPrecise, inside):
-                guard inside else { continue }
+                guard inside, x >= 0, x <= videoWidth, y >= 0, y <= videoHeight else { continue }
                 let rawMag = hypot(deltaX, deltaY)
                 guard rawMag.isFinite, rawMag > 0 else { continue }
                 let normalizedMag = isPrecise ? rawMag : rawMag * 8.0
@@ -196,7 +221,8 @@ nonisolated enum ZoomPlanner {
                             startTime: pair.downTime,
                             endTime: upTime,
                             waypoints: dragWaypoints,
-                            source: .drag
+                            source: .drag,
+                            canStartSession: true
                         )
                     )
                     pointerAnchors.append(PointerAnchor(startTime: pair.downTime, endTime: upTime, focus: pair.startFocus))
@@ -211,7 +237,8 @@ nonisolated enum ZoomPlanner {
                     startTime: pair.downTime,
                     endTime: pair.downTime,
                     waypoints: [wp],
-                    source: .click
+                    source: .click,
+                    canStartSession: true
                 )
             )
             pointerAnchors.append(
@@ -246,7 +273,8 @@ nonisolated enum ZoomPlanner {
                     startTime: burst.start,
                     endTime: burst.end,
                     waypoints: [FocusWaypoint(time: burst.start, focus: focus, source: .typing)],
-                    source: .typing
+                    source: .typing,
+                    canStartSession: true
                 )
             )
         }
@@ -340,7 +368,8 @@ nonisolated enum ZoomPlanner {
                     startTime: startTime,
                     endTime: endTime,
                     waypoints: [FocusWaypoint(time: startTime, focus: centroid, source: .scroll)],
-                    source: .scroll
+                    source: .scroll,
+                    canStartSession: true
                 )
             )
         }
@@ -373,7 +402,13 @@ nonisolated enum ZoomPlanner {
     ) -> [AttentionTrigger] {
         guard samples.count >= 2, config.dwellMinDurationSeconds > 0 else { return [] }
 
-        var triggers: [AttentionTrigger] = []
+        struct CandidateDwell {
+            let startTime: Double
+            let endTime: Double
+            let focus: ZoomFocusPoint
+        }
+
+        var candidates: [CandidateDwell] = []
         var anchor: ZoomFocusPoint?
         var peakSpeedSinceAnchor = 0.0
         var runStartIndex = 0
@@ -452,23 +487,39 @@ nonisolated enum ZoomPlanner {
                                 x: dwellSumX / dwellCount,
                                 y: dwellSumY / dwellCount
                             ).clampedUnit
-                            let travelledEnough = anchor.map {
-                                settledCenter.distance(to: $0) >= config.dwellMinTravelDistance
-                            } ?? false
-                            let approachedPurposefully = peakSpeedSinceAnchor >= config.dwellMinApproachSpeed
+                            let travelDist = anchor.map { settledCenter.distance(to: $0) } ?? 0.0
+                            let travelledEnough = travelDist >= config.dwellMinTravelDistance
+
+                            // A fresh approach must meet the full approach speed to filter slow drift;
+                            // subsequent short steps between adjacent items in a local scan scale
+                            // their required speed with step distance (e.g., 64 px nav steps).
+                            let requiredApproachSpeed: Double
+                            if let prev = candidates.last,
+                               (startT - prev.startTime) <= config.dwellScanMaxGapSeconds,
+                               settledCenter.distance(to: prev.focus) <= config.dwellScanMaxStepDistance {
+                                let stepDist = settledCenter.distance(to: prev.focus)
+                                let floorSpeed = max(config.dwellMaxSpeed * 1.15, 0.055)
+                                requiredApproachSpeed = min(
+                                    config.dwellMinApproachSpeed,
+                                    max(floorSpeed, stepDist * 1.5)
+                                )
+                            } else {
+                                requiredApproachSpeed = config.dwellMinApproachSpeed
+                            }
+                            let approachedPurposefully = peakSpeedSinceAnchor >= requiredApproachSpeed
+
                             let overlapsDiscreteAction = pointerAnchors.contains { discrete in
                                 discrete.endTime >= startT - 0.15
-                                    && discrete.startTime <= sample.t
+                                    && discrete.startTime <= sample.t + 0.35
                                     && settledCenter.distance(to: discrete.focus) <= config.dwellDedupeDistance
                             }
 
                             if travelledEnough && approachedPurposefully && !overlapsDiscreteAction {
-                                triggers.append(
-                                    AttentionTrigger(
+                                candidates.append(
+                                    CandidateDwell(
                                         startTime: startT,
                                         endTime: sample.t,
-                                        waypoints: [FocusWaypoint(time: startT, focus: settledCenter, source: .dwell)],
-                                        source: .dwell
+                                        focus: settledCenter
                                     )
                                 )
                                 anchor = settledCenter
@@ -497,7 +548,32 @@ nonisolated enum ZoomPlanner {
             }
         }
 
-        return triggers
+        guard !candidates.isEmpty else { return [] }
+
+        // Confirm scanning clusters: ≥2 local dwells separated by <= dwellScanMaxGapSeconds
+        // and <= dwellScanMaxStepDistance can initiate a zoom session; lone dwells cannot.
+        var inScanCluster = [Bool](repeating: false, count: candidates.count)
+        if candidates.count >= 2 {
+            for i in 1..<candidates.count {
+                let prev = candidates[i - 1]
+                let curr = candidates[i]
+                if (curr.startTime - prev.startTime) <= config.dwellScanMaxGapSeconds,
+                   curr.focus.distance(to: prev.focus) <= config.dwellScanMaxStepDistance {
+                    inScanCluster[i - 1] = true
+                    inScanCluster[i] = true
+                }
+            }
+        }
+
+        return candidates.enumerated().map { idx, candidate in
+            AttentionTrigger(
+                startTime: candidate.startTime,
+                endTime: candidate.endTime,
+                waypoints: [FocusWaypoint(time: candidate.startTime, focus: candidate.focus, source: .dwell)],
+                source: .dwell,
+                canStartSession: inScanCluster[idx]
+            )
+        }
     }
 
     private static func extractTypingBursts(
@@ -545,22 +621,64 @@ nonisolated enum ZoomPlanner {
 
     // MARK: - Stage 2: Session Grouping
 
+    private static func isWithinViewport(
+        _ point: ZoomFocusPoint,
+        of reference: ZoomFocusPoint,
+        zoom: Double
+    ) -> Bool {
+        let safeZoom = max(1.0, zoom)
+        return reference.distance(to: point) <= (0.5 / safeZoom)
+    }
+
+    private static func isExplicitKeepAlive(_ source: ZoomSegment.Source) -> Bool {
+        source == .click || source == .typing
+    }
+
     private static func buildSessions(
         triggers: [AttentionTrigger],
         duration: Double,
         config: ZoomPlannerConfig
     ) -> [MutableSession] {
         var sessions: [MutableSession] = []
+        let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
 
         for trigger in triggers {
+            let tailHold = trigger.source == .dwell
+                ? config.dwellIdleZoomOutSeconds
+                : config.idleZoomOutSeconds
             let candidateStart = max(0.0, trigger.startTime - config.leadInSeconds)
-            let candidateEnd = min(duration, trigger.endTime + config.idleZoomOutSeconds)
+            let candidateEnd = min(duration, trigger.endTime + tailHold)
+
+            if !trigger.canStartSession {
+                // Lone dwell: only attach to an already-active session if within the current viewport and cap.
+                if var last = sessions.last,
+                   trigger.startTime <= last.endTime,
+                   (trigger.endTime - last.startTime) < maxDuration,
+                   isWithinViewport(trigger.focus, of: last.latestFocus, zoom: config.zoomLevel) {
+                    last.lastActivityTime = max(last.lastActivityTime, trigger.endTime)
+                    let cappedEnd = min(candidateEnd, last.startTime + maxDuration)
+                    last.endTime = max(last.endTime, cappedEnd)
+                    last.waypoints.append(contentsOf: trigger.waypoints)
+                    last.primarySource = preferredSource(last.primarySource, trigger.source)
+                    sessions[sessions.count - 1] = last
+                }
+                continue
+            }
 
             if var last = sessions.last {
                 let timeGap = trigger.startTime - last.lastActivityTime
-                if timeGap <= config.sessionGapSeconds {
+                let withinViewport = isWithinViewport(trigger.focus, of: last.latestFocus, zoom: config.zoomLevel)
+                let exceededCap = (trigger.startTime - last.startTime) >= maxDuration
+                let explicitKeepAlive = isExplicitKeepAlive(trigger.source)
+                let capAllowsMerge = !exceededCap || (explicitKeepAlive && withinViewport)
+                let dwellSpatialAllows = (trigger.source != .dwell) || withinViewport
+
+                if timeGap <= config.sessionGapSeconds && capAllowsMerge && dwellSpatialAllows {
                     last.lastActivityTime = max(last.lastActivityTime, trigger.endTime)
-                    last.endTime = max(last.endTime, candidateEnd)
+                    let nextEnd = explicitKeepAlive
+                        ? candidateEnd
+                        : min(candidateEnd, last.startTime + maxDuration)
+                    last.endTime = max(last.endTime, nextEnd)
                     // Keep typing bursts anchored to an existing pointer focus unless the session is pure typing.
                     if trigger.source != .typing || last.primarySource == .typing {
                         last.waypoints.append(contentsOf: trigger.waypoints)
@@ -593,6 +711,7 @@ nonisolated enum ZoomPlanner {
     ) -> [MutableSession] {
         guard sessions.count > 1 else { return sessions }
         let minGap = max(0.0, config.antiPumpMinGapSeconds)
+        let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
 
         var bridged: [MutableSession] = [sessions[0]]
         bridged.reserveCapacity(sessions.count)
@@ -600,13 +719,44 @@ nonisolated enum ZoomPlanner {
         for next in sessions.dropFirst() {
             var last = bridged[bridged.count - 1]
             let gap = next.startTime - last.endTime
-            if gap < minGap {
+            if gap >= minGap - 1e-6 {
+                bridged.append(next)
+                continue
+            }
+
+            let withinViewport = isWithinViewport(next.firstFocus, of: last.latestFocus, zoom: config.zoomLevel)
+            let mergedDuration = next.endTime - last.startTime
+            let withinCap = mergedDuration <= maxDuration
+                || (isExplicitKeepAlive(next.primarySource) && withinViewport)
+
+            if withinViewport && withinCap {
                 last.lastActivityTime = max(last.lastActivityTime, next.lastActivityTime)
                 last.endTime = max(last.endTime, next.endTime)
                 last.waypoints.append(contentsOf: next.waypoints)
                 last.primarySource = preferredSource(last.primarySource, next.primarySource)
                 bridged[bridged.count - 1] = last
+            } else if gap > 0.02 {
+                // Next focus is outside the current viewport (or exceeds the session cap):
+                // never bridge across the screen. Instead, trim the preceding idle tail when
+                // possible so the unzoomed pause reaches `minGap` cleanly without pumping.
+                let desiredEnd = next.startTime - minGap - 1e-4
+                let minAllowedEnd = max(
+                    last.startTime + config.minSegmentDurationSeconds,
+                    last.lastActivityTime + minTrimmedTailSeconds
+                )
+                if desiredEnd >= minAllowedEnd {
+                    last.endTime = desiredEnd
+                    bridged[bridged.count - 1] = last
+                    bridged.append(next)
+                } else {
+                    // Not enough idle tail to complete a full zoom-out + rest before `next`:
+                    // meet back-to-back so the camera pans cleanly without a jarring zoom-out flicker.
+                    last.endTime = next.startTime
+                    bridged[bridged.count - 1] = last
+                    bridged.append(next)
+                }
             } else {
+                // Already overlapping or touching: keep separate (back-to-back pan).
                 bridged.append(next)
             }
         }
@@ -614,7 +764,7 @@ nonisolated enum ZoomPlanner {
         return bridged
     }
 
-    // MARK: - Stage 4: Adaptive Framing & Segment Emission
+    // MARK: - Stage 4: Per-Keyframe Adaptive Framing & Segment Emission
 
     private static func emitSegments(
         from sessions: [MutableSession],
@@ -632,12 +782,10 @@ nonisolated enum ZoomPlanner {
                 continue
             }
 
-            let sessionZoom = computeAdaptiveZoom(waypoints: session.waypoints, config: config)
-            let (primaryFocus, keyframes) = buildFocusKeyframes(
+            let (sessionZoom, primaryFocus, keyframes) = buildAdaptiveKeyframes(
                 waypoints: session.waypoints,
                 startTime: start,
                 endTime: end,
-                sessionZoom: sessionZoom,
                 config: config
             )
 
@@ -695,15 +843,17 @@ nonisolated enum ZoomPlanner {
         return min(max(rounded, lowerZoom), upperZoom)
     }
 
-    private static func buildFocusKeyframes(
+    private static func buildAdaptiveKeyframes(
         waypoints: [FocusWaypoint],
         startTime: Double,
         endTime: Double,
-        sessionZoom: Double,
         config: ZoomPlannerConfig
-    ) -> (primaryFocus: ZoomFocusPoint, keyframes: [ZoomFocusKeyframe]) {
+    ) -> (segmentZoom: Double, primaryFocus: ZoomFocusPoint, keyframes: [ZoomFocusKeyframe]) {
+        let upperZoom = max(1.0, config.zoomLevel)
+        let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), upperZoom)
+
         guard !waypoints.isEmpty else {
-            return (ZoomFocusPoint.center.clamped(forZoomLevel: sessionZoom), [])
+            return (upperZoom, ZoomFocusPoint.center.clamped(forZoomLevel: upperZoom), [])
         }
 
         // Collapse consecutive waypoints on the same spot into averaged focal stops.
@@ -732,44 +882,68 @@ nonisolated enum ZoomPlanner {
         }
 
         if stops.count <= 1 {
-            let single = (stops.first?.centroid ?? .center).clamped(forZoomLevel: sessionZoom)
-            return (single, [])
+            let single = (stops.first?.centroid ?? .center).clamped(forZoomLevel: upperZoom)
+            return (upperZoom, single, [])
         }
 
-        let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), sessionZoom)
+        // Compute per-keyframe adaptive zoom over a sliding ±adaptiveZoomWindowSeconds window.
+        let windowHalf = max(0.0, config.adaptiveZoomWindowSeconds)
+        var localZooms: [Double] = []
+        localZooms.reserveCapacity(stops.count)
+        for stop in stops {
+            let windowWaypoints = waypoints.filter { abs($0.time - stop.time) <= windowHalf }
+            let localZoom = computeAdaptiveZoom(waypoints: windowWaypoints, config: config)
+            localZooms.append(localZoom)
+        }
+
+        let segmentZoom = max(lowerZoom, min(upperZoom, localZooms.max() ?? upperZoom))
+
+        func relativeFactor(for targetZoom: Double) -> Double? {
+            guard segmentZoom - targetZoom >= 0.02 else { return nil }
+            let raw = targetZoom / segmentZoom
+            return ((raw * 1000.0).rounded()) / 1000.0
+        }
+
         var keyframes: [ZoomFocusKeyframe] = []
         keyframes.reserveCapacity(stops.count)
 
         var prevRawFocus = stops[0].centroid
         var prevTime = startTime
+        var prevLocalZoom = localZooms[0]
+
         keyframes.append(
             ZoomFocusKeyframe(
                 time: startTime,
-                focus: prevRawFocus.clamped(forZoomLevel: sessionZoom),
-                zoomLevel: nil
+                focus: prevRawFocus,
+                zoomFactor: relativeFactor(for: prevLocalZoom),
+                isPanEaseOut: false
             )
         )
 
-        for stop in stops.dropFirst() {
+        for idx in 1..<stops.count {
+            let stop = stops[idx]
             let rawFocus = stop.centroid
+            let localZoom = localZooms[idx]
             let arrivalTime = min(max(stop.time - config.leadInSeconds, prevTime), endTime)
             let dist = prevRawFocus.distance(to: rawFocus)
 
             if dist >= config.bigJumpDistance, (arrivalTime - prevTime) >= bigJumpMinSpanSeconds {
-                let easedZoomRaw = max(lowerZoom, min(sessionZoom, sessionZoom * config.bigJumpZoomFactor))
+                let baseZoom = min(prevLocalZoom, localZoom)
+                let easedZoomRaw = max(lowerZoom, min(baseZoom, baseZoom * config.bigJumpZoomFactor))
                 let easedZoom = (easedZoomRaw * 100.0).rounded() / 100.0
-                if sessionZoom - easedZoom >= 0.05 {
+                if baseZoom - easedZoom >= 0.05 {
                     let easeTime = min(max(prevTime + 0.15, arrivalTime - bigJumpEaseLeadSeconds), arrivalTime)
                     if easeTime > prevTime + 1e-4 && easeTime < arrivalTime - 1e-4 {
                         let midpoint = ZoomFocusPoint(
                             x: (prevRawFocus.x + rawFocus.x) * 0.5,
                             y: (prevRawFocus.y + rawFocus.y) * 0.5
-                        ).clamped(forZoomLevel: easedZoom)
+                        ).clampedUnit
                         keyframes.append(
                             ZoomFocusKeyframe(
                                 time: easeTime,
                                 focus: midpoint,
-                                zoomLevel: easedZoom
+                                zoomFactor: relativeFactor(for: easedZoom),
+                                isPanEaseOut: true
                             )
                         )
                     }
@@ -779,15 +953,19 @@ nonisolated enum ZoomPlanner {
             keyframes.append(
                 ZoomFocusKeyframe(
                     time: arrivalTime,
-                    focus: rawFocus.clamped(forZoomLevel: sessionZoom),
-                    zoomLevel: nil
+                    focus: rawFocus,
+                    zoomFactor: relativeFactor(for: localZoom),
+                    isPanEaseOut: false
                 )
             )
             prevRawFocus = rawFocus
             prevTime = arrivalTime
+            prevLocalZoom = localZoom
         }
 
-        return (keyframes[0].focus, keyframes)
+        let firstEffectiveZoom = max(1.0, segmentZoom * (keyframes[0].zoomFactor ?? 1.0))
+        let primaryFocus = keyframes[0].focus.clamped(forZoomLevel: firstEffectiveZoom)
+        return (segmentZoom, primaryFocus, keyframes)
     }
 
     private static func sourceSortRank(_ source: ZoomSegment.Source) -> Int {
@@ -819,8 +997,8 @@ nonisolated enum ZoomPlanner {
     ) -> UUID {
         var payload = "\(index)|\(Int((startTime * 1000).rounded()))|\(Int((endTime * 1000).rounded()))|\(Int((zoomLevel * 1000).rounded()))|\(Int((focus.x * 10000).rounded()))|\(Int((focus.y * 10000).rounded()))"
         for kf in keyframes {
-            let kfZoom = Int(((kf.zoomLevel ?? zoomLevel) * 1000).rounded())
-            payload += ";\(Int((kf.time * 1000).rounded())),\(Int((kf.focus.x * 10000).rounded())),\(Int((kf.focus.y * 10000).rounded())),\(kfZoom)"
+            let kfFactor = Int(((kf.zoomFactor ?? 1.0) * 1000).rounded())
+            payload += ";\(Int((kf.time * 1000).rounded())),\(Int((kf.focus.x * 10000).rounded())),\(Int((kf.focus.y * 10000).rounded())),\(kfFactor),\(kf.isPanEaseOut ? 1 : 0)"
         }
 
         var h1: UInt64 = 0xcbf2_9ce4_8422_2325

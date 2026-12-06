@@ -13,6 +13,12 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         case scroll
         case drag
         case manual
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            self = Source(rawValue: raw) ?? .click
+        }
     }
 
     let id: UUID
@@ -109,13 +115,14 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         return focusKeyframes[index].focus
     }
 
-    /// Returns the planned zoom level at `time`, respecting any keyframe-level ease-out override.
+    /// Returns the planned zoom level at `time`, respecting any keyframe-level relative `zoomFactor`.
     func targetZoomLevel(at time: Double) -> Double {
         guard let index = activeKeyframeIndex(at: time),
-              let overrideZoom = focusKeyframes[index].zoomLevel,
-              overrideZoom.isFinite else {
+              let factor = focusKeyframes[index].zoomFactor,
+              factor.isFinite else {
             return zoomLevel
         }
-        return max(1.0, min(overrideZoom, zoomLevel))
+        let clampedFactor = min(max(factor, 0.1), 1.0)
+        return max(1.0, zoomLevel * clampedFactor)
     }
 }
