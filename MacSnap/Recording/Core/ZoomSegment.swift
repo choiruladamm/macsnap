@@ -56,8 +56,40 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         self.endTime = safeEnd
         self.zoomLevel = safeZoom
         self.focus = focus
-        self.focusKeyframes = focusKeyframes
+        self.focusKeyframes = Self.sortedKeyframes(focusKeyframes)
         self.source = source
+    }
+
+    private static func sortedKeyframes(_ keyframes: [ZoomFocusKeyframe]) -> [ZoomFocusKeyframe] {
+        guard keyframes.count > 1 else { return keyframes }
+        var isSorted = true
+        for index in 1..<keyframes.count {
+            let prev = keyframes[index - 1].time
+            let curr = keyframes[index].time
+            if prev.isFinite && curr.isFinite {
+                if prev > curr {
+                    isSorted = false
+                    break
+                }
+            } else if !prev.isFinite && curr.isFinite {
+                isSorted = false
+                break
+            }
+        }
+        if isSorted { return keyframes }
+        return keyframes
+            .enumerated()
+            .sorted { lhs, rhs in
+                let lt = lhs.element.time
+                let rt = rhs.element.time
+                if lt.isFinite && rt.isFinite {
+                    if lt != rt { return lt < rt }
+                } else if lt.isFinite != rt.isFinite {
+                    return lt.isFinite
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
     }
 
     init(from decoder: Decoder) throws {

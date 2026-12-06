@@ -239,15 +239,7 @@ nonisolated enum RecordingTimelineEditor {
         guard let index = updated.segments.firstIndex(where: { $0.id == id }) else {
             return project
         }
-        let clamped = clampedZoomLevel(zoomLevel)
-        updated.segments[index].zoomLevel = clamped
-        if !updated.segments[index].focusKeyframes.isEmpty {
-            updated.segments[index].focusKeyframes = sanitizedKeyframes(
-                updated.segments[index].focusKeyframes,
-                startTime: updated.segments[index].startTime,
-                endTime: updated.segments[index].endTime
-            )
-        }
+        updated.segments[index].zoomLevel = clampedZoomLevel(zoomLevel)
         return updated
     }
 
@@ -267,8 +259,9 @@ nonisolated enum RecordingTimelineEditor {
     }
 
     /// Keeps only keyframes inside `[startTime, endTime]`, dropping later ones instead of
-    /// stacking them at `endTime`, and re-timing the last keyframe before `startTime` to
-    /// `startTime` when no keyframe already lands at `startTime`.
+    /// stacking them at `endTime`, and anchors a keyframe at `startTime` (carrying the last
+    /// keyframe before `startTime` or re-timing `inRange[0]` when none lands at `startTime`,
+    /// clearing `isPanEaseOut` on the anchored start keyframe).
     private static func sanitizedKeyframes(
         _ keyframes: [ZoomFocusKeyframe],
         startTime: Double,
@@ -301,16 +294,23 @@ nonisolated enum RecordingTimelineEditor {
             // Keyframes past `endTime` are dropped instead of stacking at `endTime`.
         }
 
-        if let carry = lastBeforeStart {
-            let hasStartKeyframe = inRange.first.map { abs($0.time - startTime) <= 1e-9 } ?? false
-            if !hasStartKeyframe {
+        let hasStartKeyframe = inRange.first.map { abs($0.time - startTime) <= 1e-9 } ?? false
+        if !hasStartKeyframe {
+            if let carry = lastBeforeStart {
                 let carried = ZoomFocusKeyframe(
                     time: startTime,
                     focus: carry.focus.clampedUnit,
                     zoomFactor: carry.zoomFactor,
-                    isPanEaseOut: carry.isPanEaseOut
+                    isPanEaseOut: false
                 )
                 inRange.insert(carried, at: 0)
+            } else if let first = inRange.first {
+                inRange[0] = ZoomFocusKeyframe(
+                    time: startTime,
+                    focus: first.focus.clampedUnit,
+                    zoomFactor: first.zoomFactor,
+                    isPanEaseOut: false
+                )
             }
         }
 

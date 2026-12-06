@@ -12,11 +12,14 @@ import Foundation
 /// 2. **Session grouping**: merges triggers separated by `<= sessionGapSeconds`, extends explicit
 ///    actions by `idleZoomOutSeconds` and dwells by `dwellIdleZoomOutSeconds`, and enforces a
 ///    `maxSessionDurationSeconds` cap unless clicks/typing within the viewport keep it alive.
-/// 3. **Anti-pump bridging**: bridges consecutive sessions whose unzoomed gap is shorter than
-///    `antiPumpMinGapSeconds` ONLY when the next focus lies within the current viewport and cap;
-///    for cross-screen jumps with a short gap, trims the preceding idle tail so the camera finishes
-///    zooming out cleanly without pumping.
-/// 4. **Per-keyframe sliding-window adaptive zoom & panning**: computes zoom per keyframe from a
+/// 3. **Sustained wide-area full-frame & anti-pump bridging**: omits sustained wide-area bouncing
+///    stretches whose `±adaptiveZoomWindowSeconds` window needs `< 1.25×` (going full-frame instead
+///    of clamping at `1.4×`, or holding a steady centroid when splitting would violate anti-pump),
+///    then bridges consecutive same-area sessions whose unzoomed gap is shorter than `~3.0 s`
+///    (`max(antiPumpMinGapSeconds, 3.0, sessionGapSeconds + 0.2)`) while keeping the shorter
+///    `antiPumpMinGapSeconds` (`1.6 s` medium) tail-trim rule for cross-screen jumps.
+/// 4. **Per-keyframe sliding-window adaptive zoom & panning**: trims excess idle tail near the end
+///    of the recording so zoom finishes easing out before EOF, computes zoom per keyframe from a
 ///    `±adaptiveZoomWindowSeconds` local window (stored as relative `zoomFactor` so user zoom-slider
 ///    edits scale proportionally), inserts ease-out pan waypoints on big cross-screen jumps, and
 ///    derives deterministic UUIDs from segment content.
@@ -25,6 +28,34 @@ nonisolated enum ZoomPlanner {
         let time: Double
         let focus: ZoomFocusPoint
         let source: ZoomSegment.Source
+        let forcedMaxZoom: Double?
+
+        init(
+            time: Double,
+            focus: ZoomFocusPoint,
+            source: ZoomSegment.Source,
+            forcedMaxZoom: Double? = nil
+        ) {
+            self.time = time
+            self.focus = focus
+            self.source = source
+            self.forcedMaxZoom = forcedMaxZoom
+        }
+    }
+
+    private struct FocalStop {
+        var time: Double
+        var lastTime: Double
+        var sumX: Double
+        var sumY: Double
+        var count: Double
+        var primarySource: ZoomSegment.Source
+        var forcedMaxZoom: Double?
+        var waypoints: [FocusWaypoint]
+
+        var centroid: ZoomFocusPoint {
+            ZoomFocusPoint(x: sumX / count, y: sumY / count).clampedUnit
+        }
     }
 
     private struct AttentionTrigger {
@@ -77,6 +108,9 @@ nonisolated enum ZoomPlanner {
     private static let bigJumpEaseLeadSeconds = 0.35
     private static let bigJumpMinSpanSeconds = 0.45
     private static let minTrimmedTailSeconds = 0.45
+    private static let fullFrameAdaptiveZoomThreshold = 1.25
+    private static let minSustainedLowZoomStops = 3
+    private static let outroZoomOutMarginSeconds = 1.0
 
     static func plan(
         log: RecordingEventLog,
@@ -105,7 +139,10 @@ nonisolated enum ZoomPlanner {
         let rawSessions = buildSessions(triggers: triggers, duration: duration, config: config)
         guard !rawSessions.isEmpty else { return [] }
 
-        let bridgedSessions = bridgePumpingSessions(rawSessions, config: config)
+        let filteredSessions = resolveLowZoomStretches(rawSessions, duration: duration, config: config)
+        guard !filteredSessions.isEmpty else { return [] }
+
+        let bridgedSessions = bridgePumpingSessions(filteredSessions, config: config)
         return emitSegments(from: bridgedSessions, duration: duration, config: config)
     }
 
@@ -197,7 +234,12 @@ nonisolated enum ZoomPlanner {
                 keyTimes.append(t)
             }
         }
-        for (_, remaining) in activeDowns.sorted(by: { $0.value.t < $1.value.t }) {
+        for (_, remaining) in activeDowns.sorted(by: { lhs, rhs in
+            if lhs.value.t != rhs.value.t {
+                return lhs.value.t < rhs.value.t
+            }
+            return lhs.key.rawValue < rhs.key.rawValue
+        }) {
             mousePairs.append((remaining.t, nil, remaining.focus, remaining.focus))
         }
         mousePairs.sort { $0.downTime < $1.downTime }
@@ -703,7 +745,206 @@ nonisolated enum ZoomPlanner {
         return sessions
     }
 
-    // MARK: - Stage 3: Anti-Pump Bridging
+    // MARK: - Stage 3: Sustained Low-Zoom Full-Frame & Anti-Pump Bridging
+
+    private static func sameAreaAntiPumpGap(for config: ZoomPlannerConfig) -> Double {
+        let minGap = max(0.0, config.antiPumpMinGapSeconds)
+        guard minGap > 0 else { return 0.0 }
+        return max(minGap, max(3.0, config.sessionGapSeconds + 0.2))
+    }
+
+    /// Replaces sustained wide-area bouncing stretches (whose `±adaptiveZoomWindowSeconds` local
+    /// window needs `< fullFrameAdaptiveZoomThreshold` to fit) with full-frame gaps instead of
+    /// clamping at `minAdaptiveZoomLevel` (`1.4×`) and panning back-and-forth across the frame.
+    ///
+    /// When a sustained low-zoom stretch sits in the middle of a session and splitting would create
+    /// an anti-pump violation (`gap < requiredGap`), the session stays continuous at
+    /// `minAdaptiveZoomLevel` (`1.4×`) and holds a steady centroid across the stretch instead of
+    /// panning between the far points.
+    private static func resolveLowZoomStretches(
+        _ sessions: [MutableSession],
+        duration: Double,
+        config: ZoomPlannerConfig
+    ) -> [MutableSession] {
+        let upperZoom = max(1.0, config.zoomLevel)
+        let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), upperZoom)
+        let lowZoomCutoff = min(fullFrameAdaptiveZoomThreshold, upperZoom)
+        let windowHalf = max(0.0, config.adaptiveZoomWindowSeconds)
+        let minGap = max(0.0, config.antiPumpMinGapSeconds)
+        let sameAreaMinGap = sameAreaAntiPumpGap(for: config)
+
+        var resolved: [MutableSession] = []
+        resolved.reserveCapacity(sessions.count)
+
+        for session in sessions {
+            let stops = collapseFocalStops(waypoints: session.waypoints, threshold: config.keyframePanThreshold)
+            guard stops.count >= minSustainedLowZoomStops else {
+                resolved.append(session)
+                continue
+            }
+
+            let isLowZoom: [Bool] = stops.map { stop in
+                guard stop.primarySource != .drag else { return false }
+                let windowWaypoints = session.waypoints.filter { abs($0.time - stop.time) <= windowHalf }
+                guard windowWaypoints.count > 1 else { return false }
+                return computeRawAdaptiveZoom(waypoints: windowWaypoints, config: config) < lowZoomCutoff
+            }
+
+            // Identify maximal contiguous low-zoom runs that qualify as sustained wide-area bounces.
+            var sustainedRunEndByStart: [Int: Int] = [:]
+            var scan = 0
+            while scan < stops.count {
+                if isLowZoom[scan] {
+                    let runStart = scan
+                    while scan + 1 < stops.count && isLowZoom[scan + 1] {
+                        scan += 1
+                    }
+                    let runEnd = scan
+                    let runCount = runEnd - runStart + 1
+                    let runSpan = stops[runEnd].lastTime - stops[runStart].time
+                    if runCount >= minSustainedLowZoomStops || runSpan > windowHalf {
+                        sustainedRunEndByStart[runStart] = runEnd
+                    }
+                }
+                scan += 1
+            }
+
+            guard !sustainedRunEndByStart.isEmpty else {
+                resolved.append(session)
+                continue
+            }
+
+            var currentStops: [FocalStop] = []
+            var emittedCount = 0
+            var droppedLeading = false
+            var idx = 0
+
+            func primarySource(of chunk: [FocalStop]) -> ZoomSegment.Source {
+                chunk.dropFirst().reduce(chunk[0].primarySource) { preferredSource($0, $1.primarySource) }
+            }
+
+            func emitChunk(
+                _ chunk: [FocalStop],
+                startTime: Double,
+                lastActivityTime: Double,
+                endTime: Double
+            ) {
+                guard !chunk.isEmpty else { return }
+                let clampedStart = min(max(startTime, 0.0), duration)
+                let clampedEnd = min(max(endTime, clampedStart), duration)
+                resolved.append(
+                    MutableSession(
+                        startTime: clampedStart,
+                        lastActivityTime: lastActivityTime,
+                        endTime: clampedEnd,
+                        waypoints: chunk.flatMap(\.waypoints),
+                        primarySource: primarySource(of: chunk)
+                    )
+                )
+                emittedCount += 1
+            }
+
+            while idx < stops.count {
+                if let runEnd = sustainedRunEndByStart[idx] {
+                    let runStart = idx
+                    if currentStops.isEmpty {
+                        // Leading run (or entire session): dropping it cannot create a pump.
+                        droppedLeading = true
+                    } else if runEnd == stops.count - 1 {
+                        // Trailing run: end the preceding zoomed chunk cleanly before the bounce begins.
+                        let subStart = (emittedCount == 0 && !droppedLeading)
+                            ? session.startTime
+                            : max(0.0, currentStops[0].time - config.leadInSeconds)
+                        let lastStop = currentStops[currentStops.count - 1]
+                        let lastAct = lastStop.lastTime
+                        let tailHold = lastStop.primarySource == .dwell
+                            ? config.dwellIdleZoomOutSeconds
+                            : config.idleZoomOutSeconds
+                        let naturalEnd = min(duration, lastAct + tailHold)
+                        let minSubEnd = max(
+                            subStart + config.minSegmentDurationSeconds,
+                            lastAct + minTrimmedTailSeconds
+                        )
+                        let subEnd = min(naturalEnd, max(minSubEnd, stops[runStart].time))
+                        emitChunk(currentStops, startTime: subStart, lastActivityTime: lastAct, endTime: subEnd)
+                        currentStops.removeAll(keepingCapacity: true)
+                    } else {
+                        // Middle run between `prevStop` and `nextStop`: split to full-frame only
+                        // when the resulting unzoomed gap respects anti-pump.
+                        let prevStop = currentStops[currentStops.count - 1]
+                        let nextStop = stops[runEnd + 1]
+                        let subStart = (emittedCount == 0 && !droppedLeading)
+                            ? session.startTime
+                            : max(0.0, currentStops[0].time - config.leadInSeconds)
+                        let lastAct = prevStop.lastTime
+                        let tailHold = prevStop.primarySource == .dwell
+                            ? config.dwellIdleZoomOutSeconds
+                            : config.idleZoomOutSeconds
+                        let naturalEnd = min(duration, lastAct + tailHold)
+                        let minSubEnd = max(
+                            subStart + config.minSegmentDurationSeconds,
+                            lastAct + minTrimmedTailSeconds
+                        )
+                        let rightStart = max(0.0, nextStop.time - config.leadInSeconds)
+                        let sameArea = isWithinViewport(nextStop.centroid, of: prevStop.centroid, zoom: config.zoomLevel)
+                        let requiredGap = sameArea ? sameAreaMinGap : minGap
+                        let preferredEnd = min(naturalEnd, max(minSubEnd, stops[runStart].time))
+
+                        if rightStart - preferredEnd >= requiredGap - 1e-6 {
+                            emitChunk(currentStops, startTime: subStart, lastActivityTime: lastAct, endTime: preferredEnd)
+                            currentStops.removeAll(keepingCapacity: true)
+                        } else if rightStart - minSubEnd >= requiredGap - 1e-6 {
+                            let trimmedEnd = min(preferredEnd, rightStart - requiredGap - 1e-4)
+                            emitChunk(currentStops, startTime: subStart, lastActivityTime: lastAct, endTime: trimmedEnd)
+                            currentStops.removeAll(keepingCapacity: true)
+                        } else {
+                            // Stretch is too short to zoom out and back in without pumping:
+                            // keep zoom at `lowerZoom` and hold a steady centroid instead of
+                            // panning rapidly between the far points.
+                            let runSlice = stops[runStart...runEnd]
+                            let sumX = runSlice.reduce(0.0) { $0 + $1.centroid.x }
+                            let sumY = runSlice.reduce(0.0) { $0 + $1.centroid.y }
+                            let count = Double(runSlice.count)
+                            let heldCentroid = ZoomFocusPoint(x: sumX / count, y: sumY / count).clampedUnit
+                            let runSource = primarySource(of: Array(runSlice))
+                            let heldWaypoint = FocusWaypoint(
+                                time: stops[runStart].time,
+                                focus: heldCentroid,
+                                source: runSource,
+                                forcedMaxZoom: lowerZoom
+                            )
+                            currentStops.append(
+                                FocalStop(
+                                    time: stops[runStart].time,
+                                    lastTime: stops[runEnd].lastTime,
+                                    sumX: heldCentroid.x,
+                                    sumY: heldCentroid.y,
+                                    count: 1.0,
+                                    primarySource: runSource,
+                                    forcedMaxZoom: lowerZoom,
+                                    waypoints: [heldWaypoint]
+                                )
+                            )
+                        }
+                    }
+                    idx = runEnd + 1
+                } else {
+                    currentStops.append(stops[idx])
+                    idx += 1
+                }
+            }
+
+            if !currentStops.isEmpty {
+                let subStart = (emittedCount == 0 && !droppedLeading)
+                    ? session.startTime
+                    : max(0.0, currentStops[0].time - config.leadInSeconds)
+                let lastAct = max(session.lastActivityTime, currentStops[currentStops.count - 1].lastTime)
+                emitChunk(currentStops, startTime: subStart, lastActivityTime: lastAct, endTime: session.endTime)
+            }
+        }
+
+        return resolved
+    }
 
     private static func bridgePumpingSessions(
         _ sessions: [MutableSession],
@@ -711,6 +952,7 @@ nonisolated enum ZoomPlanner {
     ) -> [MutableSession] {
         guard sessions.count > 1 else { return sessions }
         let minGap = max(0.0, config.antiPumpMinGapSeconds)
+        let sameAreaMinGap = sameAreaAntiPumpGap(for: config)
         let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
 
         var bridged: [MutableSession] = [sessions[0]]
@@ -719,12 +961,13 @@ nonisolated enum ZoomPlanner {
         for next in sessions.dropFirst() {
             var last = bridged[bridged.count - 1]
             let gap = next.startTime - last.endTime
-            if gap >= minGap - 1e-6 {
+            let withinViewport = isWithinViewport(next.firstFocus, of: last.latestFocus, zoom: config.zoomLevel)
+            let effectiveMinGap = withinViewport ? sameAreaMinGap : minGap
+            if gap >= effectiveMinGap - 1e-6 {
                 bridged.append(next)
                 continue
             }
 
-            let withinViewport = isWithinViewport(next.firstFocus, of: last.latestFocus, zoom: config.zoomLevel)
             let mergedDuration = next.endTime - last.startTime
             let withinCap = mergedDuration <= maxDuration
                 || (isExplicitKeepAlive(next.primarySource) && withinViewport)
@@ -738,14 +981,14 @@ nonisolated enum ZoomPlanner {
             } else if gap > 0.02 {
                 // Next focus is outside the current viewport (or exceeds the session cap):
                 // never bridge across the screen. Instead, trim the preceding idle tail when
-                // possible so the unzoomed pause reaches `minGap` cleanly without pumping.
-                let desiredEnd = next.startTime - minGap - 1e-4
+                // possible so the unzoomed pause reaches `effectiveMinGap` cleanly without pumping.
+                let desiredEnd = next.startTime - effectiveMinGap - 1e-4
                 let minAllowedEnd = max(
                     last.startTime + config.minSegmentDurationSeconds,
                     last.lastActivityTime + minTrimmedTailSeconds
                 )
                 if desiredEnd >= minAllowedEnd {
-                    last.endTime = desiredEnd
+                    last.endTime = min(last.endTime, desiredEnd)
                     bridged[bridged.count - 1] = last
                     bridged.append(next)
                 } else {
@@ -774,10 +1017,21 @@ nonisolated enum ZoomPlanner {
         var segments: [ZoomSegment] = []
         segments.reserveCapacity(sessions.count)
 
+        let outroCap = duration - outroZoomOutMarginSeconds
+
         for session in sessions {
             let minStart = segments.last?.endTime ?? 0.0
             let start = min(max(session.startTime, minStart), duration)
-            let end = min(max(session.endTime, start), duration)
+            var end = min(max(session.endTime, start), duration)
+            if end > outroCap {
+                // Trim excess trailing idle hold near EOF so the camera finishes zooming out
+                // cleanly to full frame before the recording ends.
+                let minAllowedEnd = max(
+                    start + config.minSegmentDurationSeconds,
+                    session.lastActivityTime + minTrimmedTailSeconds
+                )
+                end = min(end, max(minAllowedEnd, outroCap))
+            }
             guard (end - start) >= config.minSegmentDurationSeconds else {
                 continue
             }
@@ -814,12 +1068,11 @@ nonisolated enum ZoomPlanner {
         return segments
     }
 
-    private static func computeAdaptiveZoom(
+    private static func computeRawAdaptiveZoom(
         waypoints: [FocusWaypoint],
         config: ZoomPlannerConfig
     ) -> Double {
         let upperZoom = max(1.0, config.zoomLevel)
-        let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), upperZoom)
         guard waypoints.count > 1 else { return upperZoom }
 
         var minX = Double.infinity
@@ -837,10 +1090,55 @@ nonisolated enum ZoomPlanner {
 
         let maxSpan = max(maxX - minX, maxY - minY)
         let requiredViewport = maxSpan + 2.0 * max(0.0, config.adaptiveZoomMargin)
-        let rawZoom = requiredViewport > 1e-6 ? (1.0 / requiredViewport) : upperZoom
+        return requiredViewport > 1e-6 ? (1.0 / requiredViewport) : upperZoom
+    }
+
+    private static func computeAdaptiveZoom(
+        waypoints: [FocusWaypoint],
+        config: ZoomPlannerConfig
+    ) -> Double {
+        let upperZoom = max(1.0, config.zoomLevel)
+        let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), upperZoom)
+        let rawZoom = computeRawAdaptiveZoom(waypoints: waypoints, config: config)
         let clamped = min(max(rawZoom, lowerZoom), upperZoom)
         let rounded = (clamped * 100.0).rounded() / 100.0
         return min(max(rounded, lowerZoom), upperZoom)
+    }
+
+    private static func collapseFocalStops(
+        waypoints: [FocusWaypoint],
+        threshold: Double
+    ) -> [FocalStop] {
+        var stops: [FocalStop] = []
+        for wp in waypoints {
+            let pt = wp.focus.clampedUnit
+            if var last = stops.last, last.centroid.distance(to: pt) < threshold {
+                last.lastTime = max(last.lastTime, wp.time)
+                last.sumX += pt.x
+                last.sumY += pt.y
+                last.count += 1.0
+                last.primarySource = preferredSource(last.primarySource, wp.source)
+                if let forced = wp.forcedMaxZoom {
+                    last.forcedMaxZoom = last.forcedMaxZoom.map { min($0, forced) } ?? forced
+                }
+                last.waypoints.append(wp)
+                stops[stops.count - 1] = last
+            } else {
+                stops.append(
+                    FocalStop(
+                        time: wp.time,
+                        lastTime: wp.time,
+                        sumX: pt.x,
+                        sumY: pt.y,
+                        count: 1.0,
+                        primarySource: wp.source,
+                        forcedMaxZoom: wp.forcedMaxZoom,
+                        waypoints: [wp]
+                    )
+                )
+            }
+        }
+        return stops
     }
 
     private static func buildAdaptiveKeyframes(
@@ -857,33 +1155,12 @@ nonisolated enum ZoomPlanner {
         }
 
         // Collapse consecutive waypoints on the same spot into averaged focal stops.
-        struct FocalStop {
-            var time: Double
-            var sumX: Double
-            var sumY: Double
-            var count: Double
-
-            var centroid: ZoomFocusPoint {
-                ZoomFocusPoint(x: sumX / count, y: sumY / count).clampedUnit
-            }
-        }
-
-        var stops: [FocalStop] = []
-        for wp in waypoints {
-            let pt = wp.focus.clampedUnit
-            if var last = stops.last, last.centroid.distance(to: pt) < config.keyframePanThreshold {
-                last.sumX += pt.x
-                last.sumY += pt.y
-                last.count += 1.0
-                stops[stops.count - 1] = last
-            } else {
-                stops.append(FocalStop(time: wp.time, sumX: pt.x, sumY: pt.y, count: 1.0))
-            }
-        }
+        let stops = collapseFocalStops(waypoints: waypoints, threshold: config.keyframePanThreshold)
 
         if stops.count <= 1 {
-            let single = (stops.first?.centroid ?? .center).clamped(forZoomLevel: upperZoom)
-            return (upperZoom, single, [])
+            let singleZoom = stops.first?.forcedMaxZoom.map { min(upperZoom, max(lowerZoom, $0)) } ?? upperZoom
+            let single = (stops.first?.centroid ?? .center).clamped(forZoomLevel: singleZoom)
+            return (singleZoom, single, [])
         }
 
         // Compute per-keyframe adaptive zoom over a sliding ±adaptiveZoomWindowSeconds window.
@@ -892,7 +1169,8 @@ nonisolated enum ZoomPlanner {
         localZooms.reserveCapacity(stops.count)
         for stop in stops {
             let windowWaypoints = waypoints.filter { abs($0.time - stop.time) <= windowHalf }
-            let localZoom = computeAdaptiveZoom(waypoints: windowWaypoints, config: config)
+            let computed = computeAdaptiveZoom(waypoints: windowWaypoints, config: config)
+            let localZoom = stop.forcedMaxZoom.map { min(computed, max(lowerZoom, $0)) } ?? computed
             localZooms.append(localZoom)
         }
 
