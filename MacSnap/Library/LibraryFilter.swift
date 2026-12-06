@@ -1,16 +1,18 @@
 import Foundation
 
-/// Sidebar filter scopes for narrowing captures by date or detected kind.
-nonisolated enum LibraryFilter: String, CaseIterable, Identifiable, Hashable, Sendable {
+/// Sidebar filter scopes for narrowing captures by date, detected kind, or Finder tag.
+nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
     case all
     case today
     case thisWeek
     case withText
     case qrAndBarcodes
     case pinned
+    case tag(String)
 
     static let dateFilters: [LibraryFilter] = [.all, .today, .thisWeek]
     static let kindFilters: [LibraryFilter] = [.withText, .qrAndBarcodes, .pinned]
+    static let builtInFilters: [LibraryFilter] = dateFilters + kindFilters
 
     var id: Self { self }
 
@@ -22,6 +24,7 @@ nonisolated enum LibraryFilter: String, CaseIterable, Identifiable, Hashable, Se
         case .withText: "With Text"
         case .qrAndBarcodes: "QR & Barcodes"
         case .pinned: "Pinned"
+        case let .tag(name): name
         }
     }
 
@@ -33,6 +36,7 @@ nonisolated enum LibraryFilter: String, CaseIterable, Identifiable, Hashable, Se
         case .withText: "text.viewfinder"
         case .qrAndBarcodes: "qrcode"
         case .pinned: "pin"
+        case .tag: "tag"
         }
     }
 
@@ -44,6 +48,7 @@ nonisolated enum LibraryFilter: String, CaseIterable, Identifiable, Hashable, Se
         case .withText: "No Captures With Text"
         case .qrAndBarcodes: "No QR Codes or Barcodes"
         case .pinned: "No Pinned Captures"
+        case let .tag(name): "No Captures Tagged “\(name)”"
         }
     }
 
@@ -55,6 +60,7 @@ nonisolated enum LibraryFilter: String, CaseIterable, Identifiable, Hashable, Se
         case .withText: "Use Grab Text to capture images with searchable text."
         case .qrAndBarcodes: "Captures containing QR codes or barcodes will appear here."
         case .pinned: "Pin any capture to keep it floating on screen."
+        case .tag: "Add this Finder tag from the context menu or Finder to see captures here."
         }
     }
 
@@ -77,6 +83,8 @@ nonisolated enum LibraryFilter: String, CaseIterable, Identifiable, Hashable, Se
             item.hasBarcode
         case .pinned:
             pinnedURLs.contains(item.standardizedURL)
+        case let .tag(name):
+            item.tags.contains(name)
         }
     }
 

@@ -9,8 +9,10 @@ struct LibraryView: View {
     @State private var store = LibraryStore()
     @State private var quickLookURL: URL?
     @State private var hasScreenPermission = ScreenPermission.isGranted
+    @Environment(\.undoManager) private var undoManager
     @AppStorage(LibraryLayout.layoutModeStorageKey) private var layoutMode = LibraryLayoutMode.grid
     @AppStorage(LibraryLayout.thumbnailSizeStorageKey) private var thumbnailSize = LibraryLayout.defaultThumbnailSize
+    @AppStorage(LibraryLayout.sortOrderStorageKey) private var sortOrder = LibrarySortOrder.dateNewest
 
     init(pinStore: PinStore = .shared, saveFolder: SaveFolderStore = .shared) {
         self.pinStore = pinStore
@@ -22,6 +24,7 @@ struct LibraryView: View {
             LibrarySidebarView(
                 selectedFilter: $store.selectedFilter,
                 countsByFilter: store.countsByFilter,
+                tagCounts: store.tagCounts,
                 saveFolderDisplayPath: saveFolder.displayPath,
                 onRevealSaveFolder: store.revealSaveFolder
             )
@@ -34,8 +37,22 @@ struct LibraryView: View {
                 quickLookURL: $quickLookURL
             )
             .navigationTitle(store.selectedFilter.title)
-            .navigationSubtitle(Text("^[\(store.filteredItems.count) item](inflect: true)"))
+            .navigationSubtitle(subtitleText)
             .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        Picker("Sort By", selection: $sortOrder) {
+                            ForEach(LibrarySortOrder.allCases) { order in
+                                Text(order.title).tag(order)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Label("Sort", systemImage: "arrow.up.arrow.down")
+                    }
+                    .help("Sort captures (\(sortOrder.title))")
+                }
+
                 ToolbarItem(placement: .automatic) {
                     Picker("View Mode", selection: $layoutMode) {
                         ForEach(LibraryLayoutMode.allCases) { mode in
@@ -82,6 +99,9 @@ struct LibraryView: View {
         .task {
             await observeAppActivation()
         }
+        .onChange(of: sortOrder, initial: true) { _, newOrder in
+            store.sortOrder = newOrder
+        }
         .onChange(of: pinStore.pinnedURLs, initial: true) { _, newURLs in
             store.updatePinnedURLs(newURLs)
         }
@@ -89,8 +109,8 @@ struct LibraryView: View {
             Task { await store.reload(force: true) }
         }
         .onChange(of: quickLookURL) { _, newURL in
-            if let newURL, store.selectedItemID != newURL {
-                store.selectedItemID = newURL
+            if let newURL, store.primarySelectedItemID != newURL {
+                store.selectOnly(id: newURL)
             }
         }
         .onChange(of: store.filteredURLs) { _, urls in
@@ -100,7 +120,35 @@ struct LibraryView: View {
         }
         .onDisappear {
             store.cancelBackgroundWork()
+            store.clearUndoHistory(undoManager: undoManager)
         }
+        .alert("Couldn’t Complete Action", isPresented: $store.isErrorPresented) {
+            Button("OK", role: .cancel) {
+                store.dismissError()
+            }
+        } message: {
+            Text(store.activeErrorMessage ?? "")
+        }
+        .alert("New Tag", isPresented: $store.isAddingCustomTag) {
+            TextField("Tag Name", text: $store.customTagDraft)
+            Button("Add") {
+                store.commitCustomTag()
+            }
+            Button("Cancel", role: .cancel) {
+                store.cancelCustomTag()
+            }
+        } message: {
+            Text("Enter a Finder tag name to apply to the selected capture.")
+        }
+    }
+
+    private var subtitleText: Text {
+        let total = store.filteredItems.count
+        let selected = store.selectedItemIDs.count
+        if selected > 1 {
+            return Text("^[\(total) item](inflect: true) · \(selected) selected")
+        }
+        return Text("^[\(total) item](inflect: true)")
     }
 
     private var clampedThumbnailSize: Double {

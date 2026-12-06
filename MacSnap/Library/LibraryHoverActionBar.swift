@@ -6,6 +6,7 @@ struct LibraryHoverActionBar: View {
     let onCopy: () -> Void
     let onPin: () -> Void
     let onReveal: () -> Void
+    let onTrash: () -> Void
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
@@ -48,6 +49,11 @@ struct LibraryHoverActionBar: View {
 
             Button("Reveal in Finder", systemImage: "folder", action: onReveal)
                 .help("Reveal in Finder")
+                .frame(width: 26, height: 26)
+                .contentShape(.circle)
+
+            Button("Move to Trash", systemImage: "trash", role: .destructive, action: onTrash)
+                .help("Move to Trash")
                 .frame(width: 26, height: 26)
                 .contentShape(.circle)
         }

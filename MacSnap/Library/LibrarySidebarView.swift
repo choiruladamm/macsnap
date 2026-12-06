@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// Floating macOS sidebar listing date and kind filters with live capture counts and a save-folder footer.
+/// Floating macOS sidebar listing date, kind, and Finder tag filters with live capture counts and a save-folder footer.
 struct LibrarySidebarView: View {
     @Binding var selectedFilter: LibraryFilter
     let countsByFilter: [LibraryFilter: Int]
+    let tagCounts: [LibraryTagCount]
     let saveFolderDisplayPath: String
     let onRevealSaveFolder: () -> Void
 
@@ -20,6 +21,25 @@ struct LibrarySidebarView: View {
                     Label(filter.title, systemImage: filter.systemImage)
                         .badge(Text(count(for: filter), format: .number))
                         .tag(filter)
+                }
+            }
+
+            if !tagCounts.isEmpty {
+                Section("Tags") {
+                    ForEach(tagCounts) { tagCount in
+                        Label {
+                            Text(tagCount.name)
+                        } icon: {
+                            if let color = FinderTag.color(for: tagCount.name) {
+                                Image(systemName: "circle.fill")
+                                    .foregroundStyle(color)
+                            } else {
+                                Image(systemName: "tag")
+                            }
+                        }
+                        .badge(Text(tagCount.count, format: .number))
+                        .tag(LibraryFilter.tag(tagCount.name))
+                    }
                 }
             }
         }

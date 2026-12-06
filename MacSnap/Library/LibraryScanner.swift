@@ -5,7 +5,13 @@ import ImageIO
 enum LibraryScanner {
     @concurrent
     static func scan(folder: URL, limit: Int? = nil) async -> [CaptureItem] {
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey, .isRegularFileKey]
+        let keys: [URLResourceKey] = [
+            .contentModificationDateKey,
+            .creationDateKey,
+            .isRegularFileKey,
+            .fileSizeKey,
+            .tagNamesKey,
+        ]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: folder,
             includingPropertiesForKeys: keys,
@@ -16,7 +22,7 @@ enum LibraryScanner {
 
         // Index sidecar `.txt` files from the same directory listing to avoid probing missing sidecars.
         var sidecarsByName: [String: URL] = [:]
-        var pngEntries: [(url: URL, fileName: String, modificationDate: Date)] = []
+        var pngEntries: [(url: URL, fileName: String, modificationDate: Date, fileSize: Int64, tags: [String])] = []
 
         for file in files {
             if Task.isCancelled { return [] }
@@ -25,7 +31,17 @@ enum LibraryScanner {
                 let values = try? file.resourceValues(forKeys: Set(keys))
                 guard values?.isRegularFile != false else { continue }
                 let modificationDate = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
-                pngEntries.append((url: file, fileName: file.lastPathComponent, modificationDate: modificationDate))
+                let fileSize = Int64(values?.fileSize ?? 0)
+                let tags = values?.tagNames ?? []
+                pngEntries.append(
+                    (
+                        url: file,
+                        fileName: file.lastPathComponent,
+                        modificationDate: modificationDate,
+                        fileSize: fileSize,
+                        tags: tags
+                    )
+                )
             } else if ext == "txt" {
                 sidecarsByName[file.lastPathComponent.lowercased()] = file
             }
@@ -39,7 +55,7 @@ enum LibraryScanner {
             }
         }
 
-        let targetEntries: ArraySlice<(url: URL, fileName: String, modificationDate: Date)> = if let limit {
+        let targetEntries: ArraySlice<(url: URL, fileName: String, modificationDate: Date, fileSize: Int64, tags: [String])> = if let limit {
             pngEntries.prefix(max(0, limit))
         } else {
             pngEntries[...]
@@ -65,11 +81,13 @@ enum LibraryScanner {
                     url: entry.url,
                     fileName: entry.fileName,
                     modificationDate: entry.modificationDate,
+                    fileSize: entry.fileSize,
                     pixelWidth: metadata.width,
                     pixelHeight: metadata.height,
                     ocrText: ocrText,
                     hasOCRSidecar: sidecarURL != nil,
-                    windowName: metadata.windowName
+                    windowName: metadata.windowName,
+                    tags: entry.tags
                 )
             )
         }

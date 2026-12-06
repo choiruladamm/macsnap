@@ -26,6 +26,7 @@ enum LibraryLayout {
 
     static let thumbnailSizeStorageKey = "libraryThumbnailSize"
     static let layoutModeStorageKey = "libraryLayoutMode"
+    static let sortOrderStorageKey = "librarySortOrder"
 
     nonisolated static func columnCount(forWidth width: Double, minColumnWidth: Double) -> Int {
         guard width > 0 else { return 1 }
