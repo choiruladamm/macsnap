@@ -97,7 +97,7 @@ struct RecordingSettingsView: View {
                 }
 
                 Toggle(isOn: $showRecordingControls) {
-                    Text("Show recording controls")
+                    Text("Show recording HUD")
                     Text("Floating timer with pause, restart, discard, and stop. Never appears in the video.")
                 }
 

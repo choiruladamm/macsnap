@@ -58,7 +58,7 @@ struct RecordingToolbarMicMenuContent: View {
                     onSelectDevice(nil)
                     return
                 }
-                onSelectDevice(picked.isDefault ? nil : picked.id)
+                onSelectDevice(picked.id)
             }
         )
     }

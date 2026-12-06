@@ -17,7 +17,7 @@ struct ShortcutsSettingsView: View {
                 KeyboardShortcuts.Recorder("Record Window", name: .recordWindow)
                 KeyboardShortcuts.Recorder("Record Screen", name: .recordScreen)
                 KeyboardShortcuts.Recorder("Stop Recording", name: .stopRecording)
-                KeyboardShortcuts.Recorder("Show/Hide Recording Controls", name: .toggleRecordingControls)
+                KeyboardShortcuts.Recorder("Show/Hide Recording HUD", name: .toggleRecordingControls)
             }
 
             Section("Text") {

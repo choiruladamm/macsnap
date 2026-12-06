@@ -10588,7 +10588,7 @@ private func testToolbarMenuStateIssue80(screenshotDir: URL?) throws {
         if let defaultItem = usbNonSeparators.first(where: { $0.title == "MacBook Pro Microphone (Default)" }) {
             triggerMenuItem(defaultItem)
         }
-        check(resetToDefault == .some(nil), "#80: selecting the default mic stores nil to follow macOS default")
+        check(resetToDefault == .some("built-in"), "#80: explicitly picking the current default mic pins its device ID")
 
         let emptyMenu = NSHostingMenu(rootView: RecordingToolbarMicMenuContent(
             availability: .available,
