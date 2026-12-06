@@ -8,8 +8,8 @@ import AppKit
 /// and reliable keyboard / `⌘`-shortcut routing without affecting non-activating background panels.
 @MainActor
 enum WindowActivation {
-    nonisolated static let libraryWindowID = "library"
-    nonisolated static let recordingEditorWindowID = "recording-editor"
+    nonisolated static let libraryWindowID = LibraryWindow.id
+    nonisolated static let recordingEditorWindowID = RecordingEditorWindow.id
     nonisolated static let settingsWindowID = "com_apple_SwiftUI_Settings_window"
     private nonisolated static let alternateSettingsWindowID = "com.apple.SwiftUI.Settings"
     private nonisolated static let defaultStandardWindowIDs: Set<String> = [

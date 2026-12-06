@@ -1,3 +1,3 @@
 enum LibraryWindow {
-    static let id = "library"
+    nonisolated static let id = "library"
 }
