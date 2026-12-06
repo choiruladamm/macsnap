@@ -87,12 +87,10 @@ struct LibraryView: View {
                         .frame(width: 84)
                     }
                     .padding(.horizontal, 6)
-                    .help("Adjust thumbnail size")
-                    // Keep the toolbar slot's width in list mode so the View Mode picker doesn't shift under the cursor.
-                    .opacity(layoutMode == .grid ? 1 : 0)
+                    .help(layoutMode == .grid ? "Adjust thumbnail size" : "Thumbnail size applies to Grid view")
+                    // Dimmed rather than removed in list mode, so the View Mode picker doesn't shift under the cursor
+                    // and the toolbar doesn't show an empty capsule.
                     .disabled(layoutMode != .grid)
-                    .allowsHitTesting(layoutMode == .grid)
-                    .accessibilityHidden(layoutMode != .grid)
                 }
             }
         }
