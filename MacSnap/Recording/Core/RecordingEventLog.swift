@@ -29,8 +29,9 @@ nonisolated enum RecordingEventLogError: LocalizedError, Equatable, Sendable {
 ///   the recorded window moves or resizes.
 /// - **Privacy guarantee**: Keyboard timing events (`InputEvent.keyDown(t:)`) store **only** the
 ///   video-timeline timestamp `t`. When the user explicitly enables "Show keyboard shortcuts in
-///   recordings", `shortcutEvents` stores display-only glyphs for modifier combos (`⌘`/`⌥`/`⌃`) and
-///   special keys; plain typing, raw key codes, and Secure Event Input are never captured or persisted.
+///   recordings", `shortcutEvents` stores display-only glyphs for `⌘`/`⌃` combos, navigation/F-keys,
+///   and modified Delete keys; plain typing, `⌥`-only character keys, bare Delete, raw key codes,
+///   and Secure Event Input are never captured or persisted.
 nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
     static let currentSchemaVersion = 1
 

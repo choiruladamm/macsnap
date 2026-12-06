@@ -9290,11 +9290,33 @@ private func testIssue49ReviewExtras() async throws {
         coordinator.handleMicrophoneLevelSample(0.0, at: 15.5)
         check(coordinator.areControlsHidden && showHUDCount == 2, "#49 review: ongoing mic warning does not re-open hidden HUD")
 
-        // Clear mic warning (1s sustained audio), keep HUD hidden, then trigger a NEW disk warning (< 2 GB) -> HUD must show again!
+        // Clear mic warning (1s sustained audio), keep HUD hidden.
         coordinator.handleMicrophoneLevelSample(0.4, at: 16.0)
         coordinator.handleMicrophoneLevelSample(0.4, at: 17.0)
         check(!coordinator.showsMicrophoneWarning, "#49 review: mic warning cleared after 1s audio")
         check(coordinator.areControlsHidden, "#49 review: clearing warning keeps HUD hidden")
+
+        // Same silence warning coming back after speech MUST NOT undo the user's HUD hide!
+        coordinator.handleMicrophoneLevelSample(0.0, at: 18.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 23.0)
+        check(coordinator.showsMicrophoneWarning, "#49 review: silence warning returned after 5s quiet")
+        check(coordinator.areControlsHidden && showHUDCount == 2, "#49 review: recurring silence warning does not re-show hidden HUD")
+
+        // Pause & resume resets silence detector; going quiet again MUST STILL NOT undo the user's HUD hide!
+        await coordinator.pause()
+        await coordinator.resume()
+        coordinator.handleMicrophoneLevelSample(0.0, at: 30.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 35.0)
+        check(coordinator.showsMicrophoneWarning, "#49 review: silence warning returned after pause/resume")
+        check(coordinator.areControlsHidden && showHUDCount == 2, "#49 review: silence warning after pause/resume does not re-show hidden HUD")
+
+        // A genuinely NEW warning kind (disconnect) DOES re-show the hidden HUD even while silence was already dismissed!
+        coordinator.handleMicrophoneDeviceListChanged(disconnectedDeviceID: "mic-1")
+        check(!coordinator.areControlsHidden && showHUDCount == 3, "#49 review: new warning kind (disconnect) re-shows hidden HUD")
+
+        // Hide again (dismissing disconnect too), then a NEW warning kind (low disk < 2 GB) re-shows the HUD!
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden && hideHUDCount == 3, "#49 review: HUD hidden after disconnect warning")
 
         freeBytes.withLock { $0 = 1_200_000_000 } // < 2 GB low disk warning
         let deadline = ContinuousClock.now + .seconds(2)
@@ -9302,8 +9324,19 @@ private func testIssue49ReviewExtras() async throws {
             try await Task.sleep(for: .milliseconds(25))
         }
         check(coordinator.diskSpaceStatus.showsWarning, "#49 review: low disk warning became active")
-        check(!coordinator.areControlsHidden && showHUDCount == 3, "#49 review: hidden HUD re-shown on new disk warning")
+        check(!coordinator.areControlsHidden && showHUDCount == 4, "#49 review: hidden HUD re-shown on new disk warning")
 
+        await coordinator.stop()
+
+        // Next take resets dismissed warning kinds so silence can surface once on a fresh take.
+        freeBytes.withLock { $0 = 10_000_000_000 }
+        await coordinator.start(.screen)
+        check(showHUDCount == 5, "#49 review: fresh take shows HUD")
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden, "#49 review: fresh take HUD hidden")
+        coordinator.handleMicrophoneLevelSample(0.0, at: 50.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 55.0)
+        check(!coordinator.areControlsHidden && showHUDCount == 6, "#49 review: dismissed warning kinds reset between takes")
         await coordinator.stop()
     }
 }
@@ -9315,16 +9348,22 @@ private func testShortcutOverlayIssue51(screenshotDir: URL?) async throws {
     check(AppPreferences.defaultRecordingShowKeyboardShortcuts == false, "#51: shortcut overlay defaults to off")
     check(RecordingToolbarState().showKeyboardShortcuts == false, "#51: toolbar state defaults shortcut overlay to off")
 
-    // 2. Privacy filter: plain typing never stored (including Shift + letter/digit/symbol/Space), combos & special keys stored as glyphs.
+    // 2. Privacy filter: plain typing, Option-only characters, and bare Delete are never stored;
+    //    ⌘/⌃ combos, navigation/F-keys, and modified Delete are stored as display glyphs.
     do {
         let usMap: [UInt16: String] = [
             UInt16(kVK_ANSI_A): "a",
             UInt16(kVK_ANSI_C): "c",
+            UInt16(kVK_ANSI_E): "e",
+            UInt16(kVK_ANSI_G): "g",
             UInt16(kVK_ANSI_I): "i",
+            UInt16(kVK_ANSI_K): "k",
+            UInt16(kVK_ANSI_L): "l",
             UInt16(kVK_ANSI_S): "s",
             UInt16(kVK_ANSI_T): "t",
             UInt16(kVK_ANSI_V): "v",
             UInt16(kVK_ANSI_Z): "z",
+            UInt16(kVK_ANSI_2): "2",
             UInt16(kVK_ANSI_4): "4",
             UInt16(kVK_ANSI_Slash): "/",
         ]
@@ -9339,24 +9378,44 @@ private func testShortcutOverlayIssue51(screenshotDir: URL?) async throws {
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_Slash), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift + symbol ('?') is never stored")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Space), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: plain Space is never stored")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Space), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift + Space is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Space), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Option + Space (NBSP) is never stored")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Command), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: bare Command key is never stored")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_CapsLock), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Caps Lock is never stored")
 
-        // Modifier combos stored as display glyphs in Apple HIG order (⌃⌥⇧⌘).
+        // Option-only character combos (with or without Shift) type characters on many layouts -> MUST return nil!
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_S), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Option+S (Polish ś) is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_L), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: German Option+L (@) is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_A), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Polish Option+A (ą) is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_E), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: US Option+E (accent dead key) is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_G), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: US Option+G (©) is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_2), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: US Option+2 (™) is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_A), modifiers: [.option, .shift], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Option+Shift+A is never stored")
+
+        // Bare Delete / Forward Delete (and Shift-only Delete) are never recorded.
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Delete), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: bare Backspace/Delete is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ForwardDelete), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: bare Forward Delete is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Delete), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift+Delete is never stored")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ForwardDelete), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == nil, "#51: Shift+Forward Delete is never stored")
+
+        // Modifier combos with ⌘ or ⌃ (with or without ⌥/⇧) stored as display glyphs in Apple HIG order (⌃⌥⇧⌘).
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_C), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌘C", "#51: Command+C -> ⌘C")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_4), modifiers: [.shift, .command], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⇧⌘4", "#51: Shift+Command+4 -> ⇧⌘4")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_C), modifiers: [.option, .command], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥⌘C", "#51: Command+Option+C -> ⌥⌘C")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_K), modifiers: [.control, .option], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌃⌥K", "#51: Control+Option+K -> ⌃⌥K")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_I), modifiers: [.option, .command], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥⌘I", "#51: Option+Command+I -> ⌥⌘I")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_T), modifiers: [.control, .option, .shift, .command], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌃⌥⇧⌘T", "#51: all modifiers follow ⌃⌥⇧⌘ order")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Space), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌘Space", "#51: Command+Space -> ⌘Space")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_A), modifiers: .control, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌃A", "#51: Control+A -> ⌃A")
-        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ANSI_S), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥S", "#51: Option+S -> ⌥S")
 
-        // Special keys (with or without modifiers).
+        // Special keys (bare Return/Esc/Tab/arrows/F-keys, Option+arrows, Option/Command+Delete).
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Return), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == "↩", "#51: Return -> ↩")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Escape), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⎋", "#51: Escape -> ⎋")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Tab), modifiers: .shift, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⇧⇥", "#51: Shift+Tab -> ⇧⇥")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Delete), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥⌫", "#51: Option+Delete -> ⌥⌫")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_ForwardDelete), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥⌦", "#51: Option+Forward Delete -> ⌥⌦")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_Delete), modifiers: .command, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌘⌫", "#51: Command+Delete -> ⌘⌫")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_LeftArrow), modifiers: .option, isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥←", "#51: Option+Left -> ⌥←")
+        check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_LeftArrow), modifiers: [.option, .shift], isSecureInputEnabled: false, keyCapResolver: usResolver) == "⌥⇧←", "#51: Option+Shift+Left -> ⌥⇧←")
         check(RecordingShortcutFormatter.format(keyCode: UInt16(kVK_F5), modifiers: [], isSecureInputEnabled: false, keyCapResolver: usResolver) == "F5", "#51: F5 -> F5")
 
         // Auto-repeat suppressed.
@@ -9766,6 +9825,29 @@ private func testShortcutOverlayIssue51(screenshotDir: URL?) async throws {
         check(pillPixelsHidden == 0, "#51: showKeyboardShortcuts == false hides pill completely")
         check(maxChannelDiff == 0, "#51: shortcut pill in output space is byte-identical at 1.0x and 2.2x auto-zoom (maxDiff=\(maxChannelDiff))")
 
+        // Verify WCAG AAA (>= 7:1) contrast of white text over the frosted pill composited onto pure white.
+        let pureWhiteSource = CIImage(color: CIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+            .cropped(to: CGRect(origin: .zero, size: sourceSize))
+        let pillOverWhite = renderer.renderFrame(sourceImage: pureWhiteSource, at: 1.6, plan: unzoomedPlan)
+        let whiteBytes = renderBytes(pillOverWhite)
+        // Find the darkest non-glyph pill fill pixel inside the bottom-center pill region and compute WCAG contrast vs white text.
+        func sRGBToLinear(_ byte: UInt8) -> Double {
+            let v = Double(byte) / 255.0
+            return v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        var pillFillLuminances: [Double] = []
+        for idx in stride(from: 0, to: whiteBytes.count, by: 4) where whiteBytes[idx] < 120 {
+            let l = 0.2126 * sRGBToLinear(whiteBytes[idx])
+                + 0.7152 * sRGBToLinear(whiteBytes[idx + 1])
+                + 0.0722 * sRGBToLinear(whiteBytes[idx + 2])
+            pillFillLuminances.append(l)
+        }
+        pillFillLuminances.sort()
+        let medianFillL = pillFillLuminances.isEmpty ? 1.0 : pillFillLuminances[pillFillLuminances.count / 2]
+        let textL = 0.956 // ~0.98 white glyph luminance
+        let contrastRatio = (textL + 0.05) / (medianFillL + 0.05)
+        check(pillFillLuminances.count > 1000 && contrastRatio >= 7.0, "#51: frosted pill achieves >= 7:1 contrast over pure white (ratio=\(contrastRatio), samples=\(pillFillLuminances.count))")
+
         // Editor model toggle + Undo/Redo + persistence.
         let tempURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue51-editor-\(UUID().uuidString).mp4")
         let undoManager = UndoManager()
@@ -10053,7 +10135,7 @@ private func saveShortcutOverlayScreenshots(to dir: URL) throws {
 
         try renderOffscreenView(
             settingsSection,
-            size: CGSize(width: SettingsLayout.windowWidth, height: 370),
+            size: CGSize(width: SettingsLayout.windowWidth, height: 390),
             appearance: entry.appearance,
             to: dir.appending(path: "settings-shortcuts-\(entry.suffix).png")
         )

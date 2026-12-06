@@ -59,7 +59,7 @@ struct RecordingCursorAndEventsSettingsSection: View {
 
             Toggle(isOn: $showKeyboardShortcuts) {
                 Text("Show keyboard shortcuts in recordings")
-                Text("Shows modifier shortcuts (⌘, ⌥, ⌃) and special keys as an overlay in exports. Plain typing and password fields are never recorded.")
+                Text("Shows ⌘/⌃ shortcuts and navigation keys in exports. Plain typing, Option characters, bare Delete, and password fields are never recorded.")
                 if showKeyboardShortcuts && !hasInputMonitoring {
                     Text("Requires Input Monitoring permission above.")
                 }

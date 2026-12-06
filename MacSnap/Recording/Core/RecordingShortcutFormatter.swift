@@ -5,10 +5,13 @@ import Foundation
 ///
 /// Privacy guarantees:
 /// - Returns `nil` whenever macOS Secure Event Input is active (`IsSecureEventInputEnabled()`).
-/// - Never records plain typing (letters, digits, symbols, or Space with no modifiers or with Shift only).
-/// - Records only modifier combos containing at least one of `⌘`, `⌥`, `⌃` plus a key,
-///   or standalone/modified special keys (Return, Esc, Tab, arrows, Delete, F-keys, etc.).
-/// - Emits display glyphs (`"⌘C"`, `"⇧⌘4"`, `"↩"`), never raw key codes.
+/// - Never records plain typing (letters, digits, symbols, or Space without `⌘`/`⌃`, including `⇧`-only and `⌥`-only combos).
+/// - Character keys (letters, digits, symbols, Space) require `⌘` or `⌃` (with or without `⌥`/`⇧`), so Option-typed
+///   characters on international/US layouts (`@`, `ą`, `©`, `™`, dead keys, NBSP) are never captured.
+/// - Delete keys (`⌫`, `⌦`) require a modifier (`⌘`, `⌥`, or `⌃`); bare `⌫`/`⌦` is never recorded.
+/// - Navigation/action special keys (Return, Esc, Tab, arrows, Home/End/PageUp/PageDown, F-keys) are recorded
+///   with or without modifiers.
+/// - Emits display glyphs (`"⌘C"`, `"⇧⌘4"`, `"⌥←"`, `"⌥⌫"`), never raw key codes.
 nonisolated enum RecordingShortcutFormatter {
     private static let modifierOnlyKeyCodes: Set<UInt16> = [
         UInt16(kVK_Command),
@@ -23,13 +26,17 @@ nonisolated enum RecordingShortcutFormatter {
         UInt16(kVK_Function),
     ]
 
+    /// Delete keys are recorded only when modified (`⌘`/`⌥`/`⌃`), never bare while typing.
+    private static let modifiedOnlySpecialKeyGlyphs: [UInt16: String] = [
+        UInt16(kVK_Delete): "⌫",
+        UInt16(kVK_ForwardDelete): "⌦",
+    ]
+
     private static let specialKeyGlyphs: [UInt16: String] = [
         UInt16(kVK_Return): "↩",
         UInt16(kVK_ANSI_KeypadEnter): "⌤",
         UInt16(kVK_Escape): "⎋",
         UInt16(kVK_Tab): "⇥",
-        UInt16(kVK_Delete): "⌫",
-        UInt16(kVK_ForwardDelete): "⌦",
         UInt16(kVK_LeftArrow): "←",
         UInt16(kVK_RightArrow): "→",
         UInt16(kVK_DownArrow): "↓",
@@ -77,12 +84,17 @@ nonisolated enum RecordingShortcutFormatter {
         guard !isSecureInputEnabled, !isAutoRepeat else { return nil }
         guard !modifierOnlyKeyCodes.contains(keyCode) else { return nil }
 
+        if let deleteGlyph = modifiedOnlySpecialKeyGlyphs[keyCode] {
+            guard modifiers.hasNonShiftModifier else { return nil }
+            return modifiers.displayPrefix + deleteGlyph
+        }
+
         if let specialGlyph = specialKeyGlyphs[keyCode] {
             return modifiers.displayPrefix + specialGlyph
         }
 
-        // Plain typing (letters, digits, symbols, Space — with or without Shift only) is never recorded.
-        guard modifiers.hasShortcutModifier else { return nil }
+        // Character keys (letters, digits, symbols, Space) require ⌘ or ⌃ — never bare, ⇧-only, or ⌥-only.
+        guard modifiers.hasCommandOrControl else { return nil }
 
         if keyCode == UInt16(kVK_Space) {
             return modifiers.displayPrefix + "Space"

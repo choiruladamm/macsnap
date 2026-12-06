@@ -170,9 +170,9 @@ struct RecordingToolbarView: View {
                     }
                     .accessibilityLabel("Show keyboard shortcuts in recordings")
                     .accessibilityValue(state.showKeyboardShortcuts ? "On" : "Off")
-                    .accessibilityHint("Records modifier shortcuts and special keys only. Plain typing and password fields are never recorded.")
+                    .accessibilityHint("Records Command or Control shortcuts and navigation keys only. Plain typing, Option characters, bare Delete, and password fields are never recorded.")
 
-                    Text("Modifier shortcuts & special keys only — never plain typing.")
+                    Text("⌘/⌃ shortcuts & navigation keys only — never plain typing or Option characters.")
                 }
             } label: {
                 HStack(spacing: 4) {

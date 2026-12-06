@@ -8,8 +8,9 @@ import Foundation
 /// Privacy: key-down monitoring is strictly optional (only enabled if Input Monitoring
 /// is already granted, never prompting automatically). When `recordShortcuts` is `false` (default),
 /// ONLY timestamps are recorded — never characters, key codes, or modifier flags. When `recordShortcuts`
-/// is `true`, only modifier combos (`⌘`/`⌥`/`⌃`) and special keys are stored as display glyphs, and
-/// nothing is recorded while Secure Event Input is active.
+/// is `true`, only `⌘`/`⌃` combos, navigation/F-keys, and modified Delete keys are stored as display
+/// glyphs (never plain typing, `⌥`-only character keys, or bare Delete), and nothing is recorded while
+/// Secure Event Input is active.
 final class RecordingEventMonitor {
     private static let cursorSampleInterval: Duration = .microseconds(16_667)
     private static let windowGeometryPollStride = 6

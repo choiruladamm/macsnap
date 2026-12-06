@@ -23,8 +23,15 @@ nonisolated struct RecordingShortcutModifiers: OptionSet, Equatable, Hashable, S
         self = result
     }
 
-    /// True when at least one non-Shift shortcut modifier (`⌃`, `⌥`, or `⌘`) is held.
-    var hasShortcutModifier: Bool {
+    /// True when Command (`⌘`) or Control (`⌃`) is held.
+    /// Option-only (`⌥`) is excluded for character keys because many layouts use `⌥` to type characters
+    /// (e.g. German `⌥L` → `@`, Polish `⌥A` → `ą`, US `⌥E` dead key, `⌥G` → `©`, `⌥2` → `™`).
+    var hasCommandOrControl: Bool {
+        !intersection([.control, .command]).isEmpty
+    }
+
+    /// True when any shortcut modifier (`⌃`, `⌥`, or `⌘`) is held (used to gate `⌫`/`⌦`).
+    var hasNonShiftModifier: Bool {
         !intersection([.control, .option, .command]).isEmpty
     }
 

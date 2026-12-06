@@ -35,6 +35,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaBorderGeometry.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingMicSilenceDetector.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingMicWarningState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingHUDWarningKinds.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingDiskSpaceStatus.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingDiskSpacePolicy.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCountdownDuration.swift" \

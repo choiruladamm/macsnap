@@ -32,7 +32,7 @@ nonisolated enum ShortcutOverlayRenderer {
         let primaryLine = makeLine(
             text: display,
             font: primaryFont,
-            color: CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.96),
+            color: CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.98),
             tracking: 1.4 * scale
         )
         let primaryBounds = measuredTypographicBounds(for: primaryLine)
@@ -255,20 +255,21 @@ nonisolated enum ShortcutOverlayRenderer {
         context.setAllowsFontSmoothing(true)
         context.setShouldSmoothFonts(true)
 
-        // Dark frosted macOS HUD tint (legible over both light and dark video frames).
+        // Dark frosted macOS HUD tint tuned for Core Image's linear working space so white glyphs
+        // maintain >= 7:1 WCAG AAA contrast even over pure white video frames.
         context.saveGState()
         context.addPath(pillPath)
         context.clip()
 
-        context.setFillColor(CGColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 0.80))
+        context.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.07, alpha: 0.94))
         context.fill(pillRect)
 
         // Subtle top glass sheen gradient.
         let sheenColors = [
-            CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.11),
+            CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.045),
             CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.0),
         ] as CFArray
-        if let gradient = CGGradient(colorsSpace: colorSpace, colors: sheenColors, locations: [0.0, 0.55]) {
+        if let gradient = CGGradient(colorsSpace: colorSpace, colors: sheenColors, locations: [0.0, 0.45]) {
             context.drawLinearGradient(
                 gradient,
                 start: CGPoint(x: pillRect.midX, y: pillRect.maxY),
