@@ -4,13 +4,20 @@ import SwiftUI
 /// monospaced timecodes, and quick zoom-segment actions.
 struct RecordingTransportBarView: View {
     let model: RecordingEditorModel
+    let onFocusWorkspace: () -> Void
     @Environment(\.undoManager) private var undoManager
+
+    init(model: RecordingEditorModel, onFocusWorkspace: @escaping () -> Void = {}) {
+        self.model = model
+        self.onFocusWorkspace = onFocusWorkspace
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             HStack(spacing: 4) {
                 Button("Step Backward", systemImage: "backward.frame.fill") {
                     model.step(bySeconds: -1.0)
+                    onFocusWorkspace()
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
@@ -18,9 +25,11 @@ struct RecordingTransportBarView: View {
 
                 Button(
                     model.isPlaying ? "Pause" : "Play",
-                    systemImage: model.isPlaying ? "pause.fill" : "play.fill",
-                    action: model.togglePlayPause
-                )
+                    systemImage: model.isPlaying ? "pause.fill" : "play.fill"
+                ) {
+                    model.togglePlayPause()
+                    onFocusWorkspace()
+                }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -28,6 +37,7 @@ struct RecordingTransportBarView: View {
 
                 Button("Step Forward", systemImage: "forward.frame.fill") {
                     model.step(bySeconds: 1.0)
+                    onFocusWorkspace()
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
@@ -77,21 +87,23 @@ struct RecordingTransportBarView: View {
 
             Button {
                 model.addSegmentAtPlayhead(undoManager: undoManager)
+                onFocusWorkspace()
             } label: {
                 Label("Add Zoom", systemImage: "plus.magnifyingglass")
             }
             .controlSize(.small)
-            .disabled(!model.isLoaded || model.totalDuration < RecordingTimelineEditor.minSegmentDuration)
-            .help("Add a zoom segment at the playhead (Z)")
+            .disabled(!model.canAddZoomSegment)
+            .help(model.addZoomHelpText)
 
             if model.eventLog != nil {
                 Button {
-                    model.resetAutoSegments(undoManager: undoManager)
+                    model.autoDetectSegments(undoManager: undoManager)
+                    onFocusWorkspace()
                 } label: {
                     Label("Auto-Detect", systemImage: "sparkles")
                 }
                 .controlSize(.small)
-                .help("Re-generate zoom segments from recorded clicks and typing")
+                .help("Re-detect auto zoom segments from recorded activity, keeping manual and edited ones")
             }
         }
         .padding(.horizontal, 12)

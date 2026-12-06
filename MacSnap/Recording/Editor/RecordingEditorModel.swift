@@ -228,6 +228,22 @@ final class RecordingEditorModel {
         interactiveStartProject != nil
     }
 
+    var canAddZoomSegment: Bool {
+        isLoaded && RecordingTimelineEditor.hasAvailableSegmentGap(in: project, totalDuration: totalDuration)
+    }
+
+    var addZoomHelpText: String {
+        if !isLoaded {
+            "Add a zoom segment at the playhead (Z)"
+        } else if totalDuration < RecordingTimelineEditor.minSegmentDuration {
+            "Recording is too short to add a zoom segment"
+        } else if !RecordingTimelineEditor.hasAvailableSegmentGap(in: project, totalDuration: totalDuration) {
+            "No room left on the timeline — shorten or delete a zoom segment first"
+        } else {
+            "Add a zoom segment at the playhead (Z)"
+        }
+    }
+
     var hasRecordedShortcuts: Bool {
         !(eventLog?.shortcutEvents?.isEmpty ?? true)
     }
@@ -522,6 +538,9 @@ final class RecordingEditorModel {
 
         project = result.project
         selectedSegmentID = inserted.id
+        if !inserted.contains(time: currentTime) {
+            seek(to: inserted.startTime, exact: true)
+        }
         finishMutation(
             previousProject: previousProject,
             previousSelection: previousSelection,
@@ -640,9 +659,10 @@ final class RecordingEditorModel {
         return true
     }
 
-    func resetAutoSegments(undoManager: UndoManager?) {
-        applyDiscreteEdit(actionName: "Reset Auto-Zoom", undoManager: undoManager) { current in
-            RecordingTimelineEditor.resetAutoSegments(
+    /// Re-detects auto zoom segments from recorded activity while keeping manual and user-edited segments.
+    func autoDetectSegments(undoManager: UndoManager?) {
+        applyDiscreteEdit(actionName: "Auto-Detect Zoom Segments", undoManager: undoManager) { current in
+            RecordingTimelineEditor.replanAutoSegments(
                 eventLog: eventLog,
                 plannerConfig: effectivePlannerConfig,
                 in: current,
@@ -650,7 +670,7 @@ final class RecordingEditorModel {
             )
         }
         if let selectedSegmentID, !project.segments.contains(where: { $0.id == selectedSegmentID }) {
-            self.selectedSegmentID = project.segments.first?.id
+            self.selectedSegmentID = nil
         }
     }
 

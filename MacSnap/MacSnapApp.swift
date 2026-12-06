@@ -45,6 +45,11 @@ struct MacSnapApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .handlesExternalEvents(matching: [RecordingEditorWindow.id, RecordingEditorWindow.editLastHost])
+        .commands {
+            CommandGroup(after: .pasteboard) {
+                RecordingEditorDeleteCommand()
+            }
+        }
 
         Settings {
             SettingsView(saveFolder: SaveFolderStore.shared)

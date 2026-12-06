@@ -162,6 +162,37 @@ nonisolated enum RecordingTimelineEditor {
         return updated
     }
 
+    /// Returns all non-overlapping free intervals on `0...totalDuration` large enough for a zoom segment.
+    static func availableSegmentGaps(
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> [(start: Double, end: Double)] {
+        let safeDuration = max(0.0, totalDuration.isFinite ? totalDuration : 0.0)
+        guard safeDuration >= minSegmentDuration else { return [] }
+
+        let segments = sanitizedSegments(project.segments, totalDuration: safeDuration)
+        var gaps: [(start: Double, end: Double)] = []
+        var cursor = 0.0
+        for segment in segments {
+            if segment.startTime - cursor >= minSegmentDuration {
+                gaps.append((cursor, segment.startTime))
+            }
+            cursor = max(cursor, segment.endTime)
+        }
+        if safeDuration - cursor >= minSegmentDuration {
+            gaps.append((cursor, safeDuration))
+        }
+        return gaps
+    }
+
+    /// True when at least one free gap of `minSegmentDuration` exists on `0...totalDuration`.
+    static func hasAvailableSegmentGap(
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> Bool {
+        !availableSegmentGaps(in: project, totalDuration: totalDuration).isEmpty
+    }
+
     /// Inserts a manual zoom segment at `playheadTime` (or in the nearest available gap if occupied).
     ///
     /// Returns `insertedSegment == nil` only when no free gap of at least `minSegmentDuration` exists.
@@ -182,19 +213,7 @@ nonisolated enum RecordingTimelineEditor {
         let segments = sanitizedSegments(project.segments, totalDuration: safeDuration)
         let targetDuration = max(minSegmentDuration, preferredDuration)
         let clampedPlayhead = min(max(playheadTime.isFinite ? playheadTime : 0.0, 0.0), safeDuration)
-
-        // Collect all non-overlapping free intervals on `0...safeDuration`.
-        var gaps: [(start: Double, end: Double)] = []
-        var cursor = 0.0
-        for segment in segments {
-            if segment.startTime - cursor >= minSegmentDuration {
-                gaps.append((cursor, segment.startTime))
-            }
-            cursor = max(cursor, segment.endTime)
-        }
-        if safeDuration - cursor >= minSegmentDuration {
-            gaps.append((cursor, safeDuration))
-        }
+        let gaps = availableSegmentGaps(in: project, totalDuration: safeDuration)
 
         guard !gaps.isEmpty else {
             return (project, nil)

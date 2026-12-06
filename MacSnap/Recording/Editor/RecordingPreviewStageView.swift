@@ -6,10 +6,21 @@ import SwiftUI
 struct RecordingPreviewStageView: View {
     let model: RecordingEditorModel
     let snapshotImage: CGImage?
+    let onFocusWorkspace: () -> Void
     @Environment(\.undoManager) private var undoManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isHoveringVideo = false
+
+    init(
+        model: RecordingEditorModel,
+        snapshotImage: CGImage?,
+        onFocusWorkspace: @escaping () -> Void = {}
+    ) {
+        self.model = model
+        self.snapshotImage = snapshotImage
+        self.onFocusWorkspace = onFocusWorkspace
+    }
 
     private var canSetFocus: Bool {
         model.project.autoZoomEnabled && (model.selectedSegment != nil || model.activeSegmentAtPlayhead != nil)
@@ -166,6 +177,7 @@ struct RecordingPreviewStageView: View {
     }
 
     private func handleTap(at location: CGPoint, contentRect: CGRect) {
+        onFocusWorkspace()
         guard canSetFocus, contentRect.width > 1, contentRect.height > 1 else { return }
         let u = (Double(location.x) - Double(contentRect.minX)) / Double(contentRect.width)
         let v = (Double(location.y) - Double(contentRect.minY)) / Double(contentRect.height)
