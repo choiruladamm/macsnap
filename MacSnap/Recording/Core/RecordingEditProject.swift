@@ -17,6 +17,10 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
     var exportCodec: RecordingExportCodec
     var exportResolution: RecordingExportResolution
     var gifConfig: RecordingGIFExportConfig
+    /// Per-recording auto-zoom style; `nil` follows the global Settings value (files saved before #50).
+    var zoomStyle: ZoomStyle?
+    /// Per-recording Clicks only sensitivity; `nil` follows the global Settings value.
+    var zoomSensitivity: ZoomSensitivity?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
@@ -29,6 +33,8 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         case exportCodec
         case exportResolution
         case gifConfig
+        case zoomStyle
+        case zoomSensitivity
     }
 
     init(
@@ -41,7 +47,9 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         frameStyle: RecordingFrameStyle = .none,
         exportCodec: RecordingExportCodec = .h264,
         exportResolution: RecordingExportResolution = .source,
-        gifConfig: RecordingGIFExportConfig = .default
+        gifConfig: RecordingGIFExportConfig = .default,
+        zoomStyle: ZoomStyle? = nil,
+        zoomSensitivity: ZoomSensitivity? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
@@ -53,6 +61,8 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         self.exportCodec = exportCodec
         self.exportResolution = exportResolution
         self.gifConfig = gifConfig
+        self.zoomStyle = zoomStyle
+        self.zoomSensitivity = zoomSensitivity
     }
 
     /// Creates an initial edit project from an optional F8a event log and default export config.
@@ -104,6 +114,18 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         self.exportCodec = try container.decodeIfPresent(RecordingExportCodec.self, forKey: .exportCodec) ?? .h264
         self.exportResolution = try container.decodeIfPresent(RecordingExportResolution.self, forKey: .exportResolution) ?? .source
         self.gifConfig = try container.decodeIfPresent(RecordingGIFExportConfig.self, forKey: .gifConfig) ?? .default
+        self.zoomStyle = try container.decodeIfPresent(ZoomStyle.self, forKey: .zoomStyle)
+        self.zoomSensitivity = try container.decodeIfPresent(ZoomSensitivity.self, forKey: .zoomSensitivity)
+    }
+
+    /// Resolves the planner config for this recording: per-project style/sensitivity override the global `base`.
+    func plannerConfig(base: ZoomPlannerConfig) -> ZoomPlannerConfig {
+        guard zoomStyle != nil || zoomSensitivity != nil else { return base }
+        return .forSensitivity(
+            zoomSensitivity ?? base.sensitivity,
+            zoomLevel: base.zoomLevel,
+            style: zoomStyle ?? base.style
+        )
     }
 
     /// Returns a copy whose segments and trim range are clamped to `totalDuration`.

@@ -71,7 +71,13 @@ nonisolated enum RecordingTimelineEditor {
 
         let delta = clampedStart - segment.startTime
         let clampedEnd = min(upperEnd, clampedStart + length)
+        if clampedStart != segment.startTime || clampedEnd != segment.endTime {
+            segments[index].isUserEdited = true
+        }
         segments[index].startTime = clampedStart
+        if clampedEnd != segments[index].endTime {
+            segments[index].isUserEdited = true
+        }
         segments[index].endTime = clampedEnd
         if !segments[index].focusKeyframes.isEmpty {
             let shifted = segments[index].focusKeyframes.map { kf in
@@ -109,6 +115,9 @@ nonisolated enum RecordingTimelineEditor {
         let maxStart = max(lowerBound, segments[index].endTime - minSegmentDuration)
         let clampedStart = min(max(newStartTime.isFinite ? newStartTime : lowerBound, lowerBound), maxStart)
 
+        if clampedStart != segments[index].startTime {
+            segments[index].isUserEdited = true
+        }
         segments[index].startTime = clampedStart
         if !segments[index].focusKeyframes.isEmpty {
             segments[index].focusKeyframes = sanitizedKeyframes(
@@ -138,6 +147,9 @@ nonisolated enum RecordingTimelineEditor {
         let minEnd = min(upperBound, segments[index].startTime + minSegmentDuration)
         let clampedEnd = min(max(newEndTime.isFinite ? newEndTime : upperBound, minEnd), upperBound)
 
+        if clampedEnd != segments[index].endTime {
+            segments[index].isUserEdited = true
+        }
         segments[index].endTime = clampedEnd
         if !segments[index].focusKeyframes.isEmpty {
             segments[index].focusKeyframes = sanitizedKeyframes(
@@ -239,7 +251,10 @@ nonisolated enum RecordingTimelineEditor {
         guard let index = updated.segments.firstIndex(where: { $0.id == id }) else {
             return project
         }
-        updated.segments[index].zoomLevel = clampedZoomLevel(zoomLevel)
+        let clamped = clampedZoomLevel(zoomLevel)
+        guard clamped != updated.segments[index].zoomLevel else { return project }
+        updated.segments[index].zoomLevel = clamped
+        updated.segments[index].isUserEdited = true
         return updated
     }
 
@@ -360,6 +375,99 @@ nonisolated enum RecordingTimelineEditor {
         }
         updated.segments = sanitizedSegments(planned, totalDuration: totalDuration)
         return updated
+    }
+
+    /// Re-plans auto segments with `plannerConfig` (e.g. after a zoom-style change) while keeping every
+    /// manual or user-edited segment; planned segments are clipped to the gaps around kept ones.
+    static func replanAutoSegments(
+        eventLog: RecordingEventLog?,
+        plannerConfig: ZoomPlannerConfig,
+        in project: RecordingEditProject,
+        totalDuration: Double
+    ) -> RecordingEditProject {
+        let kept = project.segments.filter(\.isKeptOnReplan).sorted { $0.startTime < $1.startTime }
+        let planned: [ZoomSegment] = if let eventLog {
+            ZoomPlanner.plan(log: eventLog, config: plannerConfig)
+        } else {
+            []
+        }
+        var fresh: [ZoomSegment] = []
+        for candidate in planned {
+            // Split the candidate into the pieces not covered by kept segments; keyframes are re-clamped by sanitize.
+            var pieceStart = candidate.startTime
+            var isFirstPiece = true
+            func emit(until end: Double) {
+                guard end - pieceStart >= minSegmentDuration else { return }
+                var piece = candidate
+                if !isFirstPiece {
+                    piece = ZoomSegment(
+                        startTime: pieceStart,
+                        endTime: end,
+                        zoomLevel: candidate.zoomLevel,
+                        focus: candidate.focus(at: pieceStart),
+                        focusKeyframes: candidate.focusKeyframes,
+                        source: candidate.source
+                    )
+                }
+                piece.startTime = pieceStart
+                piece.endTime = end
+                fresh.append(piece)
+                isFirstPiece = false
+            }
+            for keptSegment in kept where keptSegment.endTime > pieceStart && keptSegment.startTime < candidate.endTime {
+                emit(until: keptSegment.startTime)
+                pieceStart = max(pieceStart, keptSegment.endTime)
+            }
+            emit(until: candidate.endTime)
+        }
+        var updated = project
+        updated.segments = sanitizedSegments(kept + fresh, totalDuration: totalDuration)
+        return updated
+    }
+
+    /// Snaps `time` to the nearest target within `threshold` seconds; returns the matched target or `nil`.
+    static func snap(_ time: Double, to targets: [Double], threshold: Double) -> Double? {
+        guard threshold > 0, time.isFinite else { return nil }
+        let nearest = targets.min { abs($0 - time) < abs($1 - time) }
+        guard let nearest, abs(nearest - time) <= threshold else { return nil }
+        return nearest
+    }
+
+    /// Snaps a moved block of `length` by whichever edge lands closer to a target. Returns the
+    /// adjusted start and the target hit, or the unchanged start and `nil`.
+    static func snapMove(
+        start: Double,
+        length: Double,
+        to targets: [Double],
+        threshold: Double
+    ) -> (start: Double, target: Double?) {
+        let leading = snap(start, to: targets, threshold: threshold)
+        let trailing = snap(start + length, to: targets, threshold: threshold)
+        switch (leading, trailing) {
+        case let (lead?, trail?):
+            return abs(lead - start) <= abs(trail - (start + length)) ? (lead, lead) : (trail - length, trail)
+        case let (lead?, nil):
+            return (lead, lead)
+        case let (nil, trail?):
+            return (trail - length, trail)
+        case (nil, nil):
+            return (start, nil)
+        }
+    }
+
+    /// Snap targets for timeline drags: 0, duration, playhead, trim edges, and other segments' edges.
+    static func snapTargets(
+        in project: RecordingEditProject,
+        playhead: Double,
+        totalDuration: Double,
+        excludingSegment excludedID: UUID? = nil
+    ) -> [Double] {
+        var targets = [0.0, totalDuration, playhead, project.trimRange.startTime, project.trimRange.endTime]
+        for segment in project.segments where segment.id != excludedID {
+            targets.append(segment.startTime)
+            targets.append(segment.endTime)
+        }
+        return targets
     }
 
     static func activeSegment(at time: Double, in project: RecordingEditProject) -> ZoomSegment? {

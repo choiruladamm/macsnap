@@ -28,6 +28,13 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
     var focus: ZoomFocusPoint
     var focusKeyframes: [ZoomFocusKeyframe]
     var source: Source
+    /// True once the user moved, resized, or re-leveled an auto segment; style re-planning keeps it.
+    var isUserEdited: Bool
+
+    /// Manual and user-edited segments survive a zoom-style re-plan.
+    var isKeptOnReplan: Bool {
+        source == .manual || isUserEdited
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -37,6 +44,7 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         case focus
         case focusKeyframes
         case source
+        case isUserEdited
     }
 
     init(
@@ -46,7 +54,8 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         zoomLevel: Double,
         focus: ZoomFocusPoint,
         focusKeyframes: [ZoomFocusKeyframe] = [],
-        source: Source = .click
+        source: Source = .click,
+        isUserEdited: Bool = false
     ) {
         let safeStart = startTime.isFinite ? startTime : 0.0
         let safeEnd = endTime.isFinite ? max(safeStart, endTime) : safeStart
@@ -58,6 +67,7 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         self.focus = focus
         self.focusKeyframes = Self.sortedKeyframes(focusKeyframes)
         self.source = source
+        self.isUserEdited = isUserEdited
     }
 
     private static func sortedKeyframes(_ keyframes: [ZoomFocusKeyframe]) -> [ZoomFocusKeyframe] {
@@ -101,6 +111,7 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         let focus = try container.decode(ZoomFocusPoint.self, forKey: .focus)
         let focusKeyframes = try container.decodeIfPresent([ZoomFocusKeyframe].self, forKey: .focusKeyframes) ?? []
         let source = try container.decode(Source.self, forKey: .source)
+        let isUserEdited = try container.decodeIfPresent(Bool.self, forKey: .isUserEdited) ?? false
         self.init(
             id: id,
             startTime: startTime,
@@ -108,7 +119,8 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
             zoomLevel: zoomLevel,
             focus: focus,
             focusKeyframes: focusKeyframes,
-            source: source
+            source: source,
+            isUserEdited: isUserEdited
         )
     }
 
@@ -123,6 +135,9 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
             try container.encode(focusKeyframes, forKey: .focusKeyframes)
         }
         try container.encode(source, forKey: .source)
+        if isUserEdited {
+            try container.encode(isUserEdited, forKey: .isUserEdited)
+        }
     }
 
     func contains(time: Double) -> Bool {
