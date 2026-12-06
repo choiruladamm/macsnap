@@ -11,6 +11,7 @@ import ScreenCaptureKit
 import SwiftUI
 import Synchronization
 import UniformTypeIdentifiers
+import VideoToolbox
 
 // Standalone verification harness for F8a recording core, F8b auto-zoom planner/camera/cursor/export,
 // and Library video integration.
@@ -3721,7 +3722,8 @@ private func generateSyntheticVFRMP4(
     width: Int,
     height: Int,
     frameTimestamps: [Double],
-    totalDuration: Double
+    totalDuration: Double,
+    includeAudioTone: Bool = false
 ) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
     let videoSettings: [String: Any] = [
@@ -3748,6 +3750,24 @@ private func generateSyntheticVFRMP4(
         throw NSError(domain: "SyntheticVFR", code: 1)
     }
     writer.add(videoInput)
+
+    var audioInput: AVAssetWriterInput?
+    if includeAudioTone {
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 128_000,
+        ]
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+        input.expectsMediaDataInRealTime = false
+        guard writer.canAdd(input) else {
+            throw NSError(domain: "SyntheticVFR", code: 10)
+        }
+        writer.add(input)
+        audioInput = input
+    }
+
     guard writer.startWriting() else {
         throw writer.error ?? NSError(domain: "SyntheticVFR", code: 2)
     }
@@ -3761,33 +3781,142 @@ private func generateSyntheticVFRMP4(
     var baseBytes = [UInt8](repeating: 0, count: bytesPerRow * height)
     renderMockWorkspaceBackground(into: &baseBytes, width: width, height: height, bytesPerRow: bytesPerRow)
 
-    for timestamp in frameTimestamps {
-        while !videoInput.isReadyForMoreMediaData {
-            try await Task.sleep(for: .milliseconds(2))
-        }
-        autoreleasepool {
-            var pixelBufferOut: CVPixelBuffer?
-            let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
-            if status == kCVReturnSuccess, let pixelBuffer = pixelBufferOut {
-                CVPixelBufferLockBaseAddress(pixelBuffer, [])
-                if let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) {
-                    let dstBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-                    let dst = baseAddress.assumingMemoryBound(to: UInt8.self)
-                    baseBytes.withUnsafeBytes { srcRaw in
-                        guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                        for y in 0..<height {
-                            memcpy(dst.advanced(by: y * dstBytesPerRow), src.advanced(by: y * bytesPerRow), bytesPerRow)
+    let sampleRate = 48_000
+    let audioSamplesPerChunk = 1024
+    let totalAudioSamples = includeAudioTone ? Int(totalDuration * Double(sampleRate)) : 0
+    var audioFormatDesc: CMAudioFormatDescription?
+    if includeAudioTone {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: Float64(sampleRate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &audioFormatDesc
+        )
+    }
+
+    var nextVideoIdx = 0
+    var nextAudioSample = 0
+    var didFinishVideo = false
+    var didFinishAudio = audioInput == nil
+
+    while !didFinishVideo || !didFinishAudio {
+        var didWork = false
+
+        if !didFinishVideo, videoInput.isReadyForMoreMediaData {
+            if nextVideoIdx < frameTimestamps.count {
+                let timestamp = frameTimestamps[nextVideoIdx]
+                autoreleasepool {
+                    var pixelBufferOut: CVPixelBuffer?
+                    let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
+                    if status == kCVReturnSuccess, let pixelBuffer = pixelBufferOut {
+                        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+                        if let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                            let dstBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                            let dst = baseAddress.assumingMemoryBound(to: UInt8.self)
+                            baseBytes.withUnsafeBytes { srcRaw in
+                                guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                                for y in 0..<height {
+                                    memcpy(dst.advanced(by: y * dstBytesPerRow), src.advanced(by: y * bytesPerRow), bytesPerRow)
+                                }
+                            }
                         }
+                        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+                        let pts = CMTime(seconds: timestamp, preferredTimescale: 600)
+                        _ = adaptor.append(pixelBuffer, withPresentationTime: pts)
                     }
                 }
-                CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-                let pts = CMTime(seconds: timestamp, preferredTimescale: 600)
-                _ = adaptor.append(pixelBuffer, withPresentationTime: pts)
+                nextVideoIdx += 1
+                didWork = true
+            } else {
+                videoInput.markAsFinished()
+                didFinishVideo = true
+                didWork = true
             }
+        }
+
+        if !didFinishAudio, let audioInput, audioInput.isReadyForMoreMediaData {
+            if nextAudioSample < totalAudioSamples, let audioFormatDesc {
+                let chunkCount = min(audioSamplesPerChunk, totalAudioSamples - nextAudioSample)
+                var pcm = [Int16](repeating: 0, count: chunkCount * 2)
+                for i in 0..<chunkCount {
+                    let t = Double(nextAudioSample + i) / Double(sampleRate)
+                    let value = Int16(sin(2.0 * .pi * 440.0 * t) * 12_000.0)
+                    pcm[i * 2] = value
+                    pcm[i * 2 + 1] = value
+                }
+                let byteCount = pcm.count * MemoryLayout<Int16>.stride
+                var blockBuffer: CMBlockBuffer?
+                CMBlockBufferCreateWithMemoryBlock(
+                    allocator: kCFAllocatorDefault,
+                    memoryBlock: nil,
+                    blockLength: byteCount,
+                    blockAllocator: kCFAllocatorDefault,
+                    customBlockSource: nil,
+                    offsetToData: 0,
+                    dataLength: byteCount,
+                    flags: kCMBlockBufferAssureMemoryNowFlag,
+                    blockBufferOut: &blockBuffer
+                )
+                if let blockBuffer {
+                    pcm.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        _ = CMBlockBufferReplaceDataBytes(
+                            with: base,
+                            blockBuffer: blockBuffer,
+                            offsetIntoDestination: 0,
+                            dataLength: byteCount
+                        )
+                    }
+                    var timing = CMSampleTimingInfo(
+                        duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
+                        presentationTimeStamp: CMTime(value: CMTimeValue(nextAudioSample), timescale: CMTimeScale(sampleRate)),
+                        decodeTimeStamp: .invalid
+                    )
+                    var sampleBuffer: CMSampleBuffer?
+                    CMSampleBufferCreateReady(
+                        allocator: kCFAllocatorDefault,
+                        dataBuffer: blockBuffer,
+                        formatDescription: audioFormatDesc,
+                        sampleCount: chunkCount,
+                        sampleTimingEntryCount: 1,
+                        sampleTimingArray: &timing,
+                        sampleSizeEntryCount: 0,
+                        sampleSizeArray: nil,
+                        sampleBufferOut: &sampleBuffer
+                    )
+                    if let sampleBuffer {
+                        _ = audioInput.append(sampleBuffer)
+                    }
+                }
+                nextAudioSample += chunkCount
+                didWork = true
+            } else {
+                audioInput.markAsFinished()
+                didFinishAudio = true
+                didWork = true
+            }
+        }
+
+        if !didWork {
+            try await Task.sleep(for: .milliseconds(2))
         }
     }
 
-    videoInput.markAsFinished()
     writer.endSession(atSourceTime: CMTime(seconds: totalDuration, preferredTimescale: 600))
     await writer.finishWriting()
     guard writer.status == .completed else {
@@ -3996,6 +4125,168 @@ private func testVFRStaticScreen60FPSExportAndPreview() async throws {
     let attrs = try fm.attributesOfItem(atPath: exportResult.outputURL.path(percentEncoded: false))
     let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
     check((perms & 0o777) == 0o644, "Exported MP4 permissions must be 0644 (got \(String(perms, radix: 8)))")
+}
+
+private func testRetinaSourceResolution60FPSAndTrimmedAudioExport() async throws {
+    print("Running testRetinaSourceResolution60FPSAndTrimmedAudioExport...")
+
+    // 1. Verify explicit AutoLevel encoder settings and bitrate scaling
+    let retinaSize = CGSize(width: 2940, height: 1912)
+    let fhdSize = CGSize(width: 1920, height: 1080)
+    let h264RetinaSettings = RecordingExporter.videoOutputSettings(codec: .h264, size: retinaSize, frameRate: 60)
+    let h264FHDSettings = RecordingExporter.videoOutputSettings(codec: .h264, size: fhdSize, frameRate: 60)
+    let hevcRetinaSettings = RecordingExporter.videoOutputSettings(codec: .hevc, size: retinaSize, frameRate: 60)
+
+    let h264Props = h264RetinaSettings[AVVideoCompressionPropertiesKey] as? [String: Any]
+    let h264FHDProps = h264FHDSettings[AVVideoCompressionPropertiesKey] as? [String: Any]
+    let hevcProps = hevcRetinaSettings[AVVideoCompressionPropertiesKey] as? [String: Any]
+
+    check(
+        (h264Props?[AVVideoProfileLevelKey] as? String) == AVVideoProfileLevelH264HighAutoLevel,
+        "H.264 export must use AVVideoProfileLevelH264HighAutoLevel"
+    )
+    check(
+        (hevcProps?[AVVideoProfileLevelKey] as? String) == (kVTProfileLevel_HEVC_Main_AutoLevel as String),
+        "HEVC export must use kVTProfileLevel_HEVC_Main_AutoLevel"
+    )
+    check((h264Props?[AVVideoExpectedSourceFrameRateKey] as? Int) == 60, "H.264 sets AVVideoExpectedSourceFrameRateKey = 60")
+    check((hevcProps?[AVVideoExpectedSourceFrameRateKey] as? Int) == 60, "HEVC sets AVVideoExpectedSourceFrameRateKey = 60")
+    checkApprox(h264Props?[AVVideoMaxKeyFrameIntervalDurationKey] as? Double ?? 0, 2.0, "H.264 keyframe interval is 2s")
+    checkApprox(hevcProps?[AVVideoMaxKeyFrameIntervalDurationKey] as? Double ?? 0, 2.0, "HEVC keyframe interval is 2s")
+
+    let h264RetinaBitRate = h264Props?[AVVideoAverageBitRateKey] as? Int ?? 0
+    let h264FHDBitRate = h264FHDProps?[AVVideoAverageBitRateKey] as? Int ?? 0
+    let hevcRetinaBitRate = hevcProps?[AVVideoAverageBitRateKey] as? Int ?? 0
+    check(h264RetinaBitRate > h264FHDBitRate, "Bitrate scales up with Retina pixel count (\(h264RetinaBitRate) > \(h264FHDBitRate))")
+    check(hevcRetinaBitRate > 0 && hevcRetinaBitRate < h264RetinaBitRate, "HEVC bitrate is lower than H.264 at same size (\(hevcRetinaBitRate) < \(h264RetinaBitRate))")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-retina-60fps-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 2. Generate a 3.0 s Retina (2940x1912) VFR master with stereo AAC audio + 60 fps event log
+    let width = 2940
+    let height = 1912
+    let duration = 3.0
+    let masterURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 09.30.00.mp4")
+    try await generateSyntheticVFRMP4(
+        at: masterURL,
+        width: width,
+        height: height,
+        frameTimestamps: [0.0, 0.4, 1.2, 2.1, 2.9],
+        totalDuration: duration,
+        includeAudioTone: true
+    )
+
+    let clickX = Double(width) * 0.25
+    let clickY = Double(height) * 0.30
+    var cursorSamples: [RecordingEventLog.CursorSample] = []
+    for i in 0...180 {
+        cursorSamples.append(.init(t: Double(i) / 60.0, x: clickX, y: clickY, inside: true))
+    }
+    let log = makeTestLog(
+        width: width,
+        height: height,
+        duration: duration,
+        fps: 60,
+        cursorSamples: cursorSamples,
+        events: [
+            .mouseDown(t: 1.0, x: clickX, y: clickY, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 1.1, x: clickX, y: clickY, button: .left, inside: true),
+        ]
+    )
+    let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: masterURL)
+    try RecordingEventLogWriter.write(log, to: sidecarURL)
+
+    // 3. Source-resolution 2940x1912 export must keep 60 fps (~180 frames) for both H.264 and HEVC
+    for codec in [RecordingExportCodec.h264, RecordingExportCodec.hevc] {
+        var config = RecordingExportConfig.default
+        config.codec = codec
+        config.resolution = .source
+        let outURL = tempDir.appending(path: "retina-2940x1912-\(codec.rawValue).mp4")
+        let result = try await RecordingExporter.export(
+            masterVideoURL: masterURL,
+            eventLogURL: sidecarURL,
+            outputURL: outURL,
+            config: config
+        )
+
+        let readerFrames = try await countDecodedVideoFrames(at: result.outputURL)
+        let probeFrames = ffprobeFrameCount(at: result.outputURL)
+        print("  Retina 2940x1912 \(codec.title) 3s export: readerFrames=\(readerFrames), ffprobeFrames=\(probeFrames.map(String.init) ?? "n/a")")
+        check(
+            readerFrames >= 174 && readerFrames <= 186,
+            "2940x1912 \(codec.title) export must keep 60 fps (~180 frames, got \(readerFrames))"
+        )
+        if let probeFrames {
+            check(
+                probeFrames >= 174 && probeFrames <= 186,
+                "ffprobe packet count for 2940x1912 \(codec.title) must be ~180 (got \(probeFrames))"
+            )
+        }
+
+        let exportedAsset = AVURLAsset(url: result.outputURL)
+        let info = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: exportedAsset)
+        check(Int(info.naturalSize.width) == width && Int(info.naturalSize.height) == height,
+              "2940x1912 \(codec.title) output preserves exact source resolution (got \(info.naturalSize))")
+        checkApprox(info.duration.seconds, duration, tolerance: 0.15, "2940x1912 \(codec.title) output duration matches 3.0s")
+
+        let audioTracks = try await exportedAsset.loadTracks(withMediaType: .audio)
+        check(audioTracks.count == 1, "2940x1912 \(codec.title) export preserves audio track")
+        if let audioTrack = audioTracks.first {
+            let audioRange = try await audioTrack.load(.timeRange)
+            checkApprox(audioRange.duration.seconds, duration, tolerance: 0.2, "2940x1912 \(codec.title) audio duration stays in sync")
+        }
+
+        let attrs = try fm.attributesOfItem(atPath: result.outputURL.path(percentEncoded: false))
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        check((perms & 0o777) == 0o644, "2940x1912 \(codec.title) permissions must be 0644")
+    }
+
+    // 4. Trimmed 2940x1912 export [0.75, 2.25] -> 1.50 s keeps ~90 frames, exact trimmed duration, and synced audio
+    let trimmedURL = tempDir.appending(path: "retina-2940x1912-trimmed.mp4")
+    var trimmedConfig = RecordingExportConfig.default
+    trimmedConfig.codec = .h264
+    trimmedConfig.resolution = .source
+    let trimmedResult = try await RecordingExporter.export(
+        masterVideoURL: masterURL,
+        eventLogURL: sidecarURL,
+        trimRange: RecordingTrimRange(startTime: 0.75, endTime: 2.25),
+        outputURL: trimmedURL,
+        config: trimmedConfig
+    )
+
+    let trimmedReaderFrames = try await countDecodedVideoFrames(at: trimmedResult.outputURL)
+    let trimmedProbeFrames = ffprobeFrameCount(at: trimmedResult.outputURL)
+    print("  Retina 2940x1912 trimmed 1.5s export: readerFrames=\(trimmedReaderFrames), ffprobeFrames=\(trimmedProbeFrames.map(String.init) ?? "n/a")")
+    check(
+        trimmedReaderFrames >= 84 && trimmedReaderFrames <= 96,
+        "Trimmed 1.5s 2940x1912 export must keep 60 fps (~90 frames, got \(trimmedReaderFrames))"
+    )
+    if let trimmedProbeFrames {
+        check(
+            trimmedProbeFrames >= 84 && trimmedProbeFrames <= 96,
+            "ffprobe packet count for trimmed 1.5s 2940x1912 export must be ~90 (got \(trimmedProbeFrames))"
+        )
+    }
+
+    let trimmedAsset = AVURLAsset(url: trimmedResult.outputURL)
+    let trimmedDuration = try await trimmedAsset.load(.duration).seconds
+    checkApprox(trimmedDuration, 1.50, tolerance: 0.15, "Trimmed 2940x1912 export duration matches 1.50s (got \(trimmedDuration))")
+    let trimmedAudioTracks = try await trimmedAsset.loadTracks(withMediaType: .audio)
+    check(trimmedAudioTracks.count == 1, "Trimmed 2940x1912 export preserves audio track")
+    if let trimmedAudio = trimmedAudioTracks.first {
+        let range = try await trimmedAudio.load(.timeRange)
+        checkApprox(range.start.seconds, 0.0, tolerance: 0.1, "Trimmed audio starts at t=0 (got \(range.start.seconds))")
+        checkApprox(range.duration.seconds, 1.50, tolerance: 0.2, "Trimmed audio duration matches 1.50s (got \(range.duration.seconds))")
+    }
+    let trimmedWaveform = await RecordingAudioWaveformGenerator.generate(for: trimmedResult.outputURL, bucketCount: 24)
+    check((trimmedWaveform.max() ?? 0.0) > 0.2, "Trimmed export preserves audible 440 Hz tone energy")
+
+    let trimmedAttrs = try fm.attributesOfItem(atPath: trimmedResult.outputURL.path(percentEncoded: false))
+    let trimmedPerms = (trimmedAttrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+    check((trimmedPerms & 0o777) == 0o644, "Trimmed 2940x1912 export permissions must be 0644")
 }
 
 private func testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility() async throws {
@@ -4207,6 +4498,7 @@ struct RecordingCoreTestRunner {
             try testWaveformNonContiguousBlockBuffer()
             try await testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: editorScreenshotDir)
             try await testVFRStaticScreen60FPSExportAndPreview()
+            try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
