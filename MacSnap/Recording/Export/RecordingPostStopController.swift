@@ -93,7 +93,11 @@ final class RecordingPostStopController {
         }
     }
 
-    func presentLatestRecordingInSaveFolder() {
+    /// Finds the newest recording with an `.events.json` sidecar and opens the post-stop panel for it.
+    /// With `autoStartExport`, it also exports right away with the current export settings,
+    /// exactly like pressing Export (`macsnap://export-last-recording`); otherwise it only shows
+    /// the panel (`macsnap://show-last-recording`).
+    func presentLatestRecordingInSaveFolder(autoStartExport: Bool = false) {
         latestLookupTask?.cancel()
         let folder = SaveFolder.resolveURL()
         latestLookupTask = Task { @concurrent [weak self] in
@@ -103,10 +107,14 @@ final class RecordingPostStopController {
                 guard let self else { return }
                 self.latestLookupTask = nil
                 guard let latest else {
-                    Notifier.post("No recording to export", body: "Record your screen first to export with Auto-Zoom.")
+                    if autoStartExport {
+                        print("MacSnap: export-last-recording found no recording with an events sidecar in \(folder.path(percentEncoded: false))")
+                    } else {
+                        Notifier.post("No recording to export", body: "Record your screen first to export with Auto-Zoom.")
+                    }
                     return
                 }
-                self.present(masterVideoURL: latest, eventLog: nil, autoStartExport: false)
+                self.present(masterVideoURL: latest, eventLog: nil, autoStartExport: autoStartExport)
             }
         }
     }
