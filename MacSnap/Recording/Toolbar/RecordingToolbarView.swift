@@ -73,6 +73,7 @@ struct RecordingToolbarView: View {
             Button(action: actions.onToggleSystemAudio) {
                 Image(systemName: state.isSystemAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
                     .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 20, height: 17)
             }
             .buttonStyle(RecordingToolbarToggleButtonStyle(isSelected: state.isSystemAudioEnabled))
             .help(state.isSystemAudioEnabled ? "System audio: On" : "System audio: Off")
@@ -80,17 +81,10 @@ struct RecordingToolbarView: View {
             .accessibilityValue(state.isSystemAudioEnabled ? "On" : "Off")
 
             Menu {
-                ForEach(RecordingCountdownDuration.allCases) { duration in
-                    Button {
-                        actions.onSelectCountdown(duration)
-                    } label: {
-                        if state.countdownDuration == duration {
-                            Label(duration.title, systemImage: "checkmark")
-                        } else {
-                            Text(duration.title)
-                        }
-                    }
-                }
+                RecordingToolbarCountdownMenuContent(
+                    selection: state.countdownDuration,
+                    onSelect: actions.onSelectCountdown
+                )
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "timer")
@@ -116,64 +110,18 @@ struct RecordingToolbarView: View {
             .accessibilityValue(state.countdownDuration.title)
 
             Menu {
-                Section("Auto-Zoom Style") {
-                    ForEach(ZoomStyle.allCases) { style in
-                        Button {
-                            actions.onSelectZoomStyle(style)
-                        } label: {
-                            if state.zoomStyle == style {
-                                Label(style.title, systemImage: "checkmark")
-                            } else {
-                                Text(style.title)
-                            }
-                        }
-                    }
-                }
-
-                Divider()
-
-                Button(action: actions.onToggleShowRecordingControls) {
-                    if state.showRecordingControls {
-                        Label("Show Recording Controls", systemImage: "checkmark")
-                    } else {
-                        Text("Show Recording Controls")
-                    }
-                }
-
-                Divider()
-
-                Button(action: actions.onToggleHideNotifications) {
-                    if state.hideNotifications {
-                        Label("Hide Notifications", systemImage: "checkmark")
-                    } else {
-                        Text("Hide Notifications")
-                    }
-                }
-
-                Button(action: actions.onToggleHideDesktopIcons) {
-                    if state.hideDesktopIcons {
-                        Label("Hide Desktop Icons", systemImage: "checkmark")
-                    } else {
-                        Text("Hide Desktop Icons")
-                    }
-                }
-
-                Divider()
-
-                Section("Keyboard Shortcuts") {
-                    Button(action: actions.onToggleShowKeyboardShortcuts) {
-                        if state.showKeyboardShortcuts {
-                            Label("Show Keyboard Shortcuts in Recordings", systemImage: "checkmark")
-                        } else {
-                            Text("Show Keyboard Shortcuts in Recordings")
-                        }
-                    }
-                    .accessibilityLabel("Show keyboard shortcuts in recordings")
-                    .accessibilityValue(state.showKeyboardShortcuts ? "On" : "Off")
-                    .accessibilityHint("Records Command or Control shortcuts and navigation keys only. Plain typing, Option characters, bare Delete, and password fields are never recorded.")
-
-                    Text("⌘/⌃ shortcuts & navigation keys only — never plain typing or Option characters.")
-                }
+                RecordingToolbarOptionsMenuContent(
+                    zoomStyle: state.zoomStyle,
+                    showRecordingHUD: state.showRecordingControls,
+                    hideNotifications: state.hideNotifications,
+                    hideDesktopIcons: state.hideDesktopIcons,
+                    showKeyboardShortcuts: state.showKeyboardShortcuts,
+                    onSelectZoomStyle: actions.onSelectZoomStyle,
+                    onToggleShowRecordingHUD: actions.onToggleShowRecordingControls,
+                    onToggleHideNotifications: actions.onToggleHideNotifications,
+                    onToggleHideDesktopIcons: actions.onToggleHideDesktopIcons,
+                    onToggleShowKeyboardShortcuts: actions.onToggleShowKeyboardShortcuts
+                )
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "ellipsis.circle")

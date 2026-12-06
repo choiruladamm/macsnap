@@ -10327,6 +10327,444 @@ private func saveShortcutOverlayScreenshots(to dir: URL) throws {
     }
 }
 
+// MARK: - Issue #80: Recording toolbar menu state, readable footers, and fixed audio icon width
+
+private struct ToolbarMenuSnapshotEntry: Identifiable {
+    enum Kind {
+        case separator
+        case sectionHeader(String)
+        case item(title: String, subtitle: String?, isChecked: Bool, isEnabled: Bool)
+    }
+
+    let id: Int
+    let kind: Kind
+
+    static func capture(from menu: NSMenu) -> [ToolbarMenuSnapshotEntry] {
+        menu.update()
+        var entries: [ToolbarMenuSnapshotEntry] = []
+        for item in menu.items {
+            if item.isSeparatorItem {
+                if entries.isEmpty { continue }
+                if case .separator = entries.last?.kind { continue }
+                entries.append(ToolbarMenuSnapshotEntry(id: entries.count, kind: .separator))
+            } else if item.isSectionHeader {
+                entries.append(ToolbarMenuSnapshotEntry(id: entries.count, kind: .sectionHeader(item.title)))
+            } else {
+                entries.append(ToolbarMenuSnapshotEntry(
+                    id: entries.count,
+                    kind: .item(
+                        title: item.title,
+                        subtitle: item.subtitle,
+                        isChecked: item.state == .on,
+                        isEnabled: item.isEnabled
+                    )
+                ))
+            }
+        }
+        while case .separator = entries.last?.kind {
+            entries.removeLast()
+        }
+        return entries
+    }
+}
+
+private struct ToolbarMenuSnapshotCardView: View {
+    let title: String
+    let entries: [ToolbarMenuSnapshotEntry]
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 4)
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(entries) { entry in
+                    switch entry.kind {
+                    case .separator:
+                        Divider()
+                            .padding(.vertical, 3)
+                    case .sectionHeader(let text):
+                        Text(text)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 2)
+                    case .item(let itemTitle, let subtitle, let isChecked, let isEnabled):
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(width: 12, height: 15)
+                                .opacity(isChecked ? 1 : 0)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(itemTitle)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(isEnabled ? .primary : .tertiary)
+                                if let subtitle, !subtitle.isEmpty {
+                                    Text(subtitle)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 4)
+            .frame(minWidth: 160, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(colorScheme == .dark ? Color(white: 0.16, opacity: 0.94) : Color(white: 0.98, opacity: 0.95))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.16 : 0.1), lineWidth: 0.75)
+                    }
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16), radius: 14, y: 6)
+            }
+        }
+    }
+}
+
+private func triggerMenuItem(_ item: NSMenuItem) {
+    guard let action = item.action, let target = item.target else { return }
+    _ = target.perform(action, with: item)
+}
+
+private func testToolbarMenuStateIssue80(screenshotDir: URL?) throws {
+    print("Running testToolbarMenuStateIssue80...")
+    _ = NSApplication.shared
+
+    // 1. Countdown menu: native inline Picker sets NSMenuItem.state == .on on active choice and dispatches selection.
+    do {
+        var selected: RecordingCountdownDuration?
+        let menu = NSHostingMenu(rootView: RecordingToolbarCountdownMenuContent(
+            selection: .three,
+            onSelect: { selected = $0 }
+        ))
+        menu.update()
+
+        let activeItems = menu.items.filter { !$0.isSeparatorItem }
+        check(activeItems.count == 4, "#80: countdown menu has 4 duration items")
+        check(activeItems.allSatisfy(\.isEnabled), "#80: all countdown menu items are enabled")
+        check(activeItems.first(where: { $0.title == "3 seconds" })?.state == .on, "#80: active countdown (3 seconds) has native checkmark")
+        check(activeItems.filter { $0.state == .on }.map(\.title) == ["3 seconds"], "#80: exactly one countdown item is checked")
+
+        if let tenItem = activeItems.first(where: { $0.title == "10 seconds" }) {
+            triggerMenuItem(tenItem)
+        }
+        check(selected == .ten, "#80: triggering countdown menu item updates selection")
+
+        let offMenu = NSHostingMenu(rootView: RecordingToolbarCountdownMenuContent(
+            selection: .off,
+            onSelect: { _ in }
+        ))
+        offMenu.update()
+        check(offMenu.items.filter { !$0.isSeparatorItem && $0.state == .on }.map(\.title) == ["Off"], "#80: Off countdown shows checkmark when selected")
+    }
+
+    // 2. Options menu: native checkmarks for zoom style + toggles, renamed HUD item, readable subtitle, zero disabled text.
+    do {
+        var pickedZoom: ZoomStyle?
+        var toggledHUD = false
+        var toggledNotifications = false
+        var toggledDesktopIcons = false
+        var toggledShortcuts = false
+
+        let menu = NSHostingMenu(rootView: RecordingToolbarOptionsMenuContent(
+            zoomStyle: .follow,
+            showRecordingHUD: true,
+            hideNotifications: true,
+            hideDesktopIcons: false,
+            showKeyboardShortcuts: false,
+            onSelectZoomStyle: { pickedZoom = $0 },
+            onToggleShowRecordingHUD: { toggledHUD = true },
+            onToggleHideNotifications: { toggledNotifications = true },
+            onToggleHideDesktopIcons: { toggledDesktopIcons = true },
+            onToggleShowKeyboardShortcuts: { toggledShortcuts = true }
+        ))
+        menu.update()
+
+        let nonSeparators = menu.items.filter { !$0.isSeparatorItem }
+        check(nonSeparators.allSatisfy(\.isEnabled), "#80: options menu has no washed-out disabled text items")
+
+        let zoomHeader = nonSeparators.first(where: { $0.title == "Auto-Zoom Style" })
+        check(zoomHeader?.isSectionHeader == true, "#80: Auto-Zoom Style is a native section header")
+        check(nonSeparators.first(where: { $0.title == "Follow cursor" })?.state == .on, "#80: Follow cursor checked when active")
+        check(nonSeparators.first(where: { $0.title == "Clicks only" })?.state == .off, "#80: Clicks only unchecked when Follow cursor is active")
+
+        check(nonSeparators.first(where: { $0.title == "Show Recording Controls" }) == nil, "#80: Show Recording Controls renamed out of toolbar options menu")
+        check(nonSeparators.first(where: { $0.title == RecordingToolbarOptionsMenuContent.showHUDTitle })?.state == .on, "#80: Show Recording HUD checked when enabled")
+        check(nonSeparators.first(where: { $0.title == "Hide Notifications" })?.state == .on, "#80: Hide Notifications checked when enabled")
+        check(nonSeparators.first(where: { $0.title == "Hide Desktop Icons" })?.state == .off, "#80: Hide Desktop Icons unchecked when disabled")
+
+        let shortcutsHeader = nonSeparators.first(where: { $0.title == "Keyboard Shortcuts" })
+        check(shortcutsHeader?.isSectionHeader == true, "#80: Keyboard Shortcuts is a native section header")
+        let shortcutsItem = nonSeparators.first(where: { $0.title == "Show Keyboard Shortcuts in Recordings" })
+        check(shortcutsItem?.state == .off, "#80: Show Keyboard Shortcuts unchecked when disabled")
+        check(shortcutsItem?.subtitle == RecordingToolbarOptionsMenuContent.keyboardShortcutsSubtitle, "#80: shortcuts privacy note uses readable native menu item subtitle")
+
+        if let clicksItem = nonSeparators.first(where: { $0.title == "Clicks only" }) { triggerMenuItem(clicksItem) }
+        if let hudItem = nonSeparators.first(where: { $0.title == RecordingToolbarOptionsMenuContent.showHUDTitle }) { triggerMenuItem(hudItem) }
+        if let notifItem = nonSeparators.first(where: { $0.title == "Hide Notifications" }) { triggerMenuItem(notifItem) }
+        if let iconsItem = nonSeparators.first(where: { $0.title == "Hide Desktop Icons" }) { triggerMenuItem(iconsItem) }
+        if let shortcutsItem { triggerMenuItem(shortcutsItem) }
+
+        check(pickedZoom == .clicks, "#80: clicking Clicks only updates zoom style")
+        check(toggledHUD, "#80: clicking Show Recording HUD fires toggle action")
+        check(toggledNotifications, "#80: clicking Hide Notifications fires toggle action")
+        check(toggledDesktopIcons, "#80: clicking Hide Desktop Icons fires toggle action")
+        check(toggledShortcuts, "#80: clicking Show Keyboard Shortcuts fires toggle action")
+
+        let flippedMenu = NSHostingMenu(rootView: RecordingToolbarOptionsMenuContent(
+            zoomStyle: .clicks,
+            showRecordingHUD: false,
+            hideNotifications: false,
+            hideDesktopIcons: true,
+            showKeyboardShortcuts: true,
+            onSelectZoomStyle: { _ in },
+            onToggleShowRecordingHUD: {},
+            onToggleHideNotifications: {},
+            onToggleHideDesktopIcons: {},
+            onToggleShowKeyboardShortcuts: {}
+        ))
+        flippedMenu.update()
+        let flippedChecked = flippedMenu.items.filter { !$0.isSeparatorItem && $0.state == .on }.map(\.title)
+        check(
+            flippedChecked == ["Clicks only", "Hide Desktop Icons", "Show Keyboard Shortcuts in Recordings"],
+            "#80: flipped options menu checkmarks reflect every updated toggle and picker state"
+        )
+    }
+
+    // 3. Microphone menu: no duplicate System Default + (Default), native checkmarks, readable permission note.
+    let sampleDevices = [
+        RecordingAudioInputDevice(id: "built-in", name: "MacBook Pro Microphone", isDefault: true),
+        RecordingAudioInputDevice(id: "usb-mic", name: "Studio USB Mic", isDefault: false),
+    ]
+
+    do {
+        var pickedDevice: String??
+        let defaultSelectedMenu = NSHostingMenu(rootView: RecordingToolbarMicMenuContent(
+            availability: .notDetermined,
+            selectedDeviceID: nil,
+            devices: sampleDevices,
+            onSelectDevice: { pickedDevice = $0 }
+        ))
+        defaultSelectedMenu.update()
+
+        let nonSeparators = defaultSelectedMenu.items.filter { !$0.isSeparatorItem }
+        check(nonSeparators.allSatisfy(\.isEnabled), "#80: mic menu has no washed-out disabled text items")
+        let deviceItems = nonSeparators.filter { !$0.isSectionHeader }
+        check(
+            deviceItems.map(\.title) == ["MacBook Pro Microphone (Default)", "Studio USB Mic"],
+            "#80: mic menu lists each device once without a duplicate System Default row"
+        )
+        check(deviceItems.filter { $0.state == .on }.map(\.title) == ["MacBook Pro Microphone (Default)"], "#80: default device is checked when selectedDeviceID is nil")
+
+        let permissionHeader = nonSeparators.first(where: { $0.title == RecordingToolbarMicMenuContent.permissionNote })
+        check(permissionHeader?.isSectionHeader == true && permissionHeader?.isEnabled == true, "#80: mic permission note renders as readable native section header")
+
+        if let usbItem = deviceItems.first(where: { $0.title == "Studio USB Mic" }) {
+            triggerMenuItem(usbItem)
+        }
+        check(pickedDevice == .some("usb-mic"), "#80: selecting non-default mic passes its device ID")
+
+        var resetToDefault: String??
+        let usbSelectedMenu = NSHostingMenu(rootView: RecordingToolbarMicMenuContent(
+            availability: .available,
+            selectedDeviceID: "usb-mic",
+            devices: sampleDevices,
+            onSelectDevice: { resetToDefault = $0 }
+        ))
+        usbSelectedMenu.update()
+        let usbNonSeparators = usbSelectedMenu.items.filter { !$0.isSeparatorItem }
+        check(usbNonSeparators.filter { $0.state == .on }.map(\.title) == ["Studio USB Mic"], "#80: explicit non-default mic shows checkmark")
+        check(usbNonSeparators.first(where: { $0.title == RecordingToolbarMicMenuContent.permissionNote }) == nil, "#80: permission note hidden once microphone access is authorized")
+        if let defaultItem = usbNonSeparators.first(where: { $0.title == "MacBook Pro Microphone (Default)" }) {
+            triggerMenuItem(defaultItem)
+        }
+        check(resetToDefault == .some(nil), "#80: selecting the default mic stores nil to follow macOS default")
+
+        let emptyMenu = NSHostingMenu(rootView: RecordingToolbarMicMenuContent(
+            availability: .available,
+            selectedDeviceID: nil,
+            devices: [],
+            onSelectDevice: { _ in }
+        ))
+        emptyMenu.update()
+        let emptyItems = emptyMenu.items.filter { !$0.isSeparatorItem }
+        check(emptyItems.map(\.title) == ["System Default"] && emptyItems.first?.state == .on, "#80: empty device list falls back to checked System Default")
+    }
+
+    // 4. Microphone unavailable menu: readable native header + action subtitle (no disabled text items).
+    do {
+        var openedSettings = false
+        let unavailableMenu = NSHostingMenu(rootView: RecordingToolbarMicUnavailableMenuContent(
+            onOpenSettings: { openedSettings = true }
+        ))
+        unavailableMenu.update()
+        let nonSeparators = unavailableMenu.items.filter { !$0.isSeparatorItem }
+        check(nonSeparators.allSatisfy(\.isEnabled), "#80: mic unavailable menu has no disabled text items")
+        check(nonSeparators.first(where: { $0.title == "Microphone access off" })?.isSectionHeader == true, "#80: mic unavailable header is a native section header")
+        let openItem = nonSeparators.first(where: { $0.title == "Open Microphone Settings…" })
+        check(openItem?.subtitle?.isEmpty == false, "#80: mic unavailable settings button carries a readable subtitle")
+        if let openItem { triggerMenuItem(openItem) }
+        check(openedSettings, "#80: mic unavailable settings button invokes onOpenSettings")
+    }
+
+    // 5. Toolbar horizontal stability when system audio or mic icon toggles.
+    do {
+        func measureToolbarWidth(_ state: RecordingToolbarState) -> Double {
+            let hostingView = NSHostingView(rootView: RecordingToolbarView(state: state))
+            hostingView.layoutSubtreeIfNeeded()
+            return Double(hostingView.fittingSize.width)
+        }
+
+        let audioOn = RecordingToolbarState(
+            mode: .area,
+            isMicrophoneEnabled: false,
+            microphoneAvailability: .notDetermined,
+            availableMicrophones: sampleDevices,
+            isSystemAudioEnabled: true,
+            countdownDuration: .three,
+            zoomStyle: .follow
+        )
+        var audioOff = audioOn
+        audioOff.isSystemAudioEnabled = false
+
+        let onWidth = measureToolbarWidth(audioOn)
+        let offWidth = measureToolbarWidth(audioOff)
+        check(abs(onWidth - offWidth) < 0.01, "#80: toggling system audio preserves toolbar width (\(onWidth) vs \(offWidth))")
+
+        var micOnNotDetermined = audioOn
+        micOnNotDetermined.isMicrophoneEnabled = true
+        let micOnWidth = measureToolbarWidth(micOnNotDetermined)
+        check(abs(onWidth - micOnWidth) < 0.01, "#80: toggling microphone icon without level bars preserves toolbar width (\(onWidth) vs \(micOnWidth))")
+    }
+
+    if let screenshotDir {
+        try FileManager.default.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+        try renderToolbarMenuStateScreenshots(to: screenshotDir, sampleDevices: sampleDevices)
+    }
+}
+
+private func renderToolbarMenuStateScreenshots(
+    to dir: URL,
+    sampleDevices: [RecordingAudioInputDevice]
+) throws {
+    let appearances: [(suffix: String, appearance: NSAppearance.Name)] = [
+        ("light", .aqua),
+        ("dark", .darkAqua),
+    ]
+
+    let audioOnState = RecordingToolbarState(
+        mode: .area,
+        isMicrophoneEnabled: true,
+        microphoneAvailability: .available,
+        microphoneLevel: 0.62,
+        selectedMicrophoneDeviceID: nil,
+        availableMicrophones: sampleDevices,
+        isSystemAudioEnabled: true,
+        countdownDuration: .three,
+        zoomStyle: .follow,
+        showRecordingControls: true,
+        hideNotifications: true,
+        hideDesktopIcons: false,
+        showKeyboardShortcuts: false
+    )
+    var audioOffState = audioOnState
+    audioOffState.isSystemAudioEnabled = false
+
+    let countdownMenu = NSHostingMenu(rootView: RecordingToolbarCountdownMenuContent(
+        selection: .three,
+        onSelect: { _ in }
+    ))
+    let optionsMenu = NSHostingMenu(rootView: RecordingToolbarOptionsMenuContent(
+        zoomStyle: .follow,
+        showRecordingHUD: true,
+        hideNotifications: true,
+        hideDesktopIcons: false,
+        showKeyboardShortcuts: false,
+        onSelectZoomStyle: { _ in },
+        onToggleShowRecordingHUD: {},
+        onToggleHideNotifications: {},
+        onToggleHideDesktopIcons: {},
+        onToggleShowKeyboardShortcuts: {}
+    ))
+    let micMenu = NSHostingMenu(rootView: RecordingToolbarMicMenuContent(
+        availability: .notDetermined,
+        selectedDeviceID: nil,
+        devices: sampleDevices,
+        onSelectDevice: { _ in }
+    ))
+
+    let countdownEntries = ToolbarMenuSnapshotEntry.capture(from: countdownMenu)
+    let optionsEntries = ToolbarMenuSnapshotEntry.capture(from: optionsMenu)
+    let micEntries = ToolbarMenuSnapshotEntry.capture(from: micMenu)
+
+    for entry in appearances {
+        let isDark = entry.appearance == .darkAqua
+        let backdrop = LinearGradient(
+            colors: isDark
+                ? [Color(red: 0.12, green: 0.15, blue: 0.22), Color(red: 0.18, green: 0.16, blue: 0.28)]
+                : [Color(red: 0.78, green: 0.85, blue: 0.94), Color(red: 0.88, green: 0.84, blue: 0.93)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+
+        let toolbarComparison = ZStack {
+            backdrop
+            VStack(spacing: 18) {
+                VStack(spacing: 5) {
+                    Text("System Audio: On")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    RecordingToolbarView(state: audioOnState)
+                        .environment(\.recordingSurfaceUsesMaterial, true)
+                        .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
+                }
+
+                VStack(spacing: 5) {
+                    Text("System Audio: Off (identical width, zero shift)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    RecordingToolbarView(state: audioOffState)
+                        .environment(\.recordingSurfaceUsesMaterial, true)
+                        .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
+                }
+            }
+            .padding(20)
+        }
+        try renderOffscreenView(
+            toolbarComparison,
+            size: CGSize(width: 740, height: 196),
+            appearance: entry.appearance,
+            to: dir.appending(path: "toolbar-system-audio-\(entry.suffix).png")
+        )
+
+        let menusShowcase = ZStack {
+            backdrop
+            HStack(alignment: .top, spacing: 18) {
+                ToolbarMenuSnapshotCardView(title: "Countdown", entries: countdownEntries)
+                ToolbarMenuSnapshotCardView(title: "Options", entries: optionsEntries)
+                ToolbarMenuSnapshotCardView(title: "Microphone", entries: micEntries)
+            }
+            .padding(24)
+        }
+        try renderOffscreenView(
+            menusShowcase,
+            size: CGSize(width: 960, height: 340),
+            appearance: entry.appearance,
+            to: dir.appending(path: "toolbar-menus-\(entry.suffix).png")
+        )
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -10341,6 +10779,7 @@ struct RecordingCoreTestRunner {
         var recordingStartScreenshotDir: URL?
         var cleanRecordingsScreenshotDir: URL?
         var shortcutOverlayScreenshotDir: URL?
+        var toolbarMenuStateScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -10355,6 +10794,9 @@ struct RecordingCoreTestRunner {
         }
         if let flagIndex = args.firstIndex(of: "--save-shortcut-overlay-screenshots"), flagIndex + 1 < args.count {
             shortcutOverlayScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-toolbar-menu-state-screenshots"), flagIndex + 1 < args.count {
+            toolbarMenuStateScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -10382,6 +10824,7 @@ struct RecordingCoreTestRunner {
             try await testPausedSegmentTimelineIssue47Review()
             try await testPausedSegmentSecondReviewIssue47()
             try await testRecordingStartIssue48(screenshotDir: recordingStartScreenshotDir)
+            try testToolbarMenuStateIssue80(screenshotDir: toolbarMenuStateScreenshotDir)
             try await testCleanRecordingsIssue49(screenshotDir: cleanRecordingsScreenshotDir)
             try await testIssue49ReviewExtras()
             try await testShortcutOverlayIssue51(screenshotDir: shortcutOverlayScreenshotDir)

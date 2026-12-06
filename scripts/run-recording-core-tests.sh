@@ -127,6 +127,10 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarToggleButtonStyle.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingMicLevelBarsView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarModePicker.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarCountdownMenuContent.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarOptionsMenuContent.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarMicMenuContent.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarMicUnavailableMenuContent.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarMicControl.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarHostView.swift" \
