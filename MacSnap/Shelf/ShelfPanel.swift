@@ -66,6 +66,9 @@ final class ShelfPanel: NSPanel {
         )
         hostingView.frame = NSRect(origin: .zero, size: initialFrame.size)
         hostingView.autoresizingMask = [.width, .height]
+        // The panel frame is computed by `targetFrame`; don't let SwiftUI's minimum size
+        // grow the window (AppKit grows it downward from the top-left, off the screen).
+        hostingView.sizingOptions = []
         contentView = hostingView
     }
 

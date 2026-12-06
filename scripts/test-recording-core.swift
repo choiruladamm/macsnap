@@ -8126,6 +8126,25 @@ private func testRecordingStartIssue48(screenshotDir: URL?) async throws {
         )
         checkApprox(Double(toolbarOrigin.x), (1440 - 620) / 2.0, "#48: toolbar centers horizontally on active screen")
         checkApprox(Double(toolbarOrigin.y), 98, "#48: toolbar sits above bottom of visibleFrame")
+
+        // Placed before SwiftUI sized it (height 0), then grown to 44: bottom edge stays put, fully on screen.
+        let screen = CGRect(x: 0, y: 0, width: 1470, height: 923)
+        let placed = RecordingToolbarController.origin(panelSize: CGSize(width: 637, height: 0), visibleFrame: screen)
+        let grown = RecordingToolbarController.anchoredOrigin(
+            panelSize: CGSize(width: 637, height: 44),
+            anchorMidX: placed.x + 637 / 2,
+            anchorMinY: placed.y,
+            visibleFrame: screen
+        )
+        checkApprox(Double(grown.y), Double(placed.y), "toolbar keeps its bottom edge when it grows after placement")
+        check(grown.y >= screen.minY && grown.y + 44 <= screen.maxY, "grown toolbar stays inside visibleFrame")
+        let dragged = RecordingToolbarController.anchoredOrigin(
+            panelSize: CGSize(width: 637, height: 70),
+            anchorMidX: 300,
+            anchorMinY: 900,
+            visibleFrame: screen
+        )
+        check(dragged.x >= 12 && dragged.y + 70 <= screen.maxY - 12 + 0.5, "anchored toolbar clamps inside the screen after a drag near an edge")
     }
 
     // 6. Coordinator toolbar lifecycle + countdown .off skips countdown.

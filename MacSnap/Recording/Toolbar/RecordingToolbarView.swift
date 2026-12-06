@@ -211,5 +211,8 @@ struct RecordingToolbarView: View {
         .frame(height: 44)
         .fixedSize()
         .modifier(RecordingHUDBackground())
+        // Drag empty toolbar areas to move the panel; buttons keep their own clicks.
+        .gesture(WindowDragGesture())
+        .allowsWindowActivationEvents()
     }
 }

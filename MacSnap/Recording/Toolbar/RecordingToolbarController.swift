@@ -20,9 +20,13 @@ final class RecordingToolbarController {
     )
     private var keyMonitor: Any?
     private var resizeObservation: (any NSObjectProtocol)?
+    private var moveObservation: (any NSObjectProtocol)?
     private var onStartRecording: ((RecordingSourceMode) -> Void)?
     private var isPositioning = false
+    /// Horizontal center and bottom edge the panel keeps when SwiftUI resizes it.
+    /// AppKit keeps the top-left corner on resize, which would push a growing panel off the bottom of the screen.
     private var anchorMidX: CGFloat?
+    private var anchorMinY: CGFloat?
 
     var isVisible: Bool {
         panel?.isVisible == true
@@ -46,6 +50,7 @@ final class RecordingToolbarController {
             let origin = Self.origin(panelSize: size, visibleFrame: screen.visibleFrame)
             panel.setFrame(CGRect(origin: origin, size: size), display: true)
             anchorMidX = panel.frame.midX
+            anchorMinY = panel.frame.minY
             isPositioning = false
         }
 
@@ -136,18 +141,57 @@ final class RecordingToolbarController {
             object: panel,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.keepHorizontalCenter() }
+            MainActor.assumeIsolated { self?.keepAnchored() }
+        }
+        moveObservation = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.adoptUserMove() }
         }
         return panel
     }
 
-    private func keepHorizontalCenter() {
-        guard !isPositioning, let panel, let anchorMidX else { return }
-        let x = (anchorMidX - panel.frame.width * 0.5).rounded()
-        guard abs(panel.frame.minX - x) >= 0.5 else { return }
+    private func keepAnchored() {
+        guard !isPositioning, let panel, let anchorMidX, let anchorMinY else { return }
+        let origin = Self.anchoredOrigin(
+            panelSize: panel.frame.size,
+            anchorMidX: anchorMidX,
+            anchorMinY: anchorMinY,
+            visibleFrame: panel.screen?.visibleFrame
+        )
+        guard abs(panel.frame.minX - origin.x) >= 0.5 || abs(panel.frame.minY - origin.y) >= 0.5 else { return }
         isPositioning = true
-        panel.setFrameOrigin(CGPoint(x: x, y: panel.frame.minY))
+        panel.setFrameOrigin(origin)
         isPositioning = false
+    }
+
+    /// A drag by the user becomes the new anchor, so later resizes don't snap the panel back.
+    private func adoptUserMove() {
+        guard !isPositioning, let panel else { return }
+        anchorMidX = panel.frame.midX
+        anchorMinY = panel.frame.minY
+    }
+
+    /// Keeps the bottom edge and horizontal center fixed, clamped so the whole panel stays on screen.
+    nonisolated static func anchoredOrigin(
+        panelSize: CGSize,
+        anchorMidX: CGFloat,
+        anchorMinY: CGFloat,
+        visibleFrame: CGRect?
+    ) -> CGPoint {
+        var x = Double(anchorMidX) - Double(panelSize.width) * 0.5
+        var y = Double(anchorMinY)
+        if let visibleFrame {
+            let minX = Double(visibleFrame.minX) + edgeInset
+            let maxX = max(minX, Double(visibleFrame.maxX) - edgeInset - Double(panelSize.width))
+            let minY = Double(visibleFrame.minY) + edgeInset
+            let maxY = max(minY, Double(visibleFrame.maxY) - edgeInset - Double(panelSize.height))
+            x = min(max(x, minX), maxX)
+            y = min(max(y, minY), maxY)
+        }
+        return CGPoint(x: x.rounded(), y: y.rounded())
     }
 
     private func triggerRecord(mode: RecordingSourceMode) {
