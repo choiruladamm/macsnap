@@ -117,7 +117,10 @@ struct RecordingEditorView: View {
             return
         }
 
+        // Reuse only a model that finished loading: a URL open can bump `openRequestID` right after the window
+        // appears, cancelling the first load mid-way, and an unloaded model would then stay on "Loading…".
         if let existing = model,
+           existing.isLoaded,
            existing.loadErrorMessage == nil,
            !existing.wasMasterTrashed,
            RecordingEditorOpenDecision.isSameFile(existing.masterVideoURL, targetURL) {
