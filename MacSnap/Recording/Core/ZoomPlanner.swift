@@ -1,17 +1,19 @@
 import Foundation
 
-/// Pure, deterministic auto-zoom planner converting an F8a `RecordingEventLog` into
+/// Pure, deterministic shot-based auto-zoom planner converting an F8a `RecordingEventLog` into
 /// non-overlapping, keyframed `ZoomSegment` sessions.
 ///
-/// Supports two planning styles (`config.style`):
+/// Both planning styles (`config.style`) produce discrete still shots joined by decisive eased
+/// transitions (`ZoomCameraTimeline`), snapping zoom to a small palette (full frame `1.0×`,
+/// overview `1.4×` / wide `1.25×`, and the user's zoom level) with `≥ 0.3×` intra-session
+/// hysteresis and predictive cut timing:
 /// - **Follow cursor (`.follow`, default)**: treats clicks, drags, scrolls, typing bursts, and
 ///   purposeful cursor motion (`> 0.05 frame/s` sustained `≥ 0.15 s`, ignoring sub-0.005 jitter)
-///   as activity; zooms in quickly, bridges gaps `< 3.0 s`, fits the `±2 s` cursor window clamped
-///   to `[1.25×, user zoom level]`, slew-rate limits intra-session zoom changes (`≤ 0.25×/s`),
-///   and emits sparse dead-zone-aligned keyframes so `ZoomCameraTimeline` follows calmly.
+///   as activity; zooms in quickly, bridges gaps `< 3.0 s`, and partitions the cursor path offline
+///   into long still shots that cut before the cursor leaves the inner 80% safe area.
 /// - **Clicks only (`.clicks`)**: uses explicit triggers (click, drag, scroll, typing burst, and
-///   deliberate hover dwell clusters); cursor motion alone never zooms. Wide stretches that need
-///   `< 1.25×` stay zoomed at a `1.25×` panning overview instead of dropping clicks.
+///   deliberate hover dwell clusters); cursor motion alone never zooms. Wide stretches stay zoomed
+///   at a `1.25×` overview instead of dropping clicks.
 nonisolated enum ZoomPlanner {
     private struct FocusWaypoint {
         let time: Double
@@ -32,19 +34,77 @@ nonisolated enum ZoomPlanner {
         }
     }
 
-    private struct FocalStop {
-        var time: Double
-        var lastTime: Double
-        var sumX: Double
-        var sumY: Double
-        var count: Double
-        var primarySource: ZoomSegment.Source
-        var forcedMaxZoom: Double?
-        var waypoints: [FocusWaypoint]
+    private struct ZoomPalette {
+        let userZoom: Double
+        let midZoom: Double?
+        let wideZoom: Double
 
-        var centroid: ZoomFocusPoint {
-            ZoomFocusPoint(x: sumX / count, y: sumY / count).clampedUnit
+        init(config: ZoomPlannerConfig) {
+            let upper = max(1.0, config.zoomLevel)
+            let wide = min(max(1.0, config.minAdaptiveZoomLevel), upper)
+            self.userZoom = upper
+            self.wideZoom = wide
+            if upper - 1.40 >= ZoomPlanner.minIntraSessionZoomDelta - 1e-6 && 1.40 > wide + 1e-6 {
+                self.midZoom = 1.40
+            } else {
+                self.midZoom = nil
+            }
         }
+
+        /// Candidate zoom levels ordered from tightest to widest.
+        var allLevelsDescending: [Double] {
+            var levels: [Double] = [userZoom]
+            if let midZoom {
+                levels.append(midZoom)
+            }
+            if wideZoom < (levels.last ?? userZoom) - 1e-6 {
+                levels.append(wideZoom)
+            }
+            return levels
+        }
+
+        /// Candidate zoom levels allowed after `previousZoom` without violating the `≥ 0.3×` rule.
+        func allowedLevels(after previousZoom: Double?) -> [Double] {
+            guard let prev = previousZoom else { return allLevelsDescending }
+            return allLevelsDescending.filter { z in
+                abs(z - prev) < 1e-6 || abs(z - prev) >= ZoomPlanner.minIntraSessionZoomDelta - 1e-6
+            }
+        }
+    }
+
+    private struct FitResult {
+        let fits: Bool
+        let center: ZoomFocusPoint
+    }
+
+    private struct ClickShot {
+        var actionStartTime: Double
+        var actionEndTime: Double
+        var points: [ZoomFocusPoint]
+        var hasDrag: Bool
+        var zoom: Double
+        var center: ZoomFocusPoint
+        var cutTime: Double
+    }
+
+    private struct FollowPathPoint {
+        let t: Double
+        let focus: ZoomFocusPoint
+        let isClick: Bool
+        let isDrag: Bool
+        var speed: Double
+    }
+
+    private struct FollowShot {
+        var departureIndex: Int
+        var landingIndex: Int
+        var endIndex: Int
+        var points: [ZoomFocusPoint]
+        var firstClickTime: Double?
+        var lastClickTime: Double?
+        var zoom: Double
+        var center: ZoomFocusPoint
+        var cutTime: Double
     }
 
     private struct AttentionTrigger {
@@ -115,10 +175,19 @@ nonisolated enum ZoomPlanner {
     private static let speedLookbackSeconds = 0.08
     private static let dragWaypointIntervalSeconds = 0.25
     private static let minTrimmedTailSeconds = 0.45
-    private static let overviewZoomLevel = 1.25
     private static let outroZoomOutMarginSeconds = 1.0
-    private static let maxIntraSessionZoomRate = 0.25
-    private static let bigJumpPanLeadSeconds = 0.42
+    /// Minimum zoom change allowed between consecutive shots inside a session.
+    private static let minIntraSessionZoomDelta = 0.30
+    /// Safe-area margin per side (0.10 => inner 80% of the viewport).
+    private static let shotSafeMargin = 0.10
+    /// Minimum stillness between consecutive camera transitions (with safety margin above 1.0 s).
+    private static let minShotStillnessSeconds = 1.05
+    /// Minimum target shot length before merging into a wider shot.
+    private static let minShotLengthSeconds = 1.20
+    /// Minimum pure-pan displacement so every emitted move clearly lasts 0.35–0.8 s.
+    private static let minPurePanDistance = 0.04
+    /// Rapid cross-screen gap threshold (~D_max 0.68 + stillness 1.0 + settleLead 0.15).
+    private static let rapidWideJumpGapSeconds = 1.85
 
     // Follow-cursor constants
     private static let followMotionSpeedThreshold = 0.05
@@ -129,10 +198,10 @@ nonisolated enum ZoomPlanner {
     private static let followIdleZoomOutSeconds = 2.0
     private static let followMinUnzoomedSegmentGapSeconds = 3.4
     private static let followOutroZoomOutMarginSeconds = 0.65
-    private static let followAdaptiveZoomMargin = 0.165
     private static let followGridStepSeconds = 0.05
-    private static let followMinZoomKeyframeDelta = 0.05
-    private static let followMinZoomKeyframeInterval = 0.35
+    private static let followFastTransitSpeed = 0.30
+    private static let followFastTransitMaxDuration = 1.30
+    private static let followFastTransitMinDistance = 0.22
 
     static func plan(
         log: RecordingEventLog,
@@ -174,12 +243,6 @@ nonisolated enum ZoomPlanner {
         duration: Double,
         config: ZoomPlannerConfig
     ) -> [ZoomSegment] {
-        let normalizedSamples = normalizeCursorSamples(
-            log.cursorSamples,
-            videoWidth: videoWidth,
-            videoHeight: videoHeight,
-            duration: duration
-        )
         let triggers = extractTriggers(
             events: log.events,
             cursorSamples: log.cursorSamples,
@@ -195,10 +258,8 @@ nonisolated enum ZoomPlanner {
         guard !rawSessions.isEmpty else { return [] }
 
         let bridgedSessions = bridgePumpingSessions(rawSessions, config: config)
-        let hasInsideCursorSamples = normalizedSamples.contains(where: \.inside)
         return emitSegments(
             from: bridgedSessions,
-            hasCursorSamples: hasInsideCursorSamples,
             duration: duration,
             config: config
         )
@@ -889,67 +950,126 @@ nonisolated enum ZoomPlanner {
         return bridged
     }
 
-    // MARK: - Stage 4: Per-Keyframe Adaptive Framing & Segment Emission (Clicks Only)
+    // MARK: - Shared Shot Geometry & Snapping
 
-    /// Minimum lead-in (seconds) needed for `ZoomCameraTimeline`'s zoom spring to cross `1.20×`
-    /// (targeting `1.21×` for margin) when entering from `1.0×`.
-    private static func requiredZoomInLeadIn(
-        forTargetZoom targetZoom: Double,
-        baseLeadIn: Double
-    ) -> Double {
-        let safeBase = max(0.0, baseLeadIn)
-        guard targetZoom > 1.21 else { return max(safeBase, 0.45) }
-        let targetScale = 1.0 / targetZoom
-        let thresholdScale = 1.0 / 1.21
-        let progress = min(max((1.0 - thresholdScale) / (1.0 - targetScale), 0.0), 0.99)
-        var u = 1.5
-        for _ in 0..<8 {
-            let expNegU = exp(-u)
-            let f = 1.0 - (1.0 + u) * expNegU - progress
-            let df = u * expNegU
-            guard df > 1e-9 else { break }
-            u = max(0.05, u - f / df)
+    private static func fitBoundingBox(
+        minX: Double,
+        maxX: Double,
+        minY: Double,
+        maxY: Double,
+        zoom: Double,
+        margin: Double
+    ) -> FitResult {
+        let safeZoom = max(1.0, zoom)
+        let span = 1.0 / safeZoom
+        let pad = span * margin
+
+        let reqLeft = max(0.0, minX - pad)
+        let reqRight = min(1.0, maxX + pad)
+        let reqTop = max(0.0, minY - pad)
+        let reqBottom = min(1.0, maxY + pad)
+
+        let xMin = max(0.0, reqRight - span)
+        let xMax = min(1.0 - span, reqLeft)
+        let yMin = max(0.0, reqBottom - span)
+        let yMax = min(1.0 - span, reqTop)
+
+        let fits = (xMin <= xMax + 1e-6) && (yMin <= yMax + 1e-6)
+        let desiredOriginX = (minX + maxX) * 0.5 - span * 0.5
+        let desiredOriginY = (minY + maxY) * 0.5 - span * 0.5
+
+        let originX: Double
+        let originY: Double
+        if fits {
+            let safeXMin = min(xMin, xMax)
+            let safeXMax = max(xMin, xMax)
+            let safeYMin = min(yMin, yMax)
+            let safeYMax = max(yMin, yMax)
+            originX = min(max(desiredOriginX, safeXMin), safeXMax)
+            originY = min(max(desiredOriginY, safeYMin), safeYMax)
+        } else {
+            originX = min(max(desiredOriginX, 0.0), 1.0 - span)
+            originY = min(max(desiredOriginY, 0.0), 1.0 - span)
         }
-        let springOmega = ZoomCameraTimeline.Config.default.zoomOmega
-        return max(safeBase, u / springOmega)
+
+        let center = ZoomFocusPoint(
+            x: originX + span * 0.5,
+            y: originY + span * 0.5
+        ).clamped(forZoomLevel: safeZoom)
+        return FitResult(fits: fits, center: center)
     }
 
-    /// Applies a bidirectional min-envelope slew limiter so `|zooms[j] - zooms[i]| <= maxRate * |times[j] - times[i]|`
-    /// while never exceeding the raw adaptive zoom needed to frame local activity.
-    private static func slewLimitZooms(
-        times: [Double],
-        rawZooms: [Double],
-        maxRate: Double,
-        lowerZoom: Double,
-        upperZoom: Double
-    ) -> [Double] {
-        guard times.count == rawZooms.count, times.count > 1, maxRate > 0 else { return rawZooms }
-        var result = rawZooms
-        for idx in stride(from: result.count - 2, through: 0, by: -1) {
-            let dt = max(0.0, times[idx + 1] - times[idx])
-            result[idx] = min(result[idx], result[idx + 1] + maxRate * dt)
+    private static func fitPoints(
+        _ points: [ZoomFocusPoint],
+        zoom: Double,
+        margin: Double
+    ) -> FitResult {
+        guard let first = points.first else {
+            return FitResult(fits: true, center: ZoomFocusPoint.center.clamped(forZoomLevel: zoom))
         }
-        for idx in 1..<result.count {
-            let dt = max(0.0, times[idx] - times[idx - 1])
-            result[idx] = min(result[idx], result[idx - 1] + maxRate * dt)
+        var minX = first.clampedUnit.x
+        var maxX = minX
+        var minY = first.clampedUnit.y
+        var maxY = minY
+        for pt in points.dropFirst() {
+            let c = pt.clampedUnit
+            minX = min(minX, c.x)
+            maxX = max(maxX, c.x)
+            minY = min(minY, c.y)
+            maxY = max(maxY, c.y)
         }
-        return result.map { z in
-            let clamped = min(max(z, lowerZoom), upperZoom)
-            let rounded = (clamped * 100.0).rounded() / 100.0
-            return min(max(rounded, lowerZoom), upperZoom)
-        }
+        return fitBoundingBox(minX: minX, maxX: maxX, minY: minY, maxY: maxY, zoom: zoom, margin: margin)
     }
+
+    private static func isPointInsideShot(
+        _ point: ZoomFocusPoint,
+        center: ZoomFocusPoint,
+        zoom: Double,
+        margin: Double
+    ) -> Bool {
+        isPoint(point, insideRect: CameraRect.clamped(centerX: center.x, centerY: center.y, zoom: zoom), margin: margin)
+    }
+
+    private static func isPoint(_ point: ZoomFocusPoint, insideRect rect: CameraRect, margin: Double) -> Bool {
+        let pt = point.clampedUnit
+        let padX = rect.width * margin
+        let padY = rect.height * margin
+        let reqLeft = max(0.0, pt.x - padX)
+        let reqRight = min(1.0, pt.x + padX)
+        let reqTop = max(0.0, pt.y - padY)
+        let reqBottom = min(1.0, pt.y + padY)
+        let leftTol = reqLeft == 0.0 ? 0.005 : 1e-6
+        let rightTol = reqRight == 1.0 ? 0.005 : 1e-6
+        let topTol = reqTop == 0.0 ? 0.005 : 1e-6
+        let bottomTol = reqBottom == 1.0 ? 0.005 : 1e-6
+        return rect.x <= reqLeft + leftTol
+            && (rect.x + rect.width) >= reqRight - rightTol
+            && rect.y <= reqTop + topTol
+            && (rect.y + rect.height) >= reqBottom - bottomTol
+    }
+
+    private static func relativeZoomFactor(for targetZoom: Double, segmentZoom: Double) -> Double? {
+        guard segmentZoom > 1.0, segmentZoom - targetZoom >= 0.01 else { return nil }
+        // Floor to 5 decimal places so `segmentZoom * factor` never drifts above `targetZoom`
+        // (e.g. `1.4 / 1.8` stays `<= 1.4000`).
+        let raw = targetZoom / segmentZoom
+        let floored = floor(raw * 100_000.0) / 100_000.0
+        return min(max(floored, 0.1), 1.0)
+    }
+
+    // MARK: - Stage 4: Shot Planning & Segment Emission (Clicks Only)
 
     private static func emitSegments(
         from sessions: [MutableSession],
-        hasCursorSamples: Bool,
         duration: Double,
         config: ZoomPlannerConfig
     ) -> [ZoomSegment] {
         var segments: [ZoomSegment] = []
         segments.reserveCapacity(sessions.count)
 
+        let palette = ZoomPalette(config: config)
         let outroCap = duration - outroZoomOutMarginSeconds
+        var prevSegmentLastSettle = -Double.infinity
 
         for session in sessions {
             let minStart = segments.last?.endTime ?? 0.0
@@ -965,32 +1085,85 @@ nonisolated enum ZoomPlanner {
                 end = min(end, max(minAllowedEnd, outroCap))
             }
 
-            // Compute initial adaptive framing first so low-zoom overview starts can pull
-            // `start` slightly earlier for the spring to reach >= 1.2x by the first click.
-            let preview = buildAdaptiveKeyframes(
+            // Judge micro-segments by the action-anchored start, not the predictive lead-in, so a
+            // click right before EOF is still dropped instead of flickering in and out.
+            guard (end - baseStart) >= config.minSegmentDurationSeconds else { continue }
+
+            let prevSegment = segments.last
+            let isAdjacentToPrev = prevSegment.map { (baseStart - $0.endTime) <= 0.02 } ?? false
+            let entryFromCenter = isAdjacentToPrev
+                ? (prevSegment?.focus(at: prevSegment?.endTime ?? 0.0) ?? .center)
+                : .center
+            let entryFromZoom = isAdjacentToPrev
+                ? (prevSegment?.targetZoomLevel(at: prevSegment?.endTime ?? 0.0) ?? 1.0)
+                : 1.0
+
+            var shots = planClicksShots(
                 waypoints: session.waypoints,
-                startTime: baseStart,
-                endTime: end,
-                hasCursorSamples: hasCursorSamples,
+                palette: palette,
+                previousSessionZoom: isAdjacentToPrev ? entryFromZoom : nil,
                 config: config
             )
-            let initialEffectiveZoom = max(
-                1.0,
-                preview.segmentZoom * (preview.keyframes.first?.zoomFactor ?? 1.0)
-            )
-            let firstTriggerTime = session.waypoints.first?.time ?? baseStart
-            let neededLeadIn = requiredZoomInLeadIn(
-                forTargetZoom: initialEffectiveZoom,
-                baseLeadIn: config.leadInSeconds
-            )
-            let adjustedStart = min(baseStart, max(minStart, max(0.0, firstTriggerTime - neededLeadIn)))
+            guard !shots.isEmpty else { continue }
 
-            // If dynamic overview lead-in pulled `adjustedStart` earlier, preserve the
-            // anti-pump gap against the previously emitted segment.
-            if adjustedStart < baseStart - 1e-6, let prevIndex = segments.indices.last {
+            // Predictively time Shot 0 so the transition finishes `config.leadInSeconds` (~0.15–0.18 s)
+            // before the first action in the session.
+            let firstActionTime = shots[0].actionStartTime
+            let entryDuration = ZoomCameraTimeline.transitionDuration(
+                fromCenter: entryFromCenter,
+                fromZoom: entryFromZoom,
+                toCenter: shots[0].center,
+                toZoom: shots[0].zoom
+            )
+            let settleLead = max(0.0, config.leadInSeconds)
+            let desiredStart: Double
+            if isAdjacentToPrev {
+                let earliestAfterPrev = prevSegmentLastSettle + minShotStillnessSeconds
+                desiredStart = max(minStart, max(earliestAfterPrev, firstActionTime - entryDuration - settleLead))
+                // For adjacent segments, keep the segment starting at `minStart` (seamless seam)
+                // and put any pan cut at `desiredStart` inside the segment.
+            } else {
+                desiredStart = max(minStart, max(0.0, firstActionTime - entryDuration - settleLead))
+            }
+
+            let adjustedStart: Double
+            if isAdjacentToPrev {
+                adjustedStart = minStart
+                // If adjacent segment starts with the same pose as previous segment, carry it seamlessly;
+                // otherwise place the cut at `desiredStart` (anchored inside the segment).
+                if shots[0].zoom == entryFromZoom
+                    && shots[0].center.distance(to: entryFromCenter) < minPurePanDistance {
+                    shots[0].center = entryFromCenter
+                    shots[0].cutTime = adjustedStart
+                } else {
+                    let cutT = min(end - 0.1, max(adjustedStart, desiredStart))
+                    if cutT > adjustedStart + 0.02 {
+                        let holdShot = ClickShot(
+                            actionStartTime: adjustedStart,
+                            actionEndTime: adjustedStart,
+                            points: [entryFromCenter],
+                            hasDrag: false,
+                            zoom: entryFromZoom,
+                            center: entryFromCenter,
+                            cutTime: adjustedStart
+                        )
+                        shots[0].cutTime = cutT
+                        shots.insert(holdShot, at: 0)
+                    } else {
+                        shots[0].cutTime = adjustedStart
+                    }
+                }
+            } else {
+                adjustedStart = min(baseStart, desiredStart)
+                shots[0].cutTime = adjustedStart
+            }
+
+            // If predictive lead-in pulled `adjustedStart` earlier, preserve the anti-pump gap
+            // against the previously emitted segment.
+            if !isAdjacentToPrev && adjustedStart < baseStart - 1e-6, let prevIndex = segments.indices.last {
                 var prev = segments[prevIndex]
                 let prevFocus = prev.focus(at: prev.endTime)
-                let nextFocus = session.firstFocus
+                let nextFocus = shots[0].center
                 let sameArea = isWithinViewport(nextFocus, of: prevFocus, zoom: config.zoomLevel)
                 let requiredGap = sameArea ? sameAreaAntiPumpGap(for: config) : max(0.0, config.antiPumpMinGapSeconds)
                 let currentGap = adjustedStart - prev.endTime
@@ -1028,19 +1201,54 @@ nonisolated enum ZoomPlanner {
                 continue
             }
 
-            let (sessionZoom, primaryFocus, keyframes): (Double, ZoomFocusPoint, [ZoomFocusKeyframe])
-            if abs(adjustedStart - baseStart) > 1e-6 {
-                (sessionZoom, primaryFocus, keyframes) = buildAdaptiveKeyframes(
-                    waypoints: session.waypoints,
-                    startTime: adjustedStart,
-                    endTime: end,
-                    hasCursorSamples: hasCursorSamples,
-                    config: config
-                )
+            // Schedule cut times for subsequent shots predictively while enforcing >= 1.0 s stillness.
+            var scheduled: [ClickShot] = [shots[0]]
+            var prevSettle: Double
+            if isAdjacentToPrev && shots[0].zoom == entryFromZoom && shots[0].center.distance(to: entryFromCenter) < 1e-4 {
+                prevSettle = prevSegmentLastSettle
             } else {
-                (sessionZoom, primaryFocus, keyframes) = preview
+                prevSettle = shots[0].cutTime + entryDuration
             }
 
+            for idx in 1..<shots.count {
+                var shot = shots[idx]
+                let prev = scheduled[scheduled.count - 1]
+                // Drop micro-pan cuts that would produce sub-0.35 s moves.
+                if abs(shot.zoom - prev.zoom) < 1e-6 && shot.center.distance(to: prev.center) < minPurePanDistance {
+                    scheduled[scheduled.count - 1].actionEndTime = max(prev.actionEndTime, shot.actionEndTime)
+                    continue
+                }
+                let moveDuration = ZoomCameraTimeline.transitionDuration(
+                    fromCenter: prev.center,
+                    fromZoom: prev.zoom,
+                    toCenter: shot.center,
+                    toZoom: shot.zoom
+                )
+                let desiredCut = shot.actionStartTime - moveDuration - settleLead
+                let earliestCut = prevSettle + minShotStillnessSeconds
+                let cutTime = min(max(earliestCut, desiredCut), max(adjustedStart, end - 0.05))
+                guard cutTime > prev.cutTime + 1e-4 else { continue }
+                shot.cutTime = cutTime
+                scheduled.append(shot)
+                prevSettle = cutTime + moveDuration
+            }
+
+            let sessionZoom = max(palette.wideZoom, min(palette.userZoom, scheduled.map(\.zoom).max() ?? palette.userZoom))
+            let keyframes: [ZoomFocusKeyframe]
+            if scheduled.count <= 1 && abs(scheduled[0].zoom - sessionZoom) < 0.01 {
+                keyframes = []
+            } else {
+                keyframes = scheduled.map { shot in
+                    ZoomFocusKeyframe(
+                        time: shot.cutTime,
+                        focus: shot.center,
+                        zoomFactor: relativeZoomFactor(for: shot.zoom, segmentZoom: sessionZoom),
+                        isPanEaseOut: false
+                    )
+                }
+            }
+
+            let primaryFocus = scheduled[0].center.clamped(forZoomLevel: scheduled[0].zoom)
             let id = deterministicUUID(
                 index: segments.count,
                 startTime: adjustedStart,
@@ -1061,244 +1269,177 @@ nonisolated enum ZoomPlanner {
                     source: session.primarySource
                 )
             )
+            prevSegmentLastSettle = prevSettle
         }
 
         return segments
     }
 
-    private static func computeRawAdaptiveZoom(
+    private static func planClicksShots(
         waypoints: [FocusWaypoint],
+        palette: ZoomPalette,
+        previousSessionZoom: Double?,
         config: ZoomPlannerConfig
-    ) -> Double {
-        let upperZoom = max(1.0, config.zoomLevel)
-        guard waypoints.count > 1 else { return upperZoom }
+    ) -> [ClickShot] {
+        guard !waypoints.isEmpty else { return [] }
 
-        var minX = Double.infinity
-        var maxX = -Double.infinity
-        var minY = Double.infinity
-        var maxY = -Double.infinity
+        let sorted = waypoints.sorted { $0.time < $1.time }
 
-        for wp in waypoints {
-            let clamped = wp.focus.clampedUnit
-            minX = min(minX, clamped.x)
-            maxX = max(maxX, clamped.x)
-            minY = min(minY, clamped.y)
-            maxY = max(maxY, clamped.y)
-        }
-
-        let maxSpan = max(maxX - minX, maxY - minY)
-        let requiredViewport = maxSpan + 2.0 * max(0.0, config.adaptiveZoomMargin)
-        return requiredViewport > 1e-6 ? (1.0 / requiredViewport) : upperZoom
-    }
-
-    private static func computeAdaptiveZoom(
-        waypoints: [FocusWaypoint],
-        config: ZoomPlannerConfig
-    ) -> Double {
-        let upperZoom = max(1.0, config.zoomLevel)
-        let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), upperZoom)
-        let rawZoom = computeRawAdaptiveZoom(waypoints: waypoints, config: config)
-        let clamped = min(max(rawZoom, lowerZoom), upperZoom)
-        let rounded = (clamped * 100.0).rounded() / 100.0
-        return min(max(rounded, lowerZoom), upperZoom)
-    }
-
-    private static func collapseFocalStops(
-        waypoints: [FocusWaypoint],
-        threshold: Double
-    ) -> [FocalStop] {
-        var stops: [FocalStop] = []
-        for wp in waypoints {
+        // 1. Greedily group consecutive waypoints that fit inside one `userZoom` shot (inner 80% safe area).
+        var shots: [ClickShot] = []
+        for wp in sorted {
             let pt = wp.focus.clampedUnit
-            if var last = stops.last, last.centroid.distance(to: pt) < threshold {
-                last.lastTime = max(last.lastTime, wp.time)
-                last.sumX += pt.x
-                last.sumY += pt.y
-                last.count += 1.0
-                last.primarySource = preferredSource(last.primarySource, wp.source)
-                if let forced = wp.forcedMaxZoom {
-                    last.forcedMaxZoom = last.forcedMaxZoom.map { min($0, forced) } ?? forced
+            let isDrag = wp.source == .drag
+            if var last = shots.last {
+                var candidatePoints = last.points
+                candidatePoints.append(pt)
+                let fit = fitPoints(candidatePoints, zoom: palette.userZoom, margin: shotSafeMargin)
+                if fit.fits {
+                    last.actionEndTime = max(last.actionEndTime, wp.time)
+                    last.points = candidatePoints
+                    last.hasDrag = last.hasDrag || isDrag
+                    last.center = fit.center
+                    shots[shots.count - 1] = last
+                    continue
                 }
-                last.waypoints.append(wp)
-                stops[stops.count - 1] = last
-            } else {
-                stops.append(
-                    FocalStop(
-                        time: wp.time,
-                        lastTime: wp.time,
-                        sumX: pt.x,
-                        sumY: pt.y,
-                        count: 1.0,
-                        primarySource: wp.source,
-                        forcedMaxZoom: wp.forcedMaxZoom,
-                        waypoints: [wp]
-                    )
-                )
             }
-        }
-        return stops
-    }
-
-    private static func buildAdaptiveKeyframes(
-        waypoints: [FocusWaypoint],
-        startTime: Double,
-        endTime: Double,
-        hasCursorSamples: Bool,
-        config: ZoomPlannerConfig
-    ) -> (segmentZoom: Double, primaryFocus: ZoomFocusPoint, keyframes: [ZoomFocusKeyframe]) {
-        let upperZoom = max(1.0, config.zoomLevel)
-        let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), upperZoom)
-
-        guard !waypoints.isEmpty else {
-            return (upperZoom, ZoomFocusPoint.center.clamped(forZoomLevel: upperZoom), [])
-        }
-
-        // Collapse consecutive waypoints on the same spot into averaged focal stops.
-        let stops = collapseFocalStops(waypoints: waypoints, threshold: config.keyframePanThreshold)
-
-        if stops.count <= 1 {
-            let singleZoom = stops.first?.forcedMaxZoom.map { min(upperZoom, max(lowerZoom, $0)) } ?? upperZoom
-            let single = (stops.first?.centroid ?? .center).clamped(forZoomLevel: singleZoom)
-            return (singleZoom, single, [])
-        }
-
-        // Compute per-keyframe adaptive zoom over a sliding ±adaptiveZoomWindowSeconds window,
-        // then slew-rate limit so zoom changes stay <= 0.25x/s inside the session.
-        let windowHalf = max(0.0, config.adaptiveZoomWindowSeconds)
-        var rawLocalZooms: [Double] = []
-        rawLocalZooms.reserveCapacity(stops.count)
-        for stop in stops {
-            let windowWaypoints = waypoints.filter { abs($0.time - stop.time) <= windowHalf }
-            let computed = computeAdaptiveZoom(waypoints: windowWaypoints, config: config)
-            let localZoom = stop.forcedMaxZoom.map { min(computed, max(lowerZoom, $0)) } ?? computed
-            rawLocalZooms.append(localZoom)
-        }
-        let localZooms = slewLimitZooms(
-            times: stops.map(\.time),
-            rawZooms: rawLocalZooms,
-            maxRate: maxIntraSessionZoomRate,
-            lowerZoom: lowerZoom,
-            upperZoom: upperZoom
-        )
-
-        let segmentZoom = max(lowerZoom, min(upperZoom, localZooms.max() ?? upperZoom))
-
-        func relativeFactor(for targetZoom: Double) -> Double? {
-            guard segmentZoom - targetZoom >= 0.02 else { return nil }
-            let raw = targetZoom / segmentZoom
-            return ((raw * 1000.0).rounded()) / 1000.0
-        }
-
-        var keyframes: [ZoomFocusKeyframe] = []
-        keyframes.reserveCapacity(stops.count)
-
-        var prevRawFocus = stops[0].centroid
-        var prevTime = startTime
-        var prevLocalZoom = localZooms[0]
-
-        keyframes.append(
-            ZoomFocusKeyframe(
-                time: startTime,
-                focus: prevRawFocus,
-                zoomFactor: relativeFactor(for: prevLocalZoom),
-                isPanEaseOut: false
+            let fit = fitPoints([pt], zoom: palette.userZoom, margin: shotSafeMargin)
+            shots.append(
+                ClickShot(
+                    actionStartTime: wp.time,
+                    actionEndTime: wp.time,
+                    points: [pt],
+                    hasDrag: isDrag,
+                    zoom: palette.userZoom,
+                    center: fit.center,
+                    cutTime: wp.time
+                )
             )
-        )
+        }
 
-        let overviewCutoff = lowerZoom + 0.02
-        var skippedOverviewTime: Double?
-        for idx in 1..<stops.count {
-            let stop = stops[idx]
-            let rawFocus = stop.centroid
-            let localZoom = localZooms[idx]
+        // 2. Short-shot merging & rapid cross-screen overview backoff.
+        // If two consecutive shots would be shorter than ~1.2 s (or too close to maintain >= 1.0 s stillness),
+        // merge them into one wider snapped shot if possible; if even wideZoom (1.25x) can't contain both,
+        // keep them split at wideZoom so panning stays calm.
+        var merged: [ClickShot] = []
+        for next in shots {
+            guard var prev = merged.last else {
+                merged.append(next)
+                continue
+            }
+            let gap = next.actionStartTime - prev.actionEndTime
+            let startGap = next.actionStartTime - prev.actionStartTime
+            let moveDur = ZoomCameraTimeline.transitionDuration(
+                fromCenter: prev.center,
+                fromZoom: prev.zoom,
+                toCenter: next.center,
+                toZoom: next.zoom
+            )
+            let tooShort = gap < minShotLengthSeconds || startGap < (minShotStillnessSeconds + moveDur)
+            let combinedPoints = prev.points + next.points
+            let wideFit = fitPoints(combinedPoints, zoom: palette.wideZoom, margin: shotSafeMargin)
 
-            // Inside a steady 1.25x overview stretch with live cursor samples (excluding explicit drags),
-            // let ZoomCameraTimeline's dead-zone follow pan smoothly toward each click without
-            // re-anchoring every click and fighting the dead-zone.
-            if hasCursorSamples,
-               stop.primarySource != .drag,
-               prevLocalZoom <= overviewCutoff,
-               localZoom <= overviewCutoff {
-                prevRawFocus = rawFocus
-                skippedOverviewTime = stop.time
+            if tooShort {
+                // Prefer merging into the tightest snapped level that holds both shots cleanly.
+                // Exception: keep distinct drag endpoint shots when a single drag spans wide across the screen.
+                var mergedAtZoom: (zoom: Double, center: ZoomFocusPoint)?
+                if !(prev.hasDrag && next.hasDrag && merged.count == 1) {
+                    for candidateZoom in palette.allLevelsDescending {
+                        let fit = fitPoints(combinedPoints, zoom: candidateZoom, margin: shotSafeMargin)
+                        if fit.fits {
+                            mergedAtZoom = (candidateZoom, fit.center)
+                            break
+                        }
+                    }
+                }
+                if let result = mergedAtZoom {
+                    prev.actionEndTime = max(prev.actionEndTime, next.actionEndTime)
+                    prev.points = combinedPoints
+                    prev.hasDrag = prev.hasDrag || next.hasDrag
+                    prev.zoom = min(prev.zoom, result.zoom)
+                    prev.center = fitPoints(prev.points, zoom: prev.zoom, margin: shotSafeMargin).center
+                    merged[merged.count - 1] = prev
+                    continue
+                } else if !wideFit.fits {
+                    prev.zoom = min(prev.zoom, palette.wideZoom)
+                    prev.center = fitPoints(prev.points, zoom: prev.zoom, margin: shotSafeMargin).center
+                    merged[merged.count - 1] = prev
+                    var widenedNext = next
+                    widenedNext.zoom = min(widenedNext.zoom, palette.wideZoom)
+                    widenedNext.center = fitPoints(widenedNext.points, zoom: widenedNext.zoom, margin: shotSafeMargin).center
+                    merged.append(widenedNext)
+                    continue
+                }
+            } else if gap <= rapidWideJumpGapSeconds && !wideFit.fits && !(prev.hasDrag && next.hasDrag) {
+                // Opposite-corner actions <= 1.85 s apart cannot pan at userZoom with >= 1.0 s stillness;
+                // step both shots to wideZoom overview.
+                prev.zoom = min(prev.zoom, palette.wideZoom)
+                prev.center = fitPoints(prev.points, zoom: prev.zoom, margin: shotSafeMargin).center
+                merged[merged.count - 1] = prev
+                var widenedNext = next
+                widenedNext.zoom = min(widenedNext.zoom, palette.wideZoom)
+                widenedNext.center = fitPoints(widenedNext.points, zoom: widenedNext.zoom, margin: shotSafeMargin).center
+                merged.append(widenedNext)
                 continue
             }
 
-            // Skip tiny intra-deadzone intermediate drag micro-stops when live cursor samples
-            // already drive dead-zone follow, while preserving full drag travel to the endpoint.
-            if hasCursorSamples,
-               idx < stops.count - 1,
-               stop.primarySource == .drag,
-               prevRawFocus.distance(to: rawFocus) < 0.08,
-               abs(localZoom - prevLocalZoom) < 0.12 {
-                continue
-            }
-
-            // When leaving a skipped overview stretch, anchor the end of the overview at the
-            // last overview stop so any subsequent zoom-in ramp begins AFTER the overview ends.
-            if let holdTime = skippedOverviewTime {
-                let clampedHold = min(max(holdTime, prevTime), endTime)
-                if clampedHold > prevTime + 1e-4 {
-                    keyframes.append(
-                        ZoomFocusKeyframe(
-                            time: clampedHold,
-                            focus: prevRawFocus,
-                            zoomFactor: relativeFactor(for: prevLocalZoom),
-                            isPanEaseOut: false
-                        )
-                    )
-                    prevTime = clampedHold
-                }
-                skippedOverviewTime = nil
-            }
-
-            let dist = prevRawFocus.distance(to: rawFocus)
-            let panLead = dist >= config.bigJumpDistance
-                ? max(config.leadInSeconds, bigJumpPanLeadSeconds)
-                : config.leadInSeconds
-            let arrivalTime = min(max(stop.time - panLead, prevTime), endTime)
-
-            // Ramp large zoom-level changes across intermediate steps so ZoomCameraTimeline
-            // never steps > 0.3x within 1 s.
-            let zoomDelta = abs(localZoom - prevLocalZoom)
-            let span = arrivalTime - prevTime
-            if zoomDelta > 0.14 && span > 0.55 {
-                let steps = max(2, Int(ceil(zoomDelta / 0.12)))
-                for step in 1..<steps {
-                    let frac = Double(step) / Double(steps)
-                    let stepTime = prevTime + span * frac
-                    let stepZoom = prevLocalZoom + (localZoom - prevLocalZoom) * frac
-                    let stepFocus = ZoomFocusPoint(
-                        x: prevRawFocus.x + (rawFocus.x - prevRawFocus.x) * frac,
-                        y: prevRawFocus.y + (rawFocus.y - prevRawFocus.y) * frac
-                    ).clampedUnit
-                    keyframes.append(
-                        ZoomFocusKeyframe(
-                            time: stepTime,
-                            focus: stepFocus,
-                            zoomFactor: relativeFactor(for: stepZoom),
-                            isPanEaseOut: false
-                        )
-                    )
-                }
-            }
-
-            keyframes.append(
-                ZoomFocusKeyframe(
-                    time: arrivalTime,
-                    focus: rawFocus,
-                    zoomFactor: relativeFactor(for: localZoom),
-                    isPanEaseOut: false
-                )
-            )
-            prevRawFocus = rawFocus
-            prevTime = arrivalTime
-            prevLocalZoom = localZoom
+            merged.append(next)
         }
 
-        let firstEffectiveZoom = max(1.0, segmentZoom * (keyframes[0].zoomFactor ?? 1.0))
-        let primaryFocus = keyframes[0].focus.clamped(forZoomLevel: firstEffectiveZoom)
-        return (segmentZoom, primaryFocus, keyframes)
+        // 3. Enforce >= 0.30x intra-session zoom hysteresis and re-merge shots that now fit together.
+        var changed = true
+        var pass = 0
+        while changed && pass < 8 {
+            changed = false
+            pass += 1
+
+            if let prevSessionZoom = previousSessionZoom, !merged.isEmpty {
+                let delta = abs(merged[0].zoom - prevSessionZoom)
+                if delta > 1e-6 && delta < minIntraSessionZoomDelta - 1e-6 {
+                    merged[0].zoom = prevSessionZoom
+                    merged[0].center = fitPoints(merged[0].points, zoom: prevSessionZoom, margin: shotSafeMargin).center
+                    changed = true
+                }
+            }
+
+            if merged.count > 1 {
+                for i in 1..<merged.count {
+                    let dz = abs(merged[i].zoom - merged[i - 1].zoom)
+                    if dz > 1e-6 && dz < minIntraSessionZoomDelta - 1e-6 {
+                        let lower = min(merged[i - 1].zoom, merged[i].zoom)
+                        merged[i - 1].zoom = lower
+                        merged[i].zoom = lower
+                        changed = true
+                    }
+                }
+            }
+
+            for i in merged.indices {
+                merged[i].center = fitPoints(merged[i].points, zoom: merged[i].zoom, margin: shotSafeMargin).center
+            }
+
+            var compacted: [ClickShot] = []
+            for shot in merged {
+                if var last = compacted.last, abs(last.zoom - shot.zoom) < 1e-6 {
+                    let combined = last.points + shot.points
+                    let fit = fitPoints(combined, zoom: last.zoom, margin: shotSafeMargin)
+                    let redundantPan = last.center.distance(to: shot.center) < minPurePanDistance
+                    if (fit.fits && !(last.hasDrag && shot.hasDrag && compacted.count == 1)) || redundantPan {
+                        last.actionEndTime = max(last.actionEndTime, shot.actionEndTime)
+                        last.points = combined
+                        last.hasDrag = last.hasDrag || shot.hasDrag
+                        last.center = fit.fits ? fit.center : last.center
+                        compacted[compacted.count - 1] = last
+                        changed = true
+                        continue
+                    }
+                }
+                compacted.append(shot)
+            }
+            merged = compacted
+        }
+
+        return merged
     }
 
     // MARK: - Follow Cursor Planner
@@ -1544,13 +1685,11 @@ nonisolated enum ZoomPlanner {
         duration: Double,
         config: ZoomPlannerConfig
     ) -> [ZoomSegment] {
-        let upperZoom = max(1.0, config.zoomLevel)
-        let lowerZoom = min(max(1.0, min(overviewZoomLevel, config.minAdaptiveZoomLevel)), upperZoom)
-        let windowHalf = max(0.0, config.adaptiveZoomWindowSeconds)
+        let palette = ZoomPalette(config: config)
         let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
         let outroCap = max(0.0, duration - followOutroZoomOutMarginSeconds)
         let insideSamples = samples.filter(\.inside)
-        let deadZoneFraction = ZoomCameraTimeline.Config.default.deadZoneHalfFraction
+        let settleLead = max(0.0, config.leadInSeconds)
 
         var segments: [ZoomSegment] = []
 
@@ -1567,102 +1706,80 @@ nonisolated enum ZoomPlanner {
             }
             guard (spanEnd - spanStart) >= config.minSegmentDurationSeconds else { continue }
 
-            // Compute raw ±2 s adaptive zoom along a fine grid across the span, then slew-limit.
-            let sampleSpanEnd = max(spanStart, min(span.lastActivityTime, spanEnd))
-            let gridTimes = buildFollowTimeGrid(start: spanStart, end: spanEnd, step: followGridStepSeconds)
-            let rawGridZooms = computeFollowGridZooms(
-                gridTimes: gridTimes,
-                insideSamples: insideSamples,
-                discreteWaypoints: span.discreteWaypoints,
-                windowHalf: windowHalf,
-                activeWindowStart: spanStart,
-                activeWindowEnd: sampleSpanEnd,
-                lowerZoom: lowerZoom,
-                upperZoom: upperZoom
-            )
-            let smoothGridZooms = slewLimitZooms(
-                times: gridTimes,
-                rawZooms: rawGridZooms,
-                maxRate: maxIntraSessionZoomRate,
-                lowerZoom: lowerZoom,
-                upperZoom: upperZoom
-            )
+            let activeEnd = max(spanStart, min(span.lastActivityTime, spanEnd))
 
-            // Guarantee R1 for any click right at the start of the span: ensure enough lead-in
-            // for the zoom spring to cross 1.2x by click time.
-            let initialZoom = smoothGridZooms.first ?? upperZoom
-            if let firstClickTime = span.clickTimes.min() {
-                let neededLeadIn = requiredZoomInLeadIn(
-                    forTargetZoom: initialZoom,
-                    baseLeadIn: config.leadInSeconds
+            let plannedShots: [(time: Double, focus: ZoomFocusPoint, zoom: Double)]
+            if insideSamples.isEmpty {
+                let clickShots = planClicksShots(
+                    waypoints: span.discreteWaypoints,
+                    palette: palette,
+                    previousSessionZoom: nil,
+                    config: config
                 )
-                let desiredStart = max(minStart, max(0.0, firstClickTime - neededLeadIn))
-                if desiredStart < spanStart {
-                    spanStart = desiredStart
+                if let firstShot = clickShots.first {
+                    let entryDur = ZoomCameraTimeline.transitionDuration(
+                        fromCenter: .center,
+                        fromZoom: 1.0,
+                        toCenter: firstShot.center,
+                        toZoom: firstShot.zoom
+                    )
+                    let desiredStart = max(minStart, max(0.0, firstShot.actionStartTime - entryDur - settleLead))
+                    spanStart = min(spanStart, desiredStart)
+
+                    var scheduled: [(time: Double, focus: ZoomFocusPoint, zoom: Double)] = [
+                        (spanStart, firstShot.center, firstShot.zoom),
+                    ]
+                    var prevSettle = spanStart + entryDur
+                    for shot in clickShots.dropFirst() {
+                        let prev = scheduled[scheduled.count - 1]
+                        if abs(shot.zoom - prev.zoom) < 1e-6 && shot.center.distance(to: prev.focus) < minPurePanDistance {
+                            continue
+                        }
+                        let moveDur = ZoomCameraTimeline.transitionDuration(
+                            fromCenter: prev.focus,
+                            fromZoom: prev.zoom,
+                            toCenter: shot.center,
+                            toZoom: shot.zoom
+                        )
+                        let desiredCut = shot.actionStartTime - moveDur - settleLead
+                        let cutT = min(max(prevSettle + minShotStillnessSeconds, desiredCut), max(spanStart, spanEnd - 0.05))
+                        guard cutT > prev.time + 1e-4 else { continue }
+                        scheduled.append((cutT, shot.center, shot.zoom))
+                        prevSettle = cutT + moveDur
+                    }
+                    plannedShots = scheduled
+                } else {
+                    plannedShots = [(spanStart, span.initialFocus.clamped(forZoomLevel: palette.userZoom), palette.userZoom)]
+                }
+            } else {
+                let path = buildFollowPath(
+                    start: spanStart,
+                    end: activeEnd,
+                    insideSamples: insideSamples,
+                    discreteWaypoints: span.discreteWaypoints,
+                    fallbackFocus: span.initialFocus
+                )
+                let shots = planFollowShots(
+                    path: path,
+                    spanStart: spanStart,
+                    spanEnd: spanEnd,
+                    minStart: minStart,
+                    startsWithDiscrete: span.startsWithDiscrete,
+                    palette: palette,
+                    settleLead: settleLead
+                )
+                if let first = shots.first {
+                    spanStart = first.cutTime
+                    plannedShots = shots.map { ($0.cutTime, $0.center, $0.zoom) }
+                } else {
+                    plannedShots = [(spanStart, span.initialFocus.clamped(forZoomLevel: palette.userZoom), palette.userZoom)]
                 }
             }
 
-            // Recompute grid if spanStart moved earlier for R1 lead-in.
-            let finalTimes: [Double]
-            let finalZooms: [Double]
-            if abs(spanStart - (gridTimes.first ?? spanStart)) > 1e-6 {
-                finalTimes = buildFollowTimeGrid(start: spanStart, end: spanEnd, step: followGridStepSeconds)
-                let rawAdjusted = computeFollowGridZooms(
-                    gridTimes: finalTimes,
-                    insideSamples: insideSamples,
-                    discreteWaypoints: span.discreteWaypoints,
-                    windowHalf: windowHalf,
-                    activeWindowStart: spanStart,
-                    activeWindowEnd: sampleSpanEnd,
-                    lowerZoom: lowerZoom,
-                    upperZoom: upperZoom
-                )
-                finalZooms = slewLimitZooms(
-                    times: finalTimes,
-                    rawZooms: rawAdjusted,
-                    maxRate: maxIntraSessionZoomRate,
-                    lowerZoom: lowerZoom,
-                    upperZoom: upperZoom
-                )
-            } else {
-                finalTimes = gridTimes
-                finalZooms = smoothGridZooms
-            }
-
-            // Simulate the dead-zone anchor along the span so zoom-change keyframes align with
-            // `ZoomCameraTimeline`'s live anchor and never yank the camera.
-            let simulatedAnchors = simulateFollowAnchors(
-                gridTimes: finalTimes,
-                gridZooms: finalZooms,
-                insideSamples: insideSamples,
-                discreteWaypoints: span.discreteWaypoints,
-                initialFocus: span.initialFocus,
-                deadZoneFraction: deadZoneFraction
-            )
-            let gridCursors = sampleGridCursors(
-                gridTimes: finalTimes,
-                insideSamples: insideSamples,
-                fallbackFocus: span.initialFocus
-            )
-
-            // Plan sparse keyframes across the full span FIRST so 15 s chunk boundaries
-            // never interrupt an in-flight pan lead or reset the camera anchor.
-            let spanKeyframes = buildFollowSpanKeyframes(
-                start: spanStart,
-                end: spanEnd,
-                gridTimes: finalTimes,
-                gridZooms: finalZooms,
-                gridAnchors: simulatedAnchors,
-                gridCursors: gridCursors,
-                hasCursorSamples: !insideSamples.isEmpty,
-                discreteWaypoints: span.discreteWaypoints,
-                lowerZoom: lowerZoom,
-                upperZoom: upperZoom,
-                config: config
-            )
+            guard (spanEnd - spanStart) >= config.minSegmentDurationSeconds else { continue }
 
             // Split long spans into back-to-back segments <= maxDuration so segments stay
-            // bounded and editable while panning seamlessly with 0 zoom dips.
+            // bounded and editable while panning seamlessly with 0 extra moves across seams.
             let chunkBounds = splitSpanBounds(
                 start: spanStart,
                 end: spanEnd,
@@ -1675,10 +1792,10 @@ nonisolated enum ZoomPlanner {
                     index: segments.count,
                     start: chunkStart,
                     end: chunkEnd,
-                    spanKeyframes: spanKeyframes,
+                    spanShots: plannedShots,
                     source: span.primarySource,
-                    lowerZoom: lowerZoom,
-                    upperZoom: upperZoom
+                    lowerZoom: palette.wideZoom,
+                    upperZoom: palette.userZoom
                 )
                 segments.append(chunkSegment)
             }
@@ -1687,151 +1804,587 @@ nonisolated enum ZoomPlanner {
         return segments
     }
 
-    private static func buildFollowTimeGrid(start: Double, end: Double, step: Double) -> [Double] {
-        guard end > start else { return [start] }
-        let safeStep = max(0.05, step)
-        var times: [Double] = [start]
-        var t = start + safeStep
-        while t < end - 1e-4 {
-            times.append(t)
-            t += safeStep
-        }
-        times.append(end)
-        return times
-    }
-
-    private static func computeFollowGridZooms(
-        gridTimes: [Double],
+    private static func buildFollowPath(
+        start: Double,
+        end: Double,
         insideSamples: [NormalizedSample],
         discreteWaypoints: [FocusWaypoint],
-        windowHalf: Double,
-        activeWindowStart: Double,
-        activeWindowEnd: Double,
-        lowerZoom: Double,
-        upperZoom: Double
-    ) -> [Double] {
-        var result: [Double] = []
-        result.reserveCapacity(gridTimes.count)
+        fallbackFocus: ZoomFocusPoint
+    ) -> [FollowPathPoint] {
+        // Sample inside cursor samples on a uniform 20 Hz grid and merge exact click/drag timestamps.
+        var rawPoints: [FollowPathPoint] = []
+        var sampleIdx = 0
+        var latestFocus = insideSamples.last(where: { $0.t <= start })?.focus
+            ?? insideSamples.first?.focus
+            ?? fallbackFocus
+        while sampleIdx < insideSamples.count && insideSamples[sampleIdx].t < start {
+            latestFocus = insideSamples[sampleIdx].focus
+            sampleIdx += 1
+        }
 
-        var leftSampleIdx = 0
-        var rightSampleIdx = 0
-
-        for t in gridTimes {
-            // During trailing idle after `activeWindowEnd`, hold the zoom level steady rather
-            // than shrinking the lookback window and artificially zooming in before exit.
-            let evalT = min(t, activeWindowEnd)
-            let winStart = max(activeWindowStart, evalT - windowHalf)
-            let winEnd = min(activeWindowEnd, evalT + windowHalf)
-
-            var minX = Double.infinity
-            var maxX = -Double.infinity
-            var minY = Double.infinity
-            var maxY = -Double.infinity
-            var pointCount = 0
-
-            if !insideSamples.isEmpty {
-                while leftSampleIdx < insideSamples.count && insideSamples[leftSampleIdx].t < winStart {
-                    leftSampleIdx += 1
-                }
-                if rightSampleIdx < leftSampleIdx {
-                    rightSampleIdx = leftSampleIdx
-                }
-                while rightSampleIdx < insideSamples.count && insideSamples[rightSampleIdx].t <= winEnd {
-                    rightSampleIdx += 1
-                }
-                for idx in leftSampleIdx..<rightSampleIdx {
-                    let pt = insideSamples[idx].focus.clampedUnit
-                    minX = min(minX, pt.x)
-                    maxX = max(maxX, pt.x)
-                    minY = min(minY, pt.y)
-                    maxY = max(maxY, pt.y)
-                    pointCount += 1
-                }
+        var t = start
+        while t <= end + 1e-6 {
+            let clampedT = min(t, end)
+            while sampleIdx < insideSamples.count && insideSamples[sampleIdx].t <= clampedT {
+                latestFocus = insideSamples[sampleIdx].focus
+                sampleIdx += 1
             }
+            rawPoints.append(
+                FollowPathPoint(
+                    t: clampedT,
+                    focus: latestFocus.clampedUnit,
+                    isClick: false,
+                    isDrag: false,
+                    speed: 0.0
+                )
+            )
+            if clampedT >= end - 1e-6 { break }
+            t += followGridStepSeconds
+        }
 
-            if pointCount < 2 {
-                for wp in discreteWaypoints where wp.time >= winStart && wp.time <= winEnd {
-                    let pt = wp.focus.clampedUnit
-                    minX = min(minX, pt.x)
-                    maxX = max(maxX, pt.x)
-                    minY = min(minY, pt.y)
-                    maxY = max(maxY, pt.y)
-                    pointCount += 1
-                }
-            }
-
-            if pointCount < 2 {
-                result.append(upperZoom)
-            } else {
-                let maxSpan = max(maxX - minX, maxY - minY)
-                let requiredViewport = maxSpan + 2.0 * followAdaptiveZoomMargin
-                let raw = requiredViewport > 1e-6 ? (1.0 / requiredViewport) : upperZoom
-                result.append(min(max(raw, lowerZoom), upperZoom))
+        for wp in discreteWaypoints where wp.time >= start - 1e-4 && wp.time <= end + 1e-4 {
+            let isClick = wp.source == .click
+            let isDrag = wp.source == .drag
+            if isClick || isDrag {
+                rawPoints.append(
+                    FollowPathPoint(
+                        t: min(max(wp.time, start), end),
+                        focus: wp.focus.clampedUnit,
+                        isClick: isClick,
+                        isDrag: isDrag,
+                        speed: 0.0
+                    )
+                )
             }
         }
 
+        rawPoints.sort { lhs, rhs in
+            if abs(lhs.t - rhs.t) > 1e-6 {
+                lhs.t < rhs.t
+            } else {
+                lhs.isClick && !rhs.isClick
+            }
+        }
+
+        // Deduplicate coincident timestamps while preserving click/drag flags.
+        var path: [FollowPathPoint] = []
+        path.reserveCapacity(rawPoints.count)
+        for pt in rawPoints {
+            if var last = path.last, abs(pt.t - last.t) <= 1e-4 {
+                if pt.isClick {
+                    last = FollowPathPoint(
+                        t: pt.t,
+                        focus: pt.focus,
+                        isClick: true,
+                        isDrag: last.isDrag || pt.isDrag,
+                        speed: 0.0
+                    )
+                } else if pt.isDrag {
+                    last = FollowPathPoint(
+                        t: last.t,
+                        focus: last.focus,
+                        isClick: last.isClick,
+                        isDrag: true,
+                        speed: 0.0
+                    )
+                }
+                path[path.count - 1] = last
+            } else {
+                path.append(pt)
+            }
+        }
+
+        // Compute smoothed speed over a ~0.20 s window centered at each path sample.
+        var leftIdx = 0
+        var rightIdx = 0
+        for idx in path.indices {
+            let ct = path[idx].t
+            while leftIdx < idx && (ct - path[leftIdx].t) > 0.10 {
+                leftIdx += 1
+            }
+            while rightIdx + 1 < path.count && (path[rightIdx + 1].t - ct) <= 0.10 {
+                rightIdx += 1
+            }
+            let dt = path[rightIdx].t - path[leftIdx].t
+            if dt > 1e-4 {
+                path[idx].speed = path[leftIdx].focus.distance(to: path[rightIdx].focus) / dt
+            }
+        }
+
+        return path
+    }
+
+    private struct ReachInfo {
+        let zoom: Double
+        let endIndex: Int
+        let duration: Double
+        let center: ZoomFocusPoint
+    }
+
+    private static func computeFollowReach(
+        path: [FollowPathPoint],
+        from startIndex: Int,
+        zoom: Double,
+        margin: Double
+    ) -> ReachInfo {
+        var minX = path[startIndex].focus.x
+        var maxX = minX
+        var minY = path[startIndex].focus.y
+        var maxY = minY
+        var bestCenter = fitBoundingBox(
+            minX: minX,
+            maxX: maxX,
+            minY: minY,
+            maxY: maxY,
+            zoom: zoom,
+            margin: margin
+        ).center
+        var endIndex = startIndex
+
+        if startIndex + 1 < path.count {
+            for j in (startIndex + 1)..<path.count {
+                let pt = path[j].focus
+                let nextMinX = min(minX, pt.x)
+                let nextMaxX = max(maxX, pt.x)
+                let nextMinY = min(minY, pt.y)
+                let nextMaxY = max(maxY, pt.y)
+                let fit = fitBoundingBox(
+                    minX: nextMinX,
+                    maxX: nextMaxX,
+                    minY: nextMinY,
+                    maxY: nextMaxY,
+                    zoom: zoom,
+                    margin: margin
+                )
+                if fit.fits {
+                    minX = nextMinX
+                    maxX = nextMaxX
+                    minY = nextMinY
+                    maxY = nextMaxY
+                    bestCenter = fit.center
+                    endIndex = j
+                } else {
+                    break
+                }
+            }
+        }
+
+        return ReachInfo(
+            zoom: zoom,
+            endIndex: endIndex,
+            duration: path[endIndex].t - path[startIndex].t,
+            center: bestCenter
+        )
+    }
+
+    /// Detects a fast point-to-point transit starting at `startIndex` (e.g. initial approach from
+    /// parked corner or fast cross-screen jump between UI regions) and returns the landing index.
+    private static func fastTransitLandingIndex(
+        in path: [FollowPathPoint],
+        from startIndex: Int,
+        isOpeningShot: Bool
+    ) -> Int {
+        guard startIndex + 1 < path.count else { return startIndex }
+        let startTime = path[startIndex].t
+        let startPoint = path[startIndex].focus
+
+        // For an opening shot, allow a tiny initial acceleration ramp (<= 0.35 s) to reach transit speed.
+        var probe = startIndex
+        if isOpeningShot && !path[probe].isClick && path[probe].speed < followFastTransitSpeed {
+            while probe + 1 < path.count
+                && (path[probe + 1].t - startTime) <= 0.35
+                && !path[probe + 1].isClick
+                && path[probe].speed < followFastTransitSpeed {
+                probe += 1
+            }
+        }
+
+        guard path[probe].speed >= followFastTransitSpeed && !path[probe].isClick else {
+            return startIndex
+        }
+
+        var landing = probe
+        while landing + 1 < path.count
+            && (path[landing + 1].t - startTime) <= followFastTransitMaxDuration
+            && !path[landing].isClick
+            && path[landing].speed >= followFastTransitSpeed * 0.70 {
+            landing += 1
+        }
+
+        let travelDist = startPoint.distance(to: path[landing].focus)
+        guard travelDist >= followFastTransitMinDistance else { return startIndex }
+
+        // If a click arrives within 0.25 s of slowing down, land directly on that click.
+        var snap = landing
+        while snap + 1 < path.count && (path[snap + 1].t - path[landing].t) <= 0.25 {
+            snap += 1
+            if path[snap].isClick {
+                return snap
+            }
+        }
+        return landing
+    }
+
+    private static func planFollowShots(
+        path: [FollowPathPoint],
+        spanStart: Double,
+        spanEnd: Double,
+        minStart: Double,
+        startsWithDiscrete: Bool,
+        palette: ZoomPalette,
+        settleLead: Double
+    ) -> [FollowShot] {
+        guard !path.isEmpty else { return [] }
+
+        var rawShots: [FollowShot] = []
+        var idx = 0
+        var prevZoom: Double?
+
+        while idx < path.count {
+            let isOpening = rawShots.isEmpty
+            let landingIdx = fastTransitLandingIndex(in: path, from: idx, isOpeningShot: isOpening)
+
+            let allowed = palette.allowedLevels(after: prevZoom)
+            var reaches: [ReachInfo] = []
+            reaches.reserveCapacity(allowed.count)
+            for z in allowed {
+                reaches.append(computeFollowReach(path: path, from: landingIdx, zoom: z, margin: shotSafeMargin))
+            }
+
+            let userReach = reaches.first(where: { abs($0.zoom - palette.userZoom) < 1e-6 })
+            let midReach = palette.midZoom.flatMap { mz in
+                reaches.first(where: { abs($0.zoom - mz) < 1e-6 })
+            }
+            let wideReach = reaches.first(where: { abs($0.zoom - palette.wideZoom) < 1e-6 })
+            let prevReach = prevZoom.flatMap { pz in
+                reaches.first(where: { abs($0.zoom - pz) < 1e-6 })
+            }
+
+            // Check whether a drag occurs in the upcoming ~3.0 s window (overview fits drags cleanly).
+            let lookStartT = path[landingIdx].t
+            var dragPoints: [ZoomFocusPoint] = []
+            var window22Points: [ZoomFocusPoint] = []
+            for k in landingIdx..<path.count {
+                let dt = path[k].t - lookStartT
+                if dt <= 2.2 {
+                    window22Points.append(path[k].focus)
+                }
+                if dt <= 3.5 && path[k].isDrag {
+                    dragPoints.append(path[k].focus)
+                }
+                if dt > 3.5 { break }
+            }
+            let hasWideDrag = dragPoints.count >= 2
+                && !fitPoints(dragPoints, zoom: palette.userZoom, margin: shotSafeMargin).fits
+            let window22FitsWide = fitPoints(window22Points, zoom: palette.wideZoom, margin: shotSafeMargin).fits
+
+            let chosen: ReachInfo
+            if hasWideDrag, let m = midReach, m.endIndex >= (userReach?.endIndex ?? landingIdx) {
+                chosen = m
+            } else if hasWideDrag, let w = wideReach {
+                chosen = w
+            } else if let pz = prevZoom, pz < palette.userZoom - 1e-6, let pReach = prevReach {
+                // Already in an overview shot: only zoom back in to `userZoom` for a sustained calm stretch.
+                if let u = userReach,
+                   (u.duration >= 3.0 || (u.endIndex == path.count - 1 && u.duration >= 2.0)),
+                   window22FitsWide {
+                    chosen = u
+                } else {
+                    chosen = pReach
+                }
+            } else if let u = userReach {
+                if u.endIndex == path.count - 1 {
+                    chosen = u
+                } else if let m = midReach,
+                          u.duration < 2.8,
+                          m.duration >= max(4.0, u.duration * 2.0) {
+                    // Stepping out to 1.4x overview eliminates multiple short cuts and holds a long stretch still.
+                    chosen = m
+                } else if u.duration < 2.2 {
+                    if let m = midReach, m.duration >= max(2.5, u.duration + 0.8) {
+                        chosen = m
+                    } else if let w = wideReach,
+                              (w.duration >= max(2.5, u.duration + 0.8) || !window22FitsWide) {
+                        chosen = w
+                    } else {
+                        chosen = u
+                    }
+                } else {
+                    chosen = u
+                }
+            } else if let pReach = prevReach {
+                chosen = pReach
+            } else {
+                chosen = reaches[0]
+            }
+
+            var shotPoints: [ZoomFocusPoint] = []
+            shotPoints.reserveCapacity(chosen.endIndex - landingIdx + 1)
+            var firstClick: Double?
+            var lastClick: Double?
+            for k in landingIdx...chosen.endIndex {
+                shotPoints.append(path[k].focus)
+                if path[k].isClick {
+                    if firstClick == nil { firstClick = path[k].t }
+                    lastClick = path[k].t
+                }
+            }
+
+            rawShots.append(
+                FollowShot(
+                    departureIndex: idx,
+                    landingIndex: landingIdx,
+                    endIndex: chosen.endIndex,
+                    points: shotPoints,
+                    firstClickTime: firstClick,
+                    lastClickTime: lastClick,
+                    zoom: chosen.zoom,
+                    center: chosen.center,
+                    cutTime: path[idx].t
+                )
+            )
+            prevZoom = chosen.zoom
+            idx = chosen.endIndex + 1
+        }
+
+        // Merge tiny tail shot without clicks into the previous shot if it fits within 5% margin.
+        if rawShots.count >= 2 {
+            let last = rawShots[rawShots.count - 1]
+            let lastDur = path[last.endIndex].t - path[last.landingIndex].t
+            if lastDur < minShotLengthSeconds && last.firstClickTime == nil {
+                var prev = rawShots[rawShots.count - 2]
+                let combined = prev.points + last.points
+                let looseFit = fitPoints(combined, zoom: prev.zoom, margin: 0.05)
+                if looseFit.fits {
+                    prev.endIndex = last.endIndex
+                    prev.points = combined
+                    prev.center = looseFit.center
+                    rawShots[rawShots.count - 2] = prev
+                    rawShots.removeLast()
+                }
+            }
+        }
+
+        // Drop redundant pure-pan shots where center barely moves, and fold a same-zoom pan into the
+        // previous shot when one held frame still shows the cursor (5% margin) for >= 97% of both
+        // shots' path and every click in them: a brief excursion is cheaper than an extra move.
+        var filtered: [FollowShot] = []
+        for shot in rawShots {
+            if var prev = filtered.last,
+               abs(prev.zoom - shot.zoom) < 1e-6,
+               prev.center.distance(to: shot.center) < minPurePanDistance
+                || toleratedMergeCenter(prev, shot, path: path) != nil {
+                if prev.center.distance(to: shot.center) >= minPurePanDistance,
+                   let center = toleratedMergeCenter(prev, shot, path: path) {
+                    prev.center = center
+                }
+                prev.endIndex = shot.endIndex
+                prev.points.append(contentsOf: shot.points)
+                if prev.firstClickTime == nil { prev.firstClickTime = shot.firstClickTime }
+                if let lc = shot.lastClickTime { prev.lastClickTime = lc }
+                filtered[filtered.count - 1] = prev
+            } else {
+                filtered.append(shot)
+            }
+        }
+        guard !filtered.isEmpty else { return [] }
+
+        // Predictively time each shot cut and enforce >= 1.0 s stillness between moves.
+        let entryDuration = ZoomCameraTimeline.transitionDuration(
+            fromCenter: .center,
+            fromZoom: 1.0,
+            toCenter: filtered[0].center,
+            toZoom: filtered[0].zoom
+        )
+        var shot0Start = spanStart
+        if let firstClick = filtered[0].firstClickTime {
+            let neededForClick = max(minStart, max(0.0, firstClick - entryDuration - settleLead))
+            if startsWithDiscrete || (firstClick - spanStart) < 0.85 {
+                shot0Start = min(shot0Start, neededForClick)
+            }
+        }
+        filtered[0].cutTime = shot0Start
+
+        var scheduled: [FollowShot] = [filtered[0]]
+        var prevSettle = shot0Start + entryDuration
+
+        for k in 1..<filtered.count {
+            var shot = filtered[k]
+            let prev = scheduled[scheduled.count - 1]
+
+            let moveDuration = ZoomCameraTimeline.transitionDuration(
+                fromCenter: prev.center,
+                fromZoom: prev.zoom,
+                toCenter: shot.center,
+                toZoom: shot.zoom
+            )
+
+            let depIdx = shot.departureIndex
+            let tLeave = path[depIdx].t
+
+            // Walk backward inside `prev` to find when the cursor launched toward `shot`.
+            var launchIdx = depIdx
+            while launchIdx > prev.landingIndex && path[launchIdx - 1].speed > 0.08 {
+                launchIdx -= 1
+            }
+            let tDepart = path[launchIdx].t
+            let departPoint = path[launchIdx].focus
+
+            let nextContainsDepart = isPointInsideShot(
+                departPoint,
+                center: shot.center,
+                zoom: shot.zoom,
+                margin: 0.05
+            )
+
+            let desiredCut: Double
+            if nextContainsDepart {
+                // Case A: next shot already frames the launch position (e.g. zooming out to overview).
+                // Finish reframing right as the cursor launches so it never loses the cursor.
+                desiredCut = tDepart - moveDuration
+            } else if shot.landingIndex > shot.departureIndex {
+                // Case B1: fast transit across screen — travel with the cursor and land just before arrival/click.
+                let tArrive = path[shot.landingIndex].t
+                var targetFinish = tArrive - 0.12
+                if let firstClick = shot.firstClickTime {
+                    targetFinish = min(targetFinish, firstClick - settleLead)
+                }
+                desiredCut = max(tDepart - 0.12, targetFinish - moveDuration)
+            } else {
+                // Case B2: steady sweep approaching the safe-area edge — cut ahead before cursor exits visible frame.
+                var targetCut = tLeave - moveDuration * 0.75
+                if let firstClick = shot.firstClickTime {
+                    targetCut = min(targetCut, firstClick - moveDuration - settleLead)
+                }
+                desiredCut = targetCut
+            }
+
+            var minAllowedCut = prevSettle + minShotStillnessSeconds
+            if let prevLastClick = prev.lastClickTime {
+                minAllowedCut = max(minAllowedCut, prevLastClick + 0.05)
+            }
+            let cutTime = min(max(minAllowedCut, desiredCut), max(shot0Start, spanEnd - 0.05))
+            guard cutTime > prev.cutTime + 1e-4 else { continue }
+
+            shot.cutTime = cutTime
+            scheduled.append(shot)
+            prevSettle = cutTime + moveDuration
+        }
+
+        return refineFollowCutTimes(scheduled, path: path, spanEnd: spanEnd, settleLead: settleLead)
+    }
+
+    private static func toleratedMergeCenter(
+        _ prev: FollowShot,
+        _ next: FollowShot,
+        path: [FollowPathPoint]
+    ) -> ZoomFocusPoint? {
+        guard abs(prev.zoom - next.zoom) < 1e-6, prev.landingIndex <= next.endIndex else { return nil }
+        let points = path[prev.landingIndex...next.endIndex]
+        // Candidates: the bounding-box fit plus 11 stops between the two shot centers.
+        var candidates = [fitPoints(points.map(\.focus), zoom: prev.zoom, margin: 0.05).center]
+        for step in 0...10 {
+            let u = Double(step) / 10.0
+            candidates.append(ZoomFocusPoint(
+                x: prev.center.x + (next.center.x - prev.center.x) * u,
+                y: prev.center.y + (next.center.y - prev.center.y) * u
+            ).clamped(forZoomLevel: prev.zoom))
+        }
+        var best: (center: ZoomFocusPoint, inside: Int)?
+        for center in candidates {
+            let rect = CameraRect.clamped(centerX: center.x, centerY: center.y, zoom: prev.zoom)
+            var inside = 0
+            var clicksInFrame = true
+            for point in points {
+                let inFrame = isPoint(point.focus, insideRect: rect, margin: 0.05)
+                if point.isClick && !inFrame { clicksInFrame = false; break }
+                if inFrame { inside += 1 }
+            }
+            if clicksInFrame, inside > (best?.inside ?? -1) {
+                best = (center, inside)
+            }
+        }
+        guard let best, Double(best.inside) >= 0.97 * Double(points.count) else { return nil }
+        return best.center
+    }
+
+    /// Offline cut-timing refinement. The heuristics above pick each cut from the cursor's launch and
+    /// arrival; this pass then shifts every cut after the opening zoom-in by up to ±0.6 s, keeping the
+    /// ≥ 1.0 s stillness between moves, and picks the time that (1) keeps every click still and in
+    /// frame, then (2) leaves the cursor out of frame for the fewest path samples, then (3) moves least.
+    private static func refineFollowCutTimes(
+        _ shots: [FollowShot],
+        path: [FollowPathPoint],
+        spanEnd: Double,
+        settleLead: Double
+    ) -> [FollowShot] {
+        guard shots.count >= 2 else { return shots }
+        var result = shots
+        let maxShift = 0.6
+        let step = 0.025
+
+        func moveDuration(from a: (center: ZoomFocusPoint, zoom: Double), to b: FollowShot) -> Double {
+            ZoomCameraTimeline.transitionDuration(fromCenter: a.center, fromZoom: a.zoom, toCenter: b.center, toZoom: b.zoom)
+        }
+
+        var prevPose: (center: ZoomFocusPoint, zoom: Double) = (.center, 1.0)
+        var prevSettle = result[0].cutTime + moveDuration(from: prevPose, to: result[0])
+        prevPose = (result[0].center, result[0].zoom)
+
+        for k in 1..<result.count {
+            let shot = result[k]
+            let duration = moveDuration(from: prevPose, to: shot)
+            let original = shot.cutTime
+            var lo = max(original - maxShift, prevSettle + minShotStillnessSeconds)
+            var hi = min(original + maxShift, spanEnd - 0.05 - duration)
+            if k + 1 < result.count {
+                hi = min(hi, result[k + 1].cutTime - minShotStillnessSeconds - duration)
+            }
+            lo = min(lo, original)
+            hi = max(hi, original)
+
+            let windowStart = lo
+            let windowEnd = hi + duration
+            let firstIdx = path.firstIndex { $0.t >= windowStart } ?? path.count
+            let window = path[firstIdx...].prefix { $0.t <= windowEnd }
+
+            func score(_ cut: Double) -> (clicks: Int, outside: Int, shift: Double) {
+                var clickMisses = 0
+                var outside = 0
+                for point in window {
+                    let rect = ZoomCameraTimeline.shotCutRect(
+                        at: point.t,
+                        cutTime: cut,
+                        fromCenter: prevPose.center,
+                        fromZoom: prevPose.zoom,
+                        toCenter: shot.center,
+                        toZoom: shot.zoom
+                    )
+                    let inFrame = isPoint(point.focus, insideRect: rect, margin: 0.05)
+                    if !inFrame { outside += 1 }
+                    if point.isClick {
+                        let moving = point.t > cut - 0.05 && point.t < cut + duration + settleLead
+                        if moving || !inFrame { clickMisses += 1 }
+                    }
+                }
+                return (clickMisses, outside, abs(cut - original))
+            }
+
+            var best = (cut: original, score: score(original))
+            var candidate = lo
+            while candidate <= hi + 1e-9 {
+                let s = score(candidate)
+                if (s.clicks, s.outside, s.shift) < (best.score.clicks, best.score.outside, best.score.shift) {
+                    best = (candidate, s)
+                }
+                candidate += step
+            }
+
+            result[k].cutTime = best.cut
+            prevSettle = best.cut + duration
+            prevPose = (shot.center, shot.zoom)
+        }
         return result
-    }
-
-    private static func simulateFollowAnchors(
-        gridTimes: [Double],
-        gridZooms: [Double],
-        insideSamples: [NormalizedSample],
-        discreteWaypoints: [FocusWaypoint],
-        initialFocus: ZoomFocusPoint,
-        deadZoneFraction: Double
-    ) -> [ZoomFocusPoint] {
-        guard let firstTime = gridTimes.first, let firstZoom = gridZooms.first else { return [] }
-
-        // Resolve initial anchor at spanStart from the nearest inside sample or initialFocus.
-        let startRawFocus: ZoomFocusPoint
-        if let sampleAtStart = insideSamples.last(where: { $0.t <= firstTime }) ?? insideSamples.first(where: { $0.t >= firstTime }) {
-            startRawFocus = sampleAtStart.focus
-        } else {
-            startRawFocus = initialFocus
-        }
-        var anchor = startRawFocus.clamped(forZoomLevel: firstZoom)
-        var anchors: [ZoomFocusPoint] = []
-        anchors.reserveCapacity(gridTimes.count)
-
-        var sampleIdx = insideSamples.firstIndex(where: { $0.t >= firstTime }) ?? insideSamples.count
-        var wpIdx = 0
-
-        for idx in gridTimes.indices {
-            let t = gridTimes[idx]
-            let z = max(1.0, gridZooms[idx])
-            let scale = 1.0 / z
-            let halfSpan = scale * 0.5
-            let deadZone = scale * min(max(deadZoneFraction, 0.0), 0.45)
-
-            if !insideSamples.isEmpty {
-                while sampleIdx < insideSamples.count && insideSamples[sampleIdx].t <= t {
-                    let pt = insideSamples[sampleIdx].focus
-                    let dx = pt.x - anchor.x
-                    let dy = pt.y - anchor.y
-                    if abs(dx) > deadZone {
-                        anchor.x = pt.x - (dx > 0 ? deadZone : -deadZone)
-                    }
-                    if abs(dy) > deadZone {
-                        anchor.y = pt.y - (dy > 0 ? deadZone : -deadZone)
-                    }
-                    anchor.x = min(max(anchor.x, halfSpan), 1.0 - halfSpan)
-                    anchor.y = min(max(anchor.y, halfSpan), 1.0 - halfSpan)
-                    sampleIdx += 1
-                }
-            } else {
-                while wpIdx < discreteWaypoints.count && discreteWaypoints[wpIdx].time <= t + 0.05 {
-                    anchor = discreteWaypoints[wpIdx].focus.clamped(forZoomLevel: z)
-                    wpIdx += 1
-                }
-            }
-
-            anchor.x = min(max(anchor.x, halfSpan), 1.0 - halfSpan)
-            anchor.y = min(max(anchor.y, halfSpan), 1.0 - halfSpan)
-            anchors.append(anchor)
-        }
-
-        return anchors
     }
 
     private static func splitSpanBounds(
@@ -1859,243 +2412,39 @@ nonisolated enum ZoomPlanner {
         return bounds
     }
 
-    private static func sampleGrid(
-        at time: Double,
-        gridTimes: [Double],
-        gridZooms: [Double],
-        gridAnchors: [ZoomFocusPoint]
-    ) -> (zoom: Double, anchor: ZoomFocusPoint) {
-        guard !gridTimes.isEmpty else { return (1.0, .center) }
-        if time <= gridTimes[0] { return (gridZooms[0], gridAnchors[0]) }
-        let lastIdx = gridTimes.count - 1
-        if time >= gridTimes[lastIdx] { return (gridZooms[lastIdx], gridAnchors[lastIdx]) }
-
-        var lo = 0
-        var hi = lastIdx
-        while lo + 1 < hi {
-            let mid = (lo + hi) / 2
-            if gridTimes[mid] <= time {
-                lo = mid
-            } else {
-                hi = mid
-            }
-        }
-        let span = gridTimes[hi] - gridTimes[lo]
-        let u = span > 1e-9 ? min(max((time - gridTimes[lo]) / span, 0.0), 1.0) : 0.0
-        let zoom = gridZooms[lo] + (gridZooms[hi] - gridZooms[lo]) * u
-        let anchor = ZoomFocusPoint(
-            x: gridAnchors[lo].x + (gridAnchors[hi].x - gridAnchors[lo].x) * u,
-            y: gridAnchors[lo].y + (gridAnchors[hi].y - gridAnchors[lo].y) * u
-        ).clampedUnit
-        return (zoom, anchor)
-    }
-
-    private static func sampleGridCursors(
-        gridTimes: [Double],
-        insideSamples: [NormalizedSample],
-        fallbackFocus: ZoomFocusPoint
-    ) -> [ZoomFocusPoint] {
-        guard !insideSamples.isEmpty else {
-            return Array(repeating: fallbackFocus, count: gridTimes.count)
-        }
-        var cursors: [ZoomFocusPoint] = []
-        cursors.reserveCapacity(gridTimes.count)
-        var sampleIdx = 0
-        var latest = insideSamples[0].focus
-        for t in gridTimes {
-            while sampleIdx < insideSamples.count && insideSamples[sampleIdx].t <= t {
-                latest = insideSamples[sampleIdx].focus
-                sampleIdx += 1
-            }
-            cursors.append(latest)
-        }
-        return cursors
-    }
-
-    private struct PlannedFollowKeyframe {
-        let time: Double
-        let focus: ZoomFocusPoint
-        let zoom: Double
-        let isPanLead: Bool
-    }
-
-    private static func buildFollowSpanKeyframes(
-        start: Double,
-        end: Double,
-        gridTimes: [Double],
-        gridZooms: [Double],
-        gridAnchors: [ZoomFocusPoint],
-        gridCursors: [ZoomFocusPoint],
-        hasCursorSamples: Bool,
-        discreteWaypoints: [FocusWaypoint],
-        lowerZoom: Double,
-        upperZoom: Double,
-        config: ZoomPlannerConfig
-    ) -> [PlannedFollowKeyframe] {
-        let startSample = sampleGrid(at: start, gridTimes: gridTimes, gridZooms: gridZooms, gridAnchors: gridAnchors)
-        var selected: [PlannedFollowKeyframe] = [
-            PlannedFollowKeyframe(time: start, focus: startSample.anchor, zoom: startSample.zoom, isPanLead: false),
-        ]
-
-        if hasCursorSamples {
-            var lastZoom = startSample.zoom
-            var lastAnchor = startSample.anchor
-            var lastTime = start
-            var panLeadUntil = start
-            var lastVertDir = 0
-            var lastVertReversalTime = -Double.infinity
-            let launchLookSteps = max(1, Int((0.15 / followGridStepSeconds).rounded()))
-            let shortLookahead = max(1, Int((0.40 / followGridStepSeconds).rounded()))
-            let longLookahead = max(shortLookahead, Int((0.85 / followGridStepSeconds).rounded()))
-
-            func recordVerticalMotion(to targetY: Double, at time: Double) {
-                let dy = targetY - lastAnchor.y
-                guard abs(dy) >= 0.02 else { return }
-                let newDir = dy > 0 ? 1 : -1
-                if lastVertDir != 0 && newDir != lastVertDir {
-                    lastVertReversalTime = time
-                }
-                lastVertDir = newDir
-            }
-
-            for idx in gridTimes.indices {
-                let t = gridTimes[idx]
-                guard t > start + 1e-4 && t < end - 1e-4 else { continue }
-                guard t >= panLeadUntil - 1e-4 else { continue }
-
-                let z = gridZooms[idx]
-                let currentAnchor = gridAnchors[idx]
-                let hitFloorOrCeiling = (z <= lowerZoom + 0.005 && lastZoom > lowerZoom + 0.015)
-                    || (z >= upperZoom - 0.005 && lastZoom < upperZoom - 0.015)
-                let zoomChanged = (abs(z - lastZoom) >= followMinZoomKeyframeDelta || hitFloorOrCeiling)
-                    && (t - lastTime) >= followMinZoomKeyframeInterval
-
-                // Anticipate fast cursor launches ONLY once the cursor is about to launch
-                // in the direction of `futureTarget`, so stationary edge cursors stay framed
-                // while fast cross-screen whips get immediate spring lead.
-                let nextCursorIdx = min(gridTimes.count - 1, idx + launchLookSteps)
-                let mvX = gridCursors[nextCursorIdx].x - gridCursors[idx].x
-                let mvY = gridCursors[nextCursorIdx].y - gridCursors[idx].y
-                let launchDist = hypot(mvX, mvY)
-
-                var chosenFutureIdx: Int?
-                if launchDist >= 0.04 {
-                    for lookSteps in [shortLookahead, longLookahead] {
-                        let fIdx = min(gridTimes.count - 1, idx + lookSteps)
-                        let fAnchor = gridAnchors[fIdx]
-                        let shiftX = fAnchor.x - currentAnchor.x
-                        let shiftY = fAnchor.y - currentAnchor.y
-                        let shiftDist = hypot(shiftX, shiftY)
-                        let aligned = (mvX * shiftX + mvY * shiftY) > 0
-                        let alreadyTargeted = lastAnchor.distance(to: fAnchor) < 0.06
-                        if shiftDist >= 0.12 && aligned && !alreadyTargeted {
-                            chosenFutureIdx = fIdx
-                            break
-                        }
-                    }
-                }
-
-                if let futureIdx = chosenFutureIdx {
-                    let futureZoom = gridZooms[futureIdx]
-                    // Aim toward the destination cursor (clamped to frame) rather than the bare
-                    // dead-zone rim so the destination settles well inside the 5% margin.
-                    let futureTarget = gridCursors[futureIdx].clamped(forZoomLevel: futureZoom)
-                    let dy = futureTarget.y - lastAnchor.y
-                    let newVertDir = abs(dy) >= 0.02 ? (dy > 0 ? 1 : -1) : 0
-                    let wouldViolateReversalCooldown = newVertDir != 0
-                        && lastVertDir != 0
-                        && newVertDir != lastVertDir
-                        && (t - lastVertReversalTime) < 2.05
-
-                    let arrivalT = min(gridTimes[futureIdx], end - 0.02)
-                    if !wouldViolateReversalCooldown,
-                       arrivalT > t + 0.12,
-                       (t - lastTime) >= 0.20 {
-                        recordVerticalMotion(to: futureTarget.y, at: t)
-                        selected.append(PlannedFollowKeyframe(time: t, focus: futureTarget, zoom: z, isPanLead: true))
-                        selected.append(PlannedFollowKeyframe(time: arrivalT, focus: futureTarget, zoom: futureZoom, isPanLead: false))
-                        lastZoom = futureZoom
-                        lastAnchor = futureTarget
-                        lastTime = arrivalT
-                        panLeadUntil = arrivalT
-                        continue
-                    }
-                }
-
-                if zoomChanged {
-                    recordVerticalMotion(to: currentAnchor.y, at: t)
-                    selected.append(PlannedFollowKeyframe(time: t, focus: currentAnchor, zoom: z, isPanLead: false))
-                    lastZoom = z
-                    lastAnchor = currentAnchor
-                    lastTime = t
-                }
-            }
-        } else {
-            // No cursor samples: pan across discrete triggers so synthetic click-only logs still track actions.
-            var prevTime = start
-            var prevFocus = startSample.anchor
-            let chunkWaypoints = discreteWaypoints.filter { $0.time >= start && $0.time <= end }
-            let stops = collapseFocalStops(waypoints: chunkWaypoints, threshold: config.keyframePanThreshold)
-            for stop in stops.dropFirst() {
-                let sampled = sampleGrid(at: stop.time, gridTimes: gridTimes, gridZooms: gridZooms, gridAnchors: gridAnchors)
-                let dist = prevFocus.distance(to: stop.centroid)
-                let panLead = dist >= config.bigJumpDistance
-                    ? max(config.leadInSeconds, bigJumpPanLeadSeconds)
-                    : config.leadInSeconds
-                let arrivalTime = min(max(stop.time - panLead, prevTime), end)
-                selected.append(PlannedFollowKeyframe(time: arrivalTime, focus: stop.centroid, zoom: sampled.zoom, isPanLead: false))
-                prevTime = arrivalTime
-                prevFocus = stop.centroid
-            }
-        }
-
-        return selected
-    }
-
     private static func sliceFollowChunkSegment(
         index: Int,
         start: Double,
         end: Double,
-        spanKeyframes: [PlannedFollowKeyframe],
+        spanShots: [(time: Double, focus: ZoomFocusPoint, zoom: Double)],
         source: ZoomSegment.Source,
         lowerZoom: Double,
         upperZoom: Double
     ) -> ZoomSegment {
-        let activeAtStart = spanKeyframes.last(where: { $0.time <= start + 1e-6 })
-            ?? spanKeyframes.first
-            ?? PlannedFollowKeyframe(time: start, focus: .center, zoom: upperZoom, isPanLead: false)
+        let activeAtStart = spanShots.last(where: { $0.time <= start + 1e-6 })
+            ?? spanShots.first
+            ?? (time: start, focus: .center, zoom: upperZoom)
 
-        var chunkItems: [PlannedFollowKeyframe] = [
-            PlannedFollowKeyframe(
-                time: start,
-                focus: activeAtStart.focus,
-                zoom: activeAtStart.zoom,
-                isPanLead: activeAtStart.isPanLead
-            ),
+        var chunkItems: [(time: Double, focus: ZoomFocusPoint, zoom: Double)] = [
+            (time: start, focus: activeAtStart.focus, zoom: activeAtStart.zoom),
         ]
-        for item in spanKeyframes where item.time > start + 1e-4 && item.time < end - 1e-4 {
+        for item in spanShots where item.time > start + 1e-4 && item.time < end - 1e-4 {
             chunkItems.append(item)
         }
 
         let maxZoom = chunkItems.map(\.zoom).max() ?? upperZoom
         let segmentZoom = min(max((maxZoom * 100.0).rounded() / 100.0, lowerZoom), upperZoom)
 
-        func relativeFactor(for targetZoom: Double) -> Double? {
-            guard segmentZoom - targetZoom >= 0.02 else { return nil }
-            let raw = targetZoom / segmentZoom
-            return ((raw * 1000.0).rounded()) / 1000.0
-        }
-
         let keyframes: [ZoomFocusKeyframe]
-        if chunkItems.count <= 1 && !chunkItems[0].isPanLead {
+        if chunkItems.count <= 1 && abs(chunkItems[0].zoom - segmentZoom) < 0.01 {
             keyframes = []
         } else {
             keyframes = chunkItems.map { item in
                 ZoomFocusKeyframe(
                     time: item.time,
                     focus: item.focus,
-                    zoomFactor: relativeFactor(for: item.zoom),
-                    isPanEaseOut: item.isPanLead
+                    zoomFactor: relativeZoomFactor(for: item.zoom, segmentZoom: segmentZoom),
+                    isPanEaseOut: false
                 )
             }
         }
