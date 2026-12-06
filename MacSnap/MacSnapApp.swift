@@ -14,6 +14,7 @@ struct MacSnapApp: App {
         MenuBarExtra {
             MenuContent(
                 pinStore: PinStore.shared,
+                shelfStore: ShelfStore.shared,
                 recentCaptures: RecentCapturesStore.shared,
                 recordingStore: RecordingCoordinator.shared,
                 onOpenLibrary: openLibrary

@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
             case "pin-last": PinPanel.showLastCapture()
             case "close-pins": PinPanel.closeAll()
+            case "shelf": ShelfPanel.toggle()
             case "library":
                 SaveFolderStore.shared.refresh(postNotification: true)
                 NSApplication.shared.activate()
