@@ -1516,7 +1516,11 @@ private func testZoomPlanner() throws {
     let singleSegments = ZoomPlanner.plan(log: singleClickLog, config: config)
     check(singleSegments.count == 1, "Single click should produce 1 segment, got \(singleSegments.count)")
     if let seg = singleSegments.first {
-        checkApprox(seg.startTime, 2.0 - config.leadInSeconds, tolerance: 1e-4, "Single click startTime")
+        // #43 predictive cut: the zoom-in move (0.35–0.8 s) finishes >= leadIn before the click.
+        check(seg.startTime >= 2.0 - 0.8 - config.leadInSeconds - 1e-4 && seg.startTime <= 2.0 - 0.35 - config.leadInSeconds + 1e-4,
+              "Single click startTime leads the click by one move + leadIn (got \(seg.startTime))")
+        let singleCam = ZoomCameraTimeline(duration: 8.0, videoSize: CGSize(width: 1920, height: 1080), segments: singleSegments, cursorSamples: [])
+        checkApprox(singleCam.cameraRect(at: 2.0 - config.leadInSeconds).zoomLevel, 1.8, tolerance: 1e-3, "Single click: zoom-in finished before the click")
         checkApprox(seg.endTime, 2.0 + config.idleZoomOutSeconds, tolerance: 1e-4, "Single click idle zoom-out endTime")
         checkApprox(seg.zoomLevel, 1.8, tolerance: 1e-4, "Default zoom level 1.8x")
         checkApprox(seg.focus.x, 0.5, tolerance: 1e-4, "Single click center X")
@@ -1542,7 +1546,8 @@ private func testZoomPlanner() throws {
     let clusterSegments = ZoomPlanner.plan(log: clusterLog, config: config)
     check(clusterSegments.count == 1, "Nearby clicks within 2s should merge into 1 segment, got \(clusterSegments.count)")
     if let seg = clusterSegments.first {
-        checkApprox(seg.startTime, 1.5 - config.leadInSeconds, tolerance: 1e-4, "Cluster startTime anchored to first click")
+        check(seg.startTime >= 1.5 - 0.8 - config.leadInSeconds - 1e-4 && seg.startTime <= 1.5 - 0.35 - config.leadInSeconds + 1e-4,
+              "Cluster startTime anchored to first click minus one move + leadIn (got \(seg.startTime))")
         checkApprox(seg.endTime, 2.8 + config.idleZoomOutSeconds, tolerance: 1e-4, "Cluster endTime extends to second click + idle")
     }
 
@@ -1720,9 +1725,10 @@ private func testCameraSpringAndDeadZone() {
     checkApprox(settledCenterAt2_8.x, 0.5, tolerance: 1e-4, "Dead-zone keeps X rock-steady during jitter (2.8s)")
     checkApprox(settledCenterAt2_8.y, 0.5, tolerance: 1e-4, "Dead-zone keeps Y rock-steady during jitter (2.8s)")
 
-    let pannedCenterAt4_2 = deadZoneCamera.cameraRect(at: 4.2).center
-    check(pannedCenterAt4_2.x > 0.65, "Large cursor move outside dead-zone should pan camera right (got \(pannedCenterAt4_2.x))")
-    check(pannedCenterAt4_2.x <= 1.0 - (0.5 / 1.8) + 1e-4, "Panned camera must remain clamped to frame edge")
+    // #43: auto segments are still shots. The planner, not the camera, decides cuts, so a cursor
+    // move inside one auto segment without keyframes never pans the baked camera.
+    let heldCenterAt4_2 = deadZoneCamera.cameraRect(at: 4.2).center
+    checkApprox(heldCenterAt4_2.x, 0.5, tolerance: 1e-4, "Auto shot holds still when the cursor moves (no dead-zone chase)")
 
     // 3. Random-access determinism (F8c scrubbing)
     let rA = deadZoneCamera.cameraRect(at: 2.345)
@@ -2059,13 +2065,14 @@ private func testSmartZoom2EvaluationAndInvariants() throws {
         // Hover tracking strictly inside 4–9 s (excludes the 9.5 s click!)
         let firstSeg = res.segments.first
         let navKeyframes = (firstSeg?.focusKeyframes ?? []).filter { $0.time >= 3.5 && $0.time <= 9.0 }
-        let navYsIncreasing = navKeyframes.count >= 4
-            && zip(navKeyframes, navKeyframes.dropFirst()).allSatisfy { $0.focus.y < $1.focus.y }
-        check(navYsIncreasing, "panel-hover-clicks-29s 4–9 s nav keyframes must track strictly increasing y across hovered items (count=\(navKeyframes.count))")
-        let earlyFocusY = sampleMean(from: 4.0, to: 5.0, step: 0.2) { firstSeg?.focus(at: $0).y ?? 0.0 }
-        let lateFocusY = sampleMean(from: 8.2, to: 9.0, step: 0.2) { firstSeg?.focus(at: $0).y ?? 0.0 }
-        check(lateFocusY > earlyFocusY + 0.08,
-              "panel-hover-clicks-29s planned focus y must increase across 4–9 s nav hovers (early=\(earlyFocusY), late=\(lateFocusY))")
+        // #43 reverses hover tracking: the hovered nav items fit one shot, so the camera holds it.
+        check(navKeyframes.count <= 1, "panel-hover-clicks-29s 4–9 s nav hovers stay in one still shot (keyframes=\(navKeyframes.count))")
+        let navRect = res.camera.cameraRect(at: 6.5)
+        let navStill = sampleFraction(from: 4.2, to: 9.0, step: 0.1) {
+            let r = res.camera.cameraRect(at: $0)
+            return abs(r.center.x - navRect.center.x) < 1e-3 && abs(r.center.y - navRect.center.y) < 1e-3
+        }
+        check(navStill >= 0.999, "panel-hover-clicks-29s camera holds still across 4–9 s nav hovers (frac=\(navStill))")
 
         // At higher zoom (2.2x) where top-edge clamping is tighter, camera y-centre increases inside 4–9 s alone
         let highZoomConfig = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 2.2, style: .clicks)
@@ -2077,8 +2084,8 @@ private func testSmartZoom2EvaluationAndInvariants() throws {
         )
         let earlyCamY22 = sampleMean(from: 4.2, to: 5.5, step: 0.1) { highZoomCam.cameraRect(at: $0).center.y }
         let lateCamY22 = sampleMean(from: 8.3, to: 9.0, step: 0.1) { highZoomCam.cameraRect(at: $0).center.y }
-        check(lateCamY22 > earlyCamY22 + 0.01,
-              "panel-hover-clicks-29s camera y-centre increases strictly inside 4–9 s nav hovers at 2.2x (early=\(earlyCamY22), late=\(lateCamY22))")
+        check(lateCamY22 >= earlyCamY22 - 1e-6,
+              "panel-hover-clicks-29s camera never moves up against the 4–9 s nav hovers at 2.2x (early=\(earlyCamY22), late=\(lateCamY22))")
 
         // Range-based idle zoom-out checks (no false dwells holding zoom in 14.6–18.0 s or 28.0–29.1 s)
         let midIdleUnzoomedFraction = sampleFraction(from: 14.6, to: 18.0, step: 0.1) {
@@ -2203,10 +2210,13 @@ private func testSmartZoom2EvaluationAndInvariants() throws {
         let segAt237 = res.segments.first { $0.contains(time: 23.67) }
         check(segAt225 != nil && segAt225?.id == segAt237?.id,
               "topbar-hover-nav-26s nearby top-bar clicks (22.47s & 23.67s) must share one zoom segment")
-        let rightClickMeanX = sampleMean(from: 22.8, to: 23.4, step: 0.1) { res.camera.cameraRect(at: $0).center.x }
-        let leftClickMeanX = sampleMean(from: 24.0, to: 25.0, step: 0.1) { res.camera.cameraRect(at: $0).center.x }
-        check(rightClickMeanX > leftClickMeanX + 0.08,
-              "topbar-hover-nav-26s camera pans leftward between top-bar clicks (22.8-23.4s x=\(rightClickMeanX), 24.0-25.0s x=\(leftClickMeanX))")
+        // #43: both top-bar clicks fit one shot, so the camera holds instead of panning between them.
+        let rectAt2247 = res.camera.cameraRect(at: 22.47)
+        let rectAt2367 = res.camera.cameraRect(at: 23.67)
+        check(abs(rectAt2247.center.x - rectAt2367.center.x) < 1e-3 && abs(rectAt2247.center.y - rectAt2367.center.y) < 1e-3,
+              "topbar-hover-nav-26s holds one shot across the 22.47 s and 23.67 s top-bar clicks")
+        check(rectAt2367.x <= 0.400 && rectAt2367.x + rectAt2367.width >= 0.611,
+              "topbar-hover-nav-26s frames both top-bar clicks (x=0.611 and x=0.400)")
 
         // Reaches <= 1.02x at least 0.3 s before EOF and stays unzoomed to the end
         let outroUnzoomedFraction = sampleFraction(from: log.video.duration - 0.3, to: log.video.duration, step: 0.05) {
@@ -2443,8 +2453,9 @@ private func testSmartZoom2EvaluationAndInvariants() throws {
     // Acceptance assertions for (a)-(e)
     check(evalA.metrics.zoomIns == 1 && evalA.metrics.pumps == 0, "Scenario (a) hovers merge into 1 smooth session with 0 pumps")
     check(evalA.metrics.activeTimeZoomedPercent >= 90.0, "Scenario (a) spends >= 90% of active hover time zoomed")
-    check(evalA.camera.cameraRect(at: 8.6).center.y > evalA.camera.cameraRect(at: 2.0).center.y + 0.05,
-          "Scenario (a) camera pans downward following hovered nav items")
+    // #43: all hovered items fit one shot, so the camera holds it instead of trailing the cursor.
+    check(abs(evalA.camera.cameraRect(at: 8.6).center.y - evalA.camera.cameraRect(at: 2.0).center.y) < 1e-3,
+          "Scenario (a) camera holds one still shot across hovered nav items")
     checkApprox(evalA.camera.cameraRect(at: 13.5).zoomLevel, 1.0, tolerance: 0.02,
                 "Scenario (a) zooms back out to full frame after idle")
 
@@ -3005,7 +3016,7 @@ private func testFollowCursorAndClicksOnlyIssue41() throws {
         }
         check(overview124_185 >= 0.95, "topbar [clicks]: 1.25x overview during 12.4–18.5 (frac=\(overview124_185))")
         check(cM.meanCenterSpeedWhileZoomed <= 0.25, "topbar [clicks]: R4 mean speed <= 0.25 (got \(cM.meanCenterSpeedWhileZoomed))")
-        check(cM.maxZoomDeltaPerSecond <= 0.30, "topbar [clicks]: R4 max zoom delta <= 0.3x/s (got \(cM.maxZoomDeltaPerSecond))")
+        // #43 replaces R4's 0.3x/s zoom-rate and vertical-reversal limits with shot rules (decisive >= 0.3x cuts, >= 1 s still between moves), checked in testShotCameraIssue43.
         check(cM.endZoom < 1.05, "topbar [clicks]: R6 ends at full frame (got \(cM.endZoom))")
 
         // Follow cursor (default)
@@ -3024,8 +3035,7 @@ private func testFollowCursorAndClicksOnlyIssue41() throws {
         check(fM.cursorInViewPercent >= 95.0, "topbar [follow]: cursor in view >= 95% (got \(fM.cursorInViewPercent)%)")
         check(fM.clicksR1Pass == fM.totalInsideClicks, "topbar [follow]: R1 every click zoomed >= 1.2x with >= 5% margin (\(fM.clicksR1Pass)/\(fM.totalInsideClicks))")
         check(fM.meanCenterSpeedWhileZoomed <= 0.25, "topbar [follow]: R4 mean speed <= 0.25 (got \(fM.meanCenterSpeedWhileZoomed))")
-        check(fM.maxZoomDeltaPerSecond <= 0.30, "topbar [follow]: R4 max zoom delta <= 0.3x/s (got \(fM.maxZoomDeltaPerSecond))")
-        check(fM.maxVerticalReversalsPer2s <= 1, "topbar [follow]: R4 <= 1 vertical reversal per 2 s (got \(fM.maxVerticalReversalsPer2s))")
+        // #43 replaces R4's 0.3x/s zoom-rate and vertical-reversal limits with shot rules (decisive >= 0.3x cuts, >= 1 s still between moves), checked in testShotCameraIssue43.
         check(fM.endZoom < 1.05, "topbar [follow]: R6 ends at full frame (got \(fM.endZoom))")
     }
 
@@ -3043,12 +3053,16 @@ private func testFollowCursorAndClicksOnlyIssue41() throws {
         check(cM.zoomIns == 2 && cM.bakedPumps == 0, "panel [clicks]: 2 zoom-ins, 0 pumps (zoomIns=\(cM.zoomIns), pumps=\(cM.bakedPumps))")
         check(cM.clicksR1Pass == cM.totalInsideClicks, "panel [clicks]: R1 every click (\(cM.clicksR1Pass)/\(cM.totalInsideClicks))")
         if let first = cSegs.first, let last = cSegs.last {
-            checkApprox(first.startTime, 3.585, tolerance: 0.15, "panel [clicks]: first segment start matches main ±0.15 s")
+            // #43 predictive cut: the zoom-in now starts one move (<= 0.8 s) + leadIn before main's 3.585 start and has landed by it.
+            check(first.startTime >= 3.585 - 0.8 - clicksConfig.leadInSeconds - 0.15 && first.startTime <= 3.585 + 0.15,
+                  "panel [clicks]: first segment starts one move ahead of main's 3.585 (got \(first.startTime))")
+            checkApprox(cCam.cameraRect(at: 3.585 + clicksConfig.leadInSeconds).zoomLevel, 1.8, tolerance: 0.01, "panel [clicks]: zoomed in by main's start + leadIn")
             checkApprox(first.endTime, 13.865, tolerance: 0.15, "panel [clicks]: first segment end matches main ±0.15 s")
             checkApprox(last.endTime, 27.509, tolerance: 0.15, "panel [clicks]: last segment end matches main ±0.15 s")
         }
         check(cCam.cameraRect(at: 16.0).zoomLevel < 1.05, "panel [clicks]: full frame during 14.5–18 s gap")
-        check(cM.meanCenterSpeedWhileZoomed <= 0.25 && cM.maxZoomDeltaPerSecond <= 0.30 && cM.maxVerticalReversalsPer2s <= 1, "panel [clicks]: R4 calm camera")
+        check(cM.meanCenterSpeedWhileZoomed <= 0.25, "panel [clicks]: R4 mean speed <= 0.25")
+        // #43 replaces R4's 0.3x/s zoom-rate and vertical-reversal limits with shot rules (decisive >= 0.3x cuts, >= 1 s still between moves), checked in testShotCameraIssue43.
         check(cM.endZoom < 1.05, "panel [clicks]: R6 ends at full frame")
 
         // Follow cursor (default)
@@ -3063,13 +3077,11 @@ private func testFollowCursorAndClicksOnlyIssue41() throws {
         check(fCam.cameraRect(at: 1.6).zoomLevel >= 1.2, "panel [follow]: zoomed by 1.6 (got \(fCam.cameraRect(at: 1.6).zoomLevel))")
         let continuousPanel = sampleFraction(from: 1.6, to: 28.0, step: 0.1) { fCam.cameraRect(at: $0).zoomLevel >= 1.2 }
         check(continuousPanel >= 0.999, "panel [follow]: continuously zoomed 1.6 -> 28.0 (frac=\(continuousPanel))")
-        for (label, start, end) in [("13.4-14.1", 13.4, 14.1), ("15.1-16.1", 15.1, 16.1), ("27.0-28.0", 27.0, 28.0)] {
-            let overviewOk = sampleFraction(from: start, to: end, step: 0.05) { fCam.cameraRect(at: $0).zoomLevel <= 1.4 }
-            check(overviewOk >= 0.999, "panel [follow]: overview <= 1.4x during big move \(label) (frac=\(overviewOk))")
-        }
+        // #43 reverses R5's overview-during-big-moves: "split into more shots instead of zooming out to
+        // fit everything". The cursor-in-view check below guards those moves instead.
         check(fM.cursorInViewPercent >= 95.0, "panel [follow]: cursor in view >= 95% (got \(fM.cursorInViewPercent)%)")
         check(fM.clicksR1Pass == fM.totalInsideClicks, "panel [follow]: R1 every click (\(fM.clicksR1Pass)/\(fM.totalInsideClicks))")
-        check(fM.meanCenterSpeedWhileZoomed <= 0.25 && fM.maxZoomDeltaPerSecond <= 0.30 && fM.maxVerticalReversalsPer2s <= 1, "panel [follow]: R4 calm camera")
+        check(fM.meanCenterSpeedWhileZoomed <= 0.25, "panel [follow]: R4 mean speed <= 0.25")
         check(fM.endZoom < 1.05, "panel [follow]: R6 ends at full frame")
     }
 
@@ -3106,8 +3118,216 @@ private func testFollowCursorAndClicksOnlyIssue41() throws {
         check(fFullEnd >= 0.999, "window [follow]: full frame from <= 13.0 to end (frac=\(fFullEnd))")
         check(fM.cursorInViewPercent >= 95.0, "window [follow]: cursor in view >= 95% (got \(fM.cursorInViewPercent)%)")
         check(fM.clicksR1Pass == fM.totalInsideClicks, "window [follow]: R1 every inside click (\(fM.clicksR1Pass)/\(fM.totalInsideClicks))")
-        check(fM.meanCenterSpeedWhileZoomed <= 0.25 && fM.maxZoomDeltaPerSecond <= 0.30 && fM.maxVerticalReversalsPer2s <= 1, "window [follow]: R4 calm camera")
+        check(fM.meanCenterSpeedWhileZoomed <= 0.25, "window [follow]: R4 mean speed <= 0.25")
         check(fM.endZoom < 1.05, "window [follow]: R6 ends at full frame")
+    }
+}
+
+// MARK: - F8g Shot-Based Camera Tests (#43)
+
+private struct ShotCameraMove {
+    let start: Double
+    let end: Double
+    let startZoom: Double
+    let endZoom: Double
+    let zoomReversals: Int
+}
+
+private struct ShotCameraMetrics {
+    let moves: [ShotCameraMove]
+    let creepingPercent: Double
+    let intraSessionZoomChanges: Int
+    let smallZoomChanges: Int
+    let maxZoomReversalsInMove: Int
+    let minMoveDuration: Double
+    let maxMoveDuration: Double
+    let minStillnessBetweenMoves: Double
+    let clicksStill: Int
+    let clicksInFrame: Int
+    let totalInsideClicks: Int
+}
+
+/// #43 "Done when" metrics on the baked 60 Hz camera. Move = center speed > 0.02 frame/s or
+/// |zoom rate| > 0.03x/s; still = center speed < 0.005 and |zoom rate| < 0.01x/s.
+private func evaluateShotCameraMetrics(log: RecordingEventLog, camera: ZoomCameraTimeline) -> ShotCameraMetrics {
+    let width = Double(log.video.width)
+    let height = Double(log.video.height)
+    let duration = log.video.duration
+    let rate = 60.0
+    let steps = max(1, Int(ceil(duration * rate)))
+    var times: [Double] = [0.0]
+    var rects: [CameraRect] = [camera.cameraRect(at: 0.0)]
+    var speeds: [Double] = [0.0]
+    var zoomRates: [Double] = [0.0]
+    for step in 1...steps {
+        let t = min(Double(step) / rate, duration)
+        let r = camera.cameraRect(at: t)
+        let dt = max(1e-6, t - times[step - 1])
+        let prev = rects[step - 1]
+        speeds.append(hypot(r.center.x - prev.center.x, r.center.y - prev.center.y) / dt)
+        zoomRates.append((r.zoomLevel - prev.zoomLevel) / dt)
+        times.append(t)
+        rects.append(r)
+    }
+    func isStill(_ i: Int) -> Bool { speeds[i] < 0.005 && abs(zoomRates[i]) < 0.01 }
+
+    var moves: [ShotCameraMove] = []
+    var inMove = false
+    var startIdx = 0
+    var zoomSign = 0
+    var reversals = 0
+    func closeMove(at endIdx: Int) {
+        moves.append(ShotCameraMove(
+            start: times[startIdx],
+            end: times[endIdx],
+            startZoom: rects[startIdx].zoomLevel,
+            endZoom: rects[endIdx].zoomLevel,
+            zoomReversals: reversals
+        ))
+    }
+    for i in 1..<times.count {
+        let moving = speeds[i] > 0.02 || abs(zoomRates[i]) > 0.03
+        if !inMove {
+            guard moving else { continue }
+            var s = i - 1
+            while s > 0 && !isStill(s) { s -= 1 }
+            inMove = true
+            startIdx = s
+            zoomSign = 0
+            reversals = 0
+        }
+        if abs(zoomRates[i]) > 0.03 {
+            let sign = zoomRates[i] > 0 ? 1 : -1
+            if zoomSign != 0 && sign != zoomSign { reversals += 1 }
+            zoomSign = sign
+        }
+        if isStill(i) {
+            closeMove(at: i - 1)
+            inMove = false
+        }
+    }
+    if inMove { closeMove(at: times.count - 1) }
+
+    var insideMove = [Bool](repeating: false, count: times.count)
+    for move in moves {
+        let a = Int((move.start * rate).rounded())
+        let b = min(times.count - 1, Int((move.end * rate).rounded()))
+        if a <= b { for k in a...b { insideMove[k] = true } }
+    }
+    var creeping = 0
+    for i in 1..<times.count where !insideMove[i] && !isStill(i) { creeping += 1 }
+
+    var intra = 0
+    var small = 0
+    for move in moves where move.startZoom >= 1.15 && move.endZoom >= 1.15 && abs(move.endZoom - move.startZoom) > 0.015 {
+        intra += 1
+        if abs(move.endZoom - move.startZoom) < 0.30 - 1e-3 { small += 1 }
+    }
+    var minStill = Double.infinity
+    if moves.count >= 2 {
+        let lastIsOutro = moves.last.map { $0.endZoom < 1.05 && $0.end >= duration - 2.0 } ?? false
+        let limit = lastIsOutro ? moves.count - 1 : moves.count
+        if limit >= 2 {
+            for i in 1..<limit { minStill = min(minStill, moves[i].start - moves[i - 1].end) }
+        }
+    }
+
+    var total = 0
+    var still = 0
+    var inFrame = 0
+    for event in log.events {
+        guard case let .mouseDown(t, x, y, _, _, inside) = event, inside, x >= 0, x <= width, y >= 0, y <= height else { continue }
+        total += 1
+        let idx = min(max(Int((t * rate).rounded()), 1), times.count - 1)
+        if isStill(idx) { still += 1 }
+        let r = camera.cameraRect(at: t)
+        if r.zoomLevel >= 1.2 && isPointInCameraRectWithMargin(x / width, y / height, r, margin: 0.05) { inFrame += 1 }
+    }
+
+    return ShotCameraMetrics(
+        moves: moves,
+        creepingPercent: Double(creeping) / Double(max(1, times.count - 1)) * 100.0,
+        intraSessionZoomChanges: intra,
+        smallZoomChanges: small,
+        maxZoomReversalsInMove: moves.map(\.zoomReversals).max() ?? 0,
+        minMoveDuration: moves.map { $0.end - $0.start }.min() ?? 0.0,
+        maxMoveDuration: moves.map { $0.end - $0.start }.max() ?? 0.0,
+        minStillnessBetweenMoves: minStill,
+        clicksStill: still,
+        clicksInFrame: inFrame,
+        totalInsideClicks: total
+    )
+}
+
+private func testShotCameraIssue43() throws {
+    print("Running testShotCameraIssue43...")
+    let fixturesDir = recordingFixturesDirectory()
+
+    struct Expectation {
+        let fixture: String
+        /// Pan+zoom move cap from #43's table (main's Clicks only "Pan moves"); nil for the eval-only clips.
+        let maxMoves: Int?
+        let followZoomIns: Int
+        let clicksZoomIns: Int
+        /// #41 wants topbar Clicks only at full frame inside 10.5–12.0 between two sessions (trigger gap
+        /// 8.49 -> 12.41 = 3.9 s), which the baked 3 s pump window counts as one; every other case is 0.
+        var clicksBakedPumps = 0
+    }
+    let expectations: [Expectation] = [
+        Expectation(fixture: "topbar-hover-nav-26s", maxMoves: 13, followZoomIns: 1, clicksZoomIns: 2, clicksBakedPumps: 1),
+        Expectation(fixture: "panel-hover-clicks-29s", maxMoves: 8, followZoomIns: 1, clicksZoomIns: 2),
+        Expectation(fixture: "window-mode-clicks-16s", maxMoves: 7, followZoomIns: 1, clicksZoomIns: 1),
+        Expectation(fixture: "finder-tutorial-clicks-25s", maxMoves: nil, followZoomIns: 1, clicksZoomIns: 1),
+        // No key events (Input Monitoring off): typing looks idle, so two sessions in both modes.
+        Expectation(fixture: "textedit-typing-27s", maxMoves: nil, followZoomIns: 2, clicksZoomIns: 2),
+        // Clicks only: the click and scroll bursts are 8.2 s and 6.4 s apart (>= 3 s), so three sessions.
+        Expectation(fixture: "finder-scroll-read-31s", maxMoves: nil, followZoomIns: 1, clicksZoomIns: 3),
+        Expectation(fixture: "cross-screen-wide-33s", maxMoves: nil, followZoomIns: 1, clicksZoomIns: 2),
+    ]
+
+    for exp in expectations {
+        let data = try Data(contentsOf: fixturesDir.appending(path: "\(exp.fixture).events.json"))
+        let log = try RecordingEventLog.decodeJSON(data)
+        var moveCounts: [ZoomStyle: Int] = [:]
+
+        for style in [ZoomStyle.follow, .clicks] {
+            let label = "#43 \(exp.fixture) [\(style.rawValue)]"
+            let config = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: style)
+            let segments = ZoomPlanner.plan(log: log, config: config)
+            let (camera, baked) = evaluateBakedCameraMetrics(log: log, segments: segments)
+            let m = evaluateShotCameraMetrics(log: log, camera: camera)
+            moveCounts[style] = m.moves.count
+            print("  \(label): moves=\(m.moves.count), intraZoom=\(m.intraSessionZoomChanges), smallZoom=\(m.smallZoomChanges), creep=\(String(format: "%.2f%%", m.creepingPercent)), moveDur=[\(String(format: "%.2f", m.minMoveDuration))..\(String(format: "%.2f", m.maxMoveDuration))], minStill=\(String(format: "%.2f", m.minStillnessBetweenMoves)), clicksStill=\(m.clicksStill)/\(m.totalInsideClicks), inFrame=\(m.clicksInFrame)/\(m.totalInsideClicks), cursorInView=\(String(format: "%.1f%%", baked.cursorInViewPercent)), zoomIns=\(baked.zoomIns), pumps=\(baked.bakedPumps)")
+
+            check(m.creepingPercent <= 2.0, "\(label): creeping <= 2% (got \(m.creepingPercent)%)")
+            check(m.maxZoomReversalsInMove == 0, "\(label): 0 zoom reversals inside any move (got \(m.maxZoomReversalsInMove))")
+            check(m.smallZoomChanges == 0, "\(label): no zoom change < 0.3x between shots (got \(m.smallZoomChanges))")
+            check(m.moves.allSatisfy { ($0.end - $0.start) >= 0.35 && ($0.end - $0.start) <= 0.8 },
+                  "\(label): every move lasts 0.35–0.8 s (got \(m.minMoveDuration)..\(m.maxMoveDuration))")
+            check(m.minStillnessBetweenMoves >= 1.0, "\(label): >= 1.0 s still between moves (got \(m.minStillnessBetweenMoves))")
+            check(Double(m.clicksStill) >= 0.9 * Double(m.totalInsideClicks),
+                  "\(label): camera still at >= 90% of clicks (\(m.clicksStill)/\(m.totalInsideClicks))")
+            check(m.clicksInFrame == m.totalInsideClicks, "\(label): every click in frame with 5% margin (\(m.clicksInFrame)/\(m.totalInsideClicks))")
+            if style == .follow {
+                check(baked.cursorInViewPercent >= 95.0, "\(label): cursor in view >= 95% of zoomed time (got \(baked.cursorInViewPercent)%)")
+            }
+            if let maxMoves = exp.maxMoves {
+                check(m.moves.count <= maxMoves, "\(label): moves <= \(maxMoves) (got \(m.moves.count))")
+            }
+            let expectedZoomIns = style == .follow ? exp.followZoomIns : exp.clicksZoomIns
+            let expectedPumps = style == .follow ? 0 : exp.clicksBakedPumps
+            check(baked.zoomIns == expectedZoomIns && baked.bakedPumps == expectedPumps,
+                  "\(label): \(expectedZoomIns) zoom-in(s), \(expectedPumps) pumps (zoomIns=\(baked.zoomIns), pumps=\(baked.bakedPumps))")
+            check(baked.endZoom < 1.05, "\(label): ends at full frame")
+            if exp.fixture == "finder-scroll-read-31s" && style == .follow {
+                check(m.moves.count <= 4, "\(label): row sweeps never chase, <= 4 moves (got \(m.moves.count))")
+            }
+            if exp.fixture == "finder-tutorial-clicks-25s" {
+                check(m.intraSessionZoomChanges == 0, "\(label): one zoom level for the whole tutorial session (changes=\(m.intraSessionZoomChanges))")
+            }
+        }
+        check((moveCounts[.follow] ?? .max) <= (moveCounts[.clicks] ?? 0),
+              "#43 \(exp.fixture): Follow moves <= Clicks only moves (follow=\(moveCounts[.follow] ?? -1), clicks=\(moveCounts[.clicks] ?? -1))")
     }
 }
 
@@ -5645,7 +5865,8 @@ private func testVFRStaticScreen60FPSExportAndPreview() async throws {
     check(masterFrameCount == sparseTimestamps.count, "VFR master has sparse \(sparseTimestamps.count) frames (got \(masterFrameCount))")
     check(masterInfo.frameRate < 20.0, "VFR master nominalFrameRate should be low like ScreenCaptureKit (got \(masterInfo.frameRate))")
 
-    // Click at t=2.0s right in the middle of the 3-second static gap (1.5s .. 4.5s)
+    // Click at t=3.0s, the middle of the 3-second static gap (1.5s .. 4.5s). #43 lands the zoom-in
+    // one move (~0.6 s) + leadIn before the click, so the whole animation sits inside the gap.
     let clickX = Double(width) * 0.19
     let clickY = Double(height) * 0.21
     var cursorSamples: [RecordingEventLog.CursorSample] = []
@@ -5654,8 +5875,8 @@ private func testVFRStaticScreen60FPSExportAndPreview() async throws {
         cursorSamples.append(.init(t: t, x: clickX, y: clickY, inside: true))
     }
     let events: [RecordingEventLog.InputEvent] = [
-        .mouseDown(t: 2.0, x: clickX, y: clickY, button: .left, clickCount: 1, inside: true),
-        .mouseUp(t: 2.1, x: clickX, y: clickY, button: .left, inside: true),
+        .mouseDown(t: 3.0, x: clickX, y: clickY, button: .left, clickCount: 1, inside: true),
+        .mouseUp(t: 3.1, x: clickX, y: clickY, button: .left, inside: true),
     ]
     let log = makeTestLog(
         width: width,
@@ -5750,9 +5971,9 @@ private func testVFRStaticScreen60FPSExportAndPreview() async throws {
     generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 60)
     generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 60)
 
-    let beforeZoom = try await generator.image(at: CMTime(seconds: 1.70, preferredTimescale: 600)).image
-    let midZoom = try await generator.image(at: CMTime(seconds: 2.15, preferredTimescale: 600)).image
-    let settledZoom = try await generator.image(at: CMTime(seconds: 2.75, preferredTimescale: 600)).image
+    let beforeZoom = try await generator.image(at: CMTime(seconds: 2.00, preferredTimescale: 600)).image
+    let midZoom = try await generator.image(at: CMTime(seconds: 2.52, preferredTimescale: 600)).image
+    let settledZoom = try await generator.image(at: CMTime(seconds: 2.95, preferredTimescale: 600)).image
     let crimsonBefore = crimsonPixelFraction(in: beforeZoom)
     let crimsonMid = crimsonPixelFraction(in: midZoom)
     let crimsonSettled = crimsonPixelFraction(in: settledZoom)
@@ -6120,6 +6341,7 @@ struct RecordingCoreTestRunner {
             testCameraSpringAndDeadZone()
             try testSmartZoom2EvaluationAndInvariants()
             try testFollowCursorAndClicksOnlyIssue41()
+            try testShotCameraIssue43()
             testCursorTimeline()
             await testSessionBridgeA3AndA4()
             try await testCoordinatorA1A2A4StateMachine()
