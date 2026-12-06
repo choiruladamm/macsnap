@@ -10765,6 +10765,230 @@ private func renderToolbarMenuStateScreenshots(
     }
 }
 
+// MARK: - Issue #81 Export Sheet Polish Tests (dimensions, layout stability, size estimate, destination)
+
+private func measureExportSheetFittingHeight(
+    model: RecordingEditorModel,
+    locale: Locale = Locale(identifier: "en_US")
+) -> CGFloat {
+    let app = NSApplication.shared
+    _ = app
+    let view = RecordingExportSheetView(model: model)
+        .environment(\.locale, locale)
+    let hostingView = NSHostingView(rootView: view)
+    hostingView.frame = CGRect(x: 0, y: 0, width: RecordingExportSheetView.sheetWidth, height: 800)
+    hostingView.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date.now.addingTimeInterval(0.02))
+    hostingView.layoutSubtreeIfNeeded()
+    return hostingView.fittingSize.height
+}
+
+private func testExportSheetIssue81(screenshotDir: URL?) throws {
+    print("Test: Issue #81 — export sheet dimensions, layout stability, size estimate, destination")
+
+    // 1. Dimension, width, and FPS formatting never inserts locale grouping separators.
+    let dimensionCases: [(CGSize, String)] = [
+        (CGSize(width: 2640, height: 1160), "2640×1160"),
+        (CGSize(width: 1920, height: 1080), "1920×1080"),
+        (CGSize(width: 3840, height: 2160), "3840×2160"),
+        (CGSize(width: 800, height: 352), "800×352"),
+        (CGSize(width: -10.0, height: Double.nan), "0×0"),
+    ]
+    for (size, expected) in dimensionCases {
+        let formatted = RecordingExportFormatting.dimensions(for: size)
+        check(formatted == expected, "#81: dimensions(\(size)) == \(expected) (got \(formatted))")
+        check(!formatted.contains(".") && !formatted.contains(","), "#81: dimensions has no grouping separator (\(formatted))")
+    }
+
+    for width in RecordingGIFExportConfig.widthPresets {
+        let label = RecordingExportFormatting.pixelWidth(width)
+        check(label == "\(width) px", "#81: pixelWidth(\(width)) == \(width) px (got \(label))")
+        check(!label.contains(".") && !label.contains(","), "#81: pixelWidth has no grouping separator (\(label))")
+    }
+
+    for fps in RecordingGIFExportConfig.frameRatePresets {
+        let label = RecordingExportFormatting.frameRate(fps)
+        check(label == "\(fps) fps", "#81: frameRate(\(fps)) == \(fps) fps (got \(label))")
+        check(!label.contains(".") && !label.contains(","), "#81: frameRate has no grouping separator (\(label))")
+    }
+
+    let capNotice = RecordingExportFormatting.gifDurationLimitMessage(maxSeconds: 60.0, fps: 15)
+    check(capNotice.contains("60 s") && capNotice.contains("15 fps"), "#81: GIF duration limit message formats cleanly")
+
+    // 2. Metadata-only size estimation matches real-device measurements and behaves monotonically.
+    let realClipSize = CGSize(width: 2640, height: 1160)
+    let realClipDuration = 29.8
+    let mp4H264SourceBytes = RecordingExportSizeEstimator.estimatedMP4Bytes(
+        codec: .h264,
+        outputSize: realClipSize,
+        frameRate: 60,
+        duration: realClipDuration,
+        hasAudioTrack: false
+    )
+    check(
+        (25_000_000...35_000_000).contains(mp4H264SourceBytes),
+        "#81: 29.8s 2640×1160 H.264 Source estimate stays near 29.7 MB measured (got \(mp4H264SourceBytes))"
+    )
+
+    let mp4H264SourceAudioBytes = RecordingExportSizeEstimator.estimatedMP4Bytes(
+        codec: .h264,
+        outputSize: realClipSize,
+        frameRate: 60,
+        duration: realClipDuration,
+        hasAudioTrack: true
+    )
+    check(mp4H264SourceAudioBytes > mp4H264SourceBytes, "#81: audio track increases MP4 estimate")
+
+    let mp4HEVCSourceBytes = RecordingExportSizeEstimator.estimatedMP4Bytes(
+        codec: .hevc,
+        outputSize: realClipSize,
+        frameRate: 60,
+        duration: realClipDuration,
+        hasAudioTrack: false
+    )
+    check(mp4HEVCSourceBytes > 0 && mp4HEVCSourceBytes < mp4H264SourceBytes, "#81: HEVC estimate is smaller than H.264")
+
+    let mp4H2641080pBytes = RecordingExportSizeEstimator.estimatedMP4Bytes(
+        codec: .h264,
+        outputSize: RecordingExportResolution.p1080.outputSize(for: realClipSize),
+        frameRate: 60,
+        duration: realClipDuration,
+        hasAudioTrack: false
+    )
+    check(mp4H2641080pBytes > 0 && mp4H2641080pBytes < mp4H264SourceBytes, "#81: 1080p estimate is smaller than Source")
+
+    let gifDefaultBytes = RecordingExportSizeEstimator.estimatedGIFBytes(
+        config: .default,
+        sourceSize: realClipSize,
+        duration: realClipDuration
+    )
+    check(
+        (9_500_000...14_000_000).contains(gifDefaultBytes),
+        "#81: 29.8s 800px 12fps GIF estimate stays near 11.6 MB measured (got \(gifDefaultBytes))"
+    )
+
+    let gifSmallBytes = RecordingExportSizeEstimator.estimatedGIFBytes(
+        config: RecordingGIFExportConfig(maxWidth: 480, frameRate: 10, loopCount: 0),
+        sourceSize: realClipSize,
+        duration: realClipDuration
+    )
+    let gifLargeBytes = RecordingExportSizeEstimator.estimatedGIFBytes(
+        config: RecordingGIFExportConfig(maxWidth: 1080, frameRate: 20, loopCount: 0),
+        sourceSize: realClipSize,
+        duration: realClipDuration
+    )
+    check(gifSmallBytes > 0 && gifSmallBytes < gifDefaultBytes && gifDefaultBytes < gifLargeBytes, "#81: GIF estimate scales monotonically with width and fps")
+
+    check(
+        RecordingExportSizeEstimator.estimatedMP4Bytes(
+            codec: .h264, outputSize: realClipSize, frameRate: 60, duration: 0, hasAudioTrack: false
+        ) == 0,
+        "#81: zero duration returns 0 MP4 bytes"
+    )
+    check(
+        RecordingExportSizeEstimator.estimatedGIFBytes(
+            config: .default, sourceSize: realClipSize, duration: .nan
+        ) == 0,
+        "#81: NaN duration returns 0 GIF bytes"
+    )
+    check(
+        RecordingExportFormatting.estimatedFileSize(bytes: 0) == "—",
+        "#81: zero estimated bytes formats as em dash"
+    )
+
+    for localeID in ["en_US", "id_ID", "de_DE"] {
+        let locale = Locale(identifier: localeID)
+        let mp4Label = RecordingExportFormatting.estimatedFileSize(bytes: mp4H264SourceBytes, locale: locale)
+        let gifLabel = RecordingExportFormatting.estimatedFileSize(bytes: gifDefaultBytes, locale: locale)
+        check(mp4Label.hasPrefix("About "), "#81: MP4 size label uses 'About' in \(localeID) (got \(mp4Label))")
+        check(gifLabel.hasPrefix("About "), "#81: GIF size label uses 'About' in \(localeID) (got \(gifLabel))")
+    }
+
+    // 3. Destination prediction is collision-safe for both MP4 and GIF.
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue81-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Product Demo.mp4")
+    let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+    model.configureForTesting(duration: realClipDuration, sourceSize: realClipSize)
+    defer { model.tearDown() }
+
+    check(
+        model.predictedExportURL(for: .mp4).lastPathComponent == "Product Demo (zoomed).mp4",
+        "#81: fresh MP4 destination uses (zoomed).mp4"
+    )
+    check(
+        model.predictedExportURL(for: .gif).lastPathComponent == "Product Demo.gif",
+        "#81: fresh GIF destination uses .gif"
+    )
+
+    try Data().write(to: tempDir.appending(path: "Product Demo (zoomed).mp4"))
+    try Data().write(to: tempDir.appending(path: "Product Demo.gif"))
+    check(
+        model.predictedExportURL(for: .mp4).lastPathComponent == "Product Demo (zoomed) 2.mp4",
+        "#81: collision-safe MP4 destination increments suffix"
+    )
+    check(
+        model.predictedExportURL(for: .gif).lastPathComponent == "Product Demo 2.gif",
+        "#81: collision-safe GIF destination increments suffix"
+    )
+
+    // 4. Switching MP4 <-> GIF keeps exact sheet height across short, long, and over-cap clips and locales.
+    for duration in [10.0, 29.8, 70.0] {
+        let layoutModel = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        layoutModel.configureForTesting(duration: duration, sourceSize: realClipSize)
+        defer { layoutModel.tearDown() }
+
+        for localeID in ["en_US", "id_ID", "de_DE"] {
+            let locale = Locale(identifier: localeID)
+            layoutModel.exportFormat = .mp4
+            let mp4Height = measureExportSheetFittingHeight(model: layoutModel, locale: locale)
+            layoutModel.exportFormat = .gif
+            let gifHeight = measureExportSheetFittingHeight(model: layoutModel, locale: locale)
+            check(
+                abs(mp4Height - gifHeight) < 0.5,
+                "#81: sheet height stable on MP4<->GIF switch at \(duration)s in \(localeID) (MP4=\(mp4Height), GIF=\(gifHeight))"
+            )
+        }
+    }
+
+    // 5. Offscreen screenshots (MP4 + GIF, light + dark) using realistic neutral data.
+    guard let screenshotDir else { return }
+    try fm.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+
+    let displayMasterURL = URL.homeDirectory
+        .appending(path: "Movies/Product Demo/MacSnap Recording 2026-12-06 at 14.20.05.mp4")
+    let snapModel = RecordingEditorModel(masterVideoURL: displayMasterURL, persistsToDisk: false)
+    snapModel.configureForTesting(duration: realClipDuration, sourceSize: realClipSize)
+    defer { snapModel.tearDown() }
+
+    snapModel.exportFormat = .mp4
+    let measuredHeight = ceil(measureExportSheetFittingHeight(model: snapModel, locale: Locale(identifier: "en_US")))
+    let sheetSize = CGSize(width: RecordingExportSheetView.sheetWidth, height: measuredHeight)
+
+    let variants: [(format: RecordingExportFormat, appearance: NSAppearance.Name, filename: String)] = [
+        (.mp4, .aqua, "01-export-sheet-mp4-light.png"),
+        (.mp4, .darkAqua, "02-export-sheet-mp4-dark.png"),
+        (.gif, .aqua, "03-export-sheet-gif-light.png"),
+        (.gif, .darkAqua, "04-export-sheet-gif-dark.png"),
+    ]
+    for variant in variants {
+        snapModel.exportFormat = variant.format
+        let view = RecordingExportSheetView(model: snapModel)
+            .environment(\.locale, Locale(identifier: "en_US"))
+            .background(Color(nsColor: .windowBackgroundColor))
+        try renderOffscreenView(
+            view,
+            size: sheetSize,
+            appearance: variant.appearance,
+            to: screenshotDir.appending(path: variant.filename)
+        )
+    }
+    print("  Saved 4 #81 export sheet screenshots to \(screenshotDir.path(percentEncoded: false))")
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -10780,6 +11004,7 @@ struct RecordingCoreTestRunner {
         var cleanRecordingsScreenshotDir: URL?
         var shortcutOverlayScreenshotDir: URL?
         var toolbarMenuStateScreenshotDir: URL?
+        var exportSheetScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -10797,6 +11022,9 @@ struct RecordingCoreTestRunner {
         }
         if let flagIndex = args.firstIndex(of: "--save-toolbar-menu-state-screenshots"), flagIndex + 1 < args.count {
             toolbarMenuStateScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-export-sheet-screenshots"), flagIndex + 1 < args.count {
+            exportSheetScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -10845,6 +11073,7 @@ struct RecordingCoreTestRunner {
             try testWaveformNonContiguousBlockBuffer()
             try await testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: editorScreenshotDir)
             try testEditorPolishIssue50(screenshotDir: polishScreenshotDir)
+            try testExportSheetIssue81(screenshotDir: exportSheetScreenshotDir)
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()

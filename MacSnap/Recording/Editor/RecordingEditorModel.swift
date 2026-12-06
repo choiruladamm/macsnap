@@ -140,8 +140,50 @@ final class RecordingEditorModel {
         return renderPlan.cameraTimeline.cameraRect(at: currentTime)
     }
 
+    var mp4OutputSize: CGSize {
+        project.exportResolution.outputSize(for: sourceSize)
+    }
+
     var gifOutputSize: CGSize {
         project.gifConfig.resolvedOutputSize(for: sourceSize)
+    }
+
+    var activeExportOutputSize: CGSize {
+        switch exportFormat {
+        case .mp4:
+            mp4OutputSize
+        case .gif:
+            gifOutputSize
+        }
+    }
+
+    var estimatedExportBytes: Int64 {
+        switch exportFormat {
+        case .mp4:
+            RecordingExportSizeEstimator.estimatedMP4Bytes(
+                codec: project.exportCodec,
+                outputSize: mp4OutputSize,
+                frameRate: frameRate,
+                duration: trimmedDuration,
+                hasAudioTrack: hasAudioTrack
+            )
+        case .gif:
+            RecordingExportSizeEstimator.estimatedGIFBytes(
+                config: project.gifConfig,
+                sourceSize: sourceSize,
+                duration: trimmedDuration
+            )
+        }
+    }
+
+    /// Predicts the collision-free output URL next to the master recording for `format`.
+    func predictedExportURL(for format: RecordingExportFormat) -> URL {
+        switch format {
+        case .mp4:
+            RecordingFileNaming.zoomedExportURL(for: masterVideoURL)
+        case .gif:
+            RecordingFileNaming.gifExportURL(for: masterVideoURL)
+        }
     }
 
     var estimatedGIFFrameCount: Int {

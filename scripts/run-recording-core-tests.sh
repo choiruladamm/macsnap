@@ -75,6 +75,8 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportConfig.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTrimRange.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportFormat.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportFormatting.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportSizeEstimator.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingGIFExportConfig.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameBackgroundPreset.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProjectError.swift" \
@@ -174,6 +176,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorInspectorView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorShortcutsView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSegmentedControl.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSheetView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWorkspaceView.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureKind.swift" \
