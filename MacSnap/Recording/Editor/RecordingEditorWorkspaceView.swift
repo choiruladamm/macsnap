@@ -32,6 +32,9 @@ struct RecordingEditorWorkspaceView: View {
     }
 
     var body: some View {
+        #if MACSNAP_RENDER_METRICS
+        let _ = RecordingEditorRenderMetrics.workspaceBody += 1
+        #endif
         workspaceWithKeyboardHandlers
             .toolbar {
                 ToolbarItemGroup(placement: .navigation) {

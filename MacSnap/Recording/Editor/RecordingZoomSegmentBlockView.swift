@@ -34,6 +34,9 @@ struct RecordingZoomSegmentBlockView: View {
     }
 
     var body: some View {
+        #if MACSNAP_RENDER_METRICS
+        let _ = RecordingEditorRenderMetrics.zoomSegmentBlockBody += 1
+        #endif
         let frame = blockFrame
         let handleWidth = RecordingZoomTrackGeometry.resizeHandleWidth(forBlockWidth: frame.width)
         let labelLayout = RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: frame.width)

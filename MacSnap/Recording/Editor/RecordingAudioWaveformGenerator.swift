@@ -2,7 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
-/// Extracts a normalized amplitude envelope (`0.0...1.0`) from a recording's audio tracks off the main actor.
+/// Extracts a normalized amplitude envelope (`0.0...1.0`) from all audio tracks of a recording off the main actor.
 nonisolated enum RecordingAudioWaveformGenerator {
     @concurrent
     static func generate(
@@ -13,7 +13,7 @@ nonisolated enum RecordingAudioWaveformGenerator {
 
         let asset = AVURLAsset(url: url)
         guard let audioTracks = try? await asset.loadTracks(withMediaType: .audio),
-              let audioTrack = audioTracks.first else {
+              !audioTracks.isEmpty else {
             return []
         }
 
@@ -39,7 +39,8 @@ nonisolated enum RecordingAudioWaveformGenerator {
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false,
         ]
-        let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: outputSettings)
+        // Mix all audio tracks (e.g., separate system audio + microphone tracks) into one mono envelope.
+        let output = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: outputSettings)
         output.alwaysCopiesSampleData = false
 
         guard reader.canAdd(output) else { return [] }
@@ -47,7 +48,6 @@ nonisolated enum RecordingAudioWaveformGenerator {
         guard reader.startReading() else { return [] }
 
         let estimatedTotalSamples = max(bucketCount, Int((duration.seconds * targetSampleRate).rounded()))
-        let samplesPerBucket = max(1, estimatedTotalSamples / bucketCount)
 
         var peaks = [Float](repeating: 0.0, count: bucketCount)
         var sampleScratch: [Float] = []
@@ -72,14 +72,21 @@ nonisolated enum RecordingAudioWaveformGenerator {
                     return false
                 }
 
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                let bufferStartSample: Int = if pts.isValid, !pts.isIndefinite, pts.seconds.isFinite, pts.seconds >= 0 {
+                    Int((pts.seconds * targetSampleRate).rounded())
+                } else {
+                    sampleIndex
+                }
+
                 for i in 0..<floatCount {
-                    let bucket = min(bucketCount - 1, sampleIndex / samplesPerBucket)
+                    let bucket = min(bucketCount - 1, ((bufferStartSample + i) * bucketCount) / estimatedTotalSamples)
                     let magnitude = abs(sampleScratch[i])
                     if magnitude.isFinite, magnitude > peaks[bucket] {
                         peaks[bucket] = magnitude
                     }
-                    sampleIndex += 1
                 }
+                sampleIndex += floatCount
                 return false
             }
 
@@ -88,7 +95,9 @@ nonisolated enum RecordingAudioWaveformGenerator {
             }
         }
 
-        guard !Task.isCancelled else { return [] }
+        guard !Task.isCancelled, reader.status == .completed, sampleIndex > 0 else {
+            return []
+        }
 
         let maxPeak = peaks.max() ?? 0.0
         guard maxPeak > 0.0005 else {

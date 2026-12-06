@@ -12,6 +12,7 @@ swiftc \
   -swift-version 6 \
   -default-isolation MainActor \
   -enable-upcoming-feature NonisolatedNonsendingByDefault \
+  -DMACSNAP_RENDER_METRICS \
   -target arm64-apple-macosx15.0 \
   -sdk "$SDK_PATH" \
   -plugin-path "$PLUGIN_PATH" \
@@ -172,13 +173,24 @@ swiftc \
   "$ROOT_DIR/MacSnap/Library/LibraryWindow.swift" \
   "$ROOT_DIR/MacSnap/WindowActivation.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorExportPhase.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingWaveformStatus.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineThumbnails.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingAudioWaveformGenerator.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorModel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingPlayerRepresentable.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingPreviewStatusBadgesView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingPreviewFocusReticleView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingPreviewFocusOverlayView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingPreviewStageView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTransportTimecodeView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTransportBarView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingZoomSegmentBlockView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelinePlayheadView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineScrubberAccessibilityModifier.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineRulerView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineVideoStripView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineAudioWaveformView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineZoomTrackView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorInspectorView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorShortcutsView.swift" \
