@@ -49,6 +49,9 @@ Done when a re-review passes with no must-fix findings.
 
 ## 5. Merge and clean up
 
+**Device pass before merging any PR that touches UI** (the coordinator does this; children never launch the app): build the PR, launch it, and use the feature like a real user on the real screen. Open every new or changed window, drag everything draggable, make a short real recording if the feature touches recording, and check window bounds against the screen. Offscreen screenshots and unit tests have missed off-screen panels and jittery drags. Fix what you find (small → yourself, large → implementer), then merge without asking the user when it works.
+
+
 Follow [references/merge-cleanup.md](references/merge-cleanup.md): squash-merge pinned to `expectedHeadSha`, unregister each worktree's built app, remove the worktrees, delete branches, pull main, rebuild main, relaunch the app, confirm the issue closed.
 
 ## 6. Sequencing
