@@ -11,6 +11,7 @@ enum AppPreferences {
     static let recordingCountdownKey = "recordingCountdownEnabled"
     static let recordingFrameRateKey = "recordingFrameRate"
     static let recordingZoomLevelKey = "recordingZoomLevel"
+    static let recordingZoomStyleKey = "recordingZoomStyle"
     static let recordingZoomSensitivityKey = "recordingZoomSensitivity"
     static let recordingCursorSizeKey = "recordingCursorSize"
     static let recordingClickHighlightKey = "recordingClickHighlight"
@@ -28,6 +29,7 @@ enum AppPreferences {
     static let defaultRecordingCountdown = true
     static let defaultRecordingFrameRate = RecordingFrameRate.fps60
     static let defaultRecordingZoomLevel = ZoomPlannerConfig.defaultZoomLevel
+    static let defaultRecordingZoomStyle = ZoomStyle.follow
     static let defaultRecordingZoomSensitivity = ZoomSensitivity.medium
     static let defaultRecordingCursorSize = RecordingCursorSize.large
     static let defaultRecordingClickHighlight = true
@@ -71,6 +73,11 @@ enum AppPreferences {
         return min(max(value, ZoomPlannerConfig.minZoomLevel), ZoomPlannerConfig.maxZoomLevel)
     }
 
+    static var recordingZoomStyle: ZoomStyle {
+        let raw = UserDefaults.standard.string(forKey: recordingZoomStyleKey) ?? ""
+        return ZoomStyle(rawValue: raw) ?? defaultRecordingZoomStyle
+    }
+
     static var recordingZoomSensitivity: ZoomSensitivity {
         let raw = UserDefaults.standard.string(forKey: recordingZoomSensitivityKey) ?? ""
         return ZoomSensitivity(rawValue: raw) ?? defaultRecordingZoomSensitivity
@@ -112,7 +119,11 @@ enum AppPreferences {
             codec: recordingExportCodec,
             resolution: recordingExportResolution,
             autoZoomEnabled: true,
-            plannerConfig: .forSensitivity(recordingZoomSensitivity, zoomLevel: recordingZoomLevel),
+            plannerConfig: .forSensitivity(
+                recordingZoomSensitivity,
+                zoomLevel: recordingZoomLevel,
+                style: recordingZoomStyle
+            ),
             cursorStyle: RecordingCursorStyle(
                 size: recordingCursorSize,
                 showClickHighlight: recordingClickHighlight,

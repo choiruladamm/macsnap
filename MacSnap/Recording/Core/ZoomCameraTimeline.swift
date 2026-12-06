@@ -24,7 +24,7 @@ nonisolated struct ZoomCameraTimeline: Sendable {
 
         static let `default` = Config(
             zoomOmega: 8.5,
-            panOmega: 7.5,
+            panOmega: 9.0,
             deadZoneHalfFraction: 0.24,
             sampleRateHz: 60.0
         )
