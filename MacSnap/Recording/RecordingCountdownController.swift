@@ -83,6 +83,12 @@ final class RecordingCountdownController {
         countdownTask = task
         let completed = await task.value
         cleanup()
+        if completed {
+            // The window server keeps showing an ordered-out window for a frame or two;
+            // without this beat the fading "1" leaked into the first frames of the recording.
+            // shortcut: fixed ~6 frames at 60 Hz; wait for a compositor callback if this ever shows up again.
+            try? await Task.sleep(for: .milliseconds(100))
+        }
         return completed
     }
 
@@ -138,7 +144,10 @@ final class RecordingCountdownController {
         panel.hasShadow = true
         panel.ignoresMouseEvents = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.centerAnchor = targetCenter
+        panel.anchorBounds = bounds.insetBy(dx: 16, dy: 16)
         panel.contentView = hostingView
+        panel.setFrame(panel.frame, display: false)
         panel.orderFrontRegardless()
         panel.makeKey()
         self.panel = panel
@@ -155,7 +164,32 @@ final class RecordingCountdownController {
     }
 }
 
-private final class CountdownPanel: NSPanel {
+final class CountdownPanel: NSPanel {
+    /// Point the countdown stays centred on, and the area it must stay inside. The panel is created
+    /// before SwiftUI reports its real size; AppKit would otherwise grow it from the top-left, off centre.
+    var centerAnchor: CGPoint?
+    var anchorBounds: CGRect?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        guard let centerAnchor else {
+            super.setFrame(frameRect, display: flag)
+            return
+        }
+        let origin = Self.centeredOrigin(size: frameRect.size, center: centerAnchor, bounds: anchorBounds)
+        super.setFrame(NSRect(origin: origin, size: frameRect.size), display: flag)
+    }
+
+    /// Origin that centres `size` on `center`, clamped so the panel stays inside `bounds`.
+    nonisolated static func centeredOrigin(size: CGSize, center: CGPoint, bounds: CGRect?) -> CGPoint {
+        var x = Double(center.x) - Double(size.width) / 2.0
+        var y = Double(center.y) - Double(size.height) / 2.0
+        if let bounds {
+            x = min(max(x, Double(bounds.minX)), max(Double(bounds.minX), Double(bounds.maxX) - Double(size.width)))
+            y = min(max(y, Double(bounds.minY)), max(Double(bounds.minY), Double(bounds.maxY) - Double(size.height)))
+        }
+        return CGPoint(x: x.rounded(), y: y.rounded())
+    }
 }

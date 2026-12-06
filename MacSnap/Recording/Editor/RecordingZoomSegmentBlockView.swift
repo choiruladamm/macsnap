@@ -81,7 +81,7 @@ struct RecordingZoomSegmentBlockView: View {
             onSelect()
         }
         .gesture(
-            DragGesture(minimumDistance: 3)
+            DragGesture(minimumDistance: 3, coordinateSpace: .global)
                 .onChanged { value in
                     guard totalDuration > 0, trackWidth > 1 else { return }
                     if dragStartSegmentStart == nil {
@@ -145,7 +145,7 @@ struct RecordingZoomSegmentBlockView: View {
             .contentShape(.rect)
             .pointerStyle(.frameResize(position: edge == .leading ? .leading : .trailing))
             .gesture(
-                DragGesture(minimumDistance: 1)
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
                         guard totalDuration > 0, trackWidth > 1 else { return }
                         if dragStartSegmentStart == nil {

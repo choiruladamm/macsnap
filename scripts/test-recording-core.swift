@@ -8127,6 +8127,19 @@ private func testRecordingStartIssue48(screenshotDir: URL?) async throws {
         checkApprox(Double(toolbarOrigin.x), (1440 - 620) / 2.0, "#48: toolbar centers horizontally on active screen")
         checkApprox(Double(toolbarOrigin.y), 98, "#48: toolbar sits above bottom of visibleFrame")
 
+        // Countdown created at size 0 then grown to 288×214: stays centred on its target.
+        let countdownOrigin = CountdownPanel.centeredOrigin(size: CGSize(width: 288, height: 214), center: CGPoint(x: 735, y: 478), bounds: CGRect(x: 16, y: 16, width: 1438, height: 891))
+        checkApprox(Double(countdownOrigin.x), 591, "countdown stays horizontally centred after growing")
+        checkApprox(Double(countdownOrigin.y), 371, "countdown stays vertically centred after growing")
+
+        // Post-stop card created at width 0 then grown to 340: it keeps its bottom-right corner on screen.
+        let cardBounds = CGRect(x: 12, y: 12, width: 1446, height: 899)
+        let cardOrigin = RecordingPostStopPanel.pinnedOrigin(size: CGSize(width: 340, height: 113), bottomRight: CGPoint(x: 1450, y: 20), bounds: cardBounds)
+        checkApprox(Double(cardOrigin.x), 1110, "post-stop card keeps its right edge when it grows")
+        checkApprox(Double(cardOrigin.y), 20, "post-stop card keeps its bottom edge when it grows")
+        let tallCard = RecordingPostStopPanel.pinnedOrigin(size: CGSize(width: 340, height: 2000), bottomRight: CGPoint(x: 1450, y: 20), bounds: cardBounds)
+        checkApprox(Double(tallCard.y), 12, "oversized post-stop card clamps to the bottom of its bounds")
+
         // Placed before SwiftUI sized it (height 0), then grown to 44: bottom edge stays put, fully on screen.
         let screen = CGRect(x: 0, y: 0, width: 1470, height: 923)
         let placed = RecordingToolbarController.origin(panelSize: CGSize(width: 637, height: 0), visibleFrame: screen)
