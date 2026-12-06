@@ -15,6 +15,12 @@ struct RecordingSettingsView: View {
     @AppStorage(AppPreferences.recordingShowControlsKey)
     private var showRecordingControls = AppPreferences.defaultRecordingShowControls
 
+    @AppStorage(AppPreferences.recordingHideNotificationsKey)
+    private var hideNotifications = AppPreferences.defaultRecordingHideNotifications
+
+    @AppStorage(AppPreferences.recordingHideDesktopIconsKey)
+    private var hideDesktopIcons = AppPreferences.defaultRecordingHideDesktopIcons
+
     @AppStorage(AppPreferences.recordingFrameRateKey)
     private var frameRateRawValue = AppPreferences.defaultRecordingFrameRate.rawValue
 
@@ -102,6 +108,16 @@ struct RecordingSettingsView: View {
                 Toggle(isOn: $showRecordingControls) {
                     Text("Show recording controls")
                     Text("Floating timer with pause, restart, discard, and stop. Never appears in the video.")
+                }
+
+                Toggle(isOn: $hideNotifications) {
+                    Text("Hide notifications while recording")
+                    Text("Exclude Notification Center and banners from the recording without changing Focus settings.")
+                }
+
+                Toggle(isOn: $hideDesktopIcons) {
+                    Text("Hide desktop icons while recording")
+                    Text("Exclude Finder’s desktop icons from the recording without changing Finder settings.")
                 }
             }
 

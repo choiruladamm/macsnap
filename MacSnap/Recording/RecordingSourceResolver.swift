@@ -74,16 +74,17 @@ enum RecordingSourceResolver {
     }
 
     /// Resolves a full-display target for the display currently under the cursor.
-    static func resolveScreenTarget() async throws -> RecordingSourceTarget {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    static func resolveScreenTarget(
+        options: RecordingCaptureFilterOptions = AppPreferences.recordingCaptureFilterOptions
+    ) async throws -> RecordingSourceTarget {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let preferredDisplayID = screenContainingMouse().flatMap { displayID(for: $0) }
         guard let display = content.displays.first(where: { $0.displayID == preferredDisplayID })
             ?? content.displays.first else {
             throw RecordingSourceError.noDisplayAvailable
         }
 
-        let excludedApps = await ownApplications(in: content)
-        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        let builtFilter = makeDisplayFilter(for: display, in: content, options: options)
         let scale = scaleFactor(for: display.displayID)
         let (width, height) = RecordingCoordinateMapper.evenPixelDimensions(
             forPointSize: display.frame.size,
@@ -111,7 +112,7 @@ enum RecordingSourceResolver {
 
         return RecordingSourceTarget(
             mode: .screen,
-            filter: filter,
+            filter: builtFilter.filter,
             sourceMetadata: metadata,
             streamSourceRect: nil,
             videoWidth: width,
@@ -122,13 +123,18 @@ enum RecordingSourceResolver {
             displayBoundsCG: display.frame,
             overlayAnchorRectAppKit: overlayRect,
             trackedWindowID: nil,
-            excludesOwnApplication: !excludedApps.isEmpty
+            excludesOwnApplication: builtFilter.excludesOwnApplication,
+            captureFilterOptions: options
         )
     }
 
     /// Resolves a cropped area target on `screen` from an AppKit global selection rectangle.
-    static func resolveAreaTarget(areaAppKit: CGRect, on screen: NSScreen) async throws -> RecordingSourceTarget {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    static func resolveAreaTarget(
+        areaAppKit: CGRect,
+        on screen: NSScreen,
+        options: RecordingCaptureFilterOptions = AppPreferences.recordingCaptureFilterOptions
+    ) async throws -> RecordingSourceTarget {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let targetDisplayID = displayID(for: screen)
         guard let display = content.displays.first(where: { $0.displayID == targetDisplayID })
             ?? content.displays.first else {
@@ -151,8 +157,7 @@ enum RecordingSourceResolver {
             width: localSourceRect.width,
             height: localSourceRect.height
         )
-        let excludedApps = await ownApplications(in: content)
-        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        let builtFilter = makeDisplayFilter(for: display, in: content, options: options)
         let scale = Double(screen.backingScaleFactor)
         let (width, height) = RecordingCoordinateMapper.evenPixelDimensions(
             forPointSize: localSourceRect.size,
@@ -175,7 +180,7 @@ enum RecordingSourceResolver {
 
         return RecordingSourceTarget(
             mode: .area,
-            filter: filter,
+            filter: builtFilter.filter,
             sourceMetadata: metadata,
             streamSourceRect: localSourceRect,
             videoWidth: width,
@@ -186,7 +191,8 @@ enum RecordingSourceResolver {
             displayBoundsCG: display.frame,
             overlayAnchorRectAppKit: areaAppKit.standardized,
             trackedWindowID: nil,
-            excludesOwnApplication: !excludedApps.isEmpty
+            excludesOwnApplication: builtFilter.excludesOwnApplication,
+            captureFilterOptions: options
         )
     }
 
@@ -253,16 +259,57 @@ enum RecordingSourceResolver {
         return CGRect(dictionaryRepresentation: boundsDict)
     }
 
-    /// MacSnap's own app entry for `excludingApplications`, so its HUD and cards never appear in the video.
-    /// Falls back to off-screen content because a menu bar app can have no on-screen window at this moment.
-    private static func ownApplications(in content: SCShareableContent) async -> [SCRunningApplication] {
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let onScreen = content.applications.filter { $0.processID == ownPID }
-        if !onScreen.isEmpty {
-            return onScreen
+    /// Rebuilds the display capture filter for an active stream (e.g. if Notification Center or Finder relaunches).
+    static func rebuildDisplayFilter(
+        displayID: CGDirectDisplayID,
+        options: RecordingCaptureFilterOptions
+    ) async throws -> SCContentFilter? {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            return nil
         }
-        let allContent = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        return allContent?.applications.filter { $0.processID == ownPID } ?? []
+        return makeDisplayFilter(for: display, in: content, options: options).filter
+    }
+
+    /// Builds a display-backed `SCContentFilter` excluding MacSnap (always), Notification Center
+    /// by application when `hideNotifications` is enabled, and Finder's desktop icon windows via
+    /// `exceptingWindows` when `hideDesktopIcons` is enabled.
+    static func makeDisplayFilter(
+        for display: SCDisplay,
+        in content: SCShareableContent,
+        options: RecordingCaptureFilterOptions,
+        ownProcessID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> (filter: SCContentFilter, excludesOwnApplication: Bool) {
+        let appDescriptors = content.applications.map {
+            RecordingCaptureAppDescriptor(processID: $0.processID, bundleIdentifier: $0.bundleIdentifier)
+        }
+        let windowDescriptors = content.windows.map {
+            RecordingCaptureWindowDescriptor(
+                windowID: $0.windowID,
+                ownerProcessID: $0.owningApplication?.processID,
+                ownerBundleIdentifier: $0.owningApplication?.bundleIdentifier,
+                windowLayer: $0.windowLayer,
+                title: $0.title
+            )
+        }
+
+        let selection = RecordingCaptureFilterPlanner.select(
+            applications: appDescriptors,
+            windows: windowDescriptors,
+            ownProcessID: ownProcessID,
+            options: options
+        )
+        let excludedPIDSet = Set(selection.excludedApplicationProcessIDs)
+        let excludedApps = content.applications.filter { excludedPIDSet.contains($0.processID) }
+        let exceptedWindowIDSet = Set(selection.exceptedWindowIDs)
+        let exceptedWindows = content.windows.filter { exceptedWindowIDSet.contains($0.windowID) }
+
+        let filter = SCContentFilter(
+            display: display,
+            excludingApplications: excludedApps,
+            exceptingWindows: exceptedWindows
+        )
+        return (filter, selection.excludesOwnApplication)
     }
 
     private static func display(containing frameCG: CGRect, in displays: [SCDisplay]) -> SCDisplay? {

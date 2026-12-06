@@ -12,4 +12,7 @@ nonisolated struct RecordingToolbarState: Equatable, Sendable {
     var countdownDuration: RecordingCountdownDuration = .three
     var zoomStyle: ZoomStyle = .follow
     var showRecordingControls = true
+    var hideNotifications = true
+    var hideDesktopIcons = false
+    var diskSpaceStatus: RecordingDiskSpaceStatus = .sufficient
 }

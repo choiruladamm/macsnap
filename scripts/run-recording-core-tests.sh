@@ -27,6 +27,16 @@ swiftc \
   "$ROOT_DIR/MacSnap/ScreenPermission.swift" \
   "$ROOT_DIR/MacSnap/BarcodeReader.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingSourceMode.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCaptureFilterOptions.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCaptureAppDescriptor.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCaptureWindowDescriptor.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCaptureFilterSelection.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCaptureFilterPlanner.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaBorderGeometry.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingMicSilenceDetector.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingMicWarningState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingDiskSpaceStatus.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingDiskSpacePolicy.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCountdownDuration.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaAspectPreset.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaResizeHandle.swift" \
@@ -97,6 +107,8 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDBackground.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDStatusView.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDDiscardConfirmation.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingDiskSpaceWarningView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDMicWarningView.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDView.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDHostView.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDController.swift" \
@@ -119,6 +131,11 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaInlineBarView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaInitialPromptView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaCanvasView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaBorderModel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaBorderView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaBorderHostView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaBorderPanel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingAreaBorderController.swift" \
   "$ROOT_DIR/MacSnap/Recording/WindowPicker/RecordingWindowPickerBadgeView.swift" \
   "$ROOT_DIR/MacSnap/Recording/WindowPicker/RecordingWindowPickerHintView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Countdown/RecordingCountdownModel.swift" \

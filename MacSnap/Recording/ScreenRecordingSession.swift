@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreMedia
 import Foundation
@@ -68,6 +69,8 @@ protocol RecordingSession: AnyObject {
     func resume() async throws
     /// Stops capture and throws the take away without finalizing it.
     func discard() async
+    /// Switches the live microphone capture device without interrupting the recording.
+    func switchMicrophone(deviceID: String?) async throws
 }
 
 extension RecordingSession {
@@ -76,6 +79,7 @@ extension RecordingSession {
     func discard() async {
         _ = await stop()
     }
+    func switchMicrophone(deviceID: String?) async throws {}
 }
 
 /// Manages one live ScreenCaptureKit recording session (`SCStream` + `SCRecordingOutput` + video clock tap).
@@ -89,6 +93,10 @@ final class ScreenRecordingSession: RecordingSession {
     private static let unstartedFinishTimeout: Duration = .milliseconds(500)
 
     private let stream: SCStream
+    private let streamConfig: SCStreamConfiguration
+    private let targetMode: RecordingSourceMode
+    private let targetDisplayID: CGDirectDisplayID
+    private let captureFilterOptions: RecordingCaptureFilterOptions
     private var recordingOutput: SCRecordingOutput
     /// Every output this take used, kept alive so their identities stay unique for the bridge.
     private var segmentOutputs: [SCRecordingOutput] = []
@@ -108,6 +116,7 @@ final class ScreenRecordingSession: RecordingSession {
     /// `recordedDuration` of each closed segment, used if joining fails.
     private var closedSegmentDurations: [Double] = []
     private var pauseTransition: Task<Void, Error>?
+    private var filterRefreshTask: Task<Void, Never>?
 
     init(
         target: RecordingSourceTarget,
@@ -150,6 +159,10 @@ final class ScreenRecordingSession: RecordingSession {
         try stream.addRecordingOutput(recordingOutput)
 
         self.stream = stream
+        self.streamConfig = streamConfig
+        self.targetMode = target.mode
+        self.targetDisplayID = target.sourceMetadata.displayID
+        self.captureFilterOptions = target.captureFilterOptions
         self.recordingOutput = recordingOutput
         self.segmentOutputs = [recordingOutput]
         self.bridge = bridge
@@ -191,6 +204,12 @@ final class ScreenRecordingSession: RecordingSession {
     func discard() async {
         isDiscarding = true
         _ = await stop()
+    }
+
+    func switchMicrophone(deviceID: String?) async throws {
+        guard !didStop, streamConfig.captureMicrophone else { return }
+        streamConfig.microphoneCaptureDeviceID = RecordingAudioInputDevice.resolvedCaptureDeviceID(for: deviceID)
+        try await stream.updateConfiguration(streamConfig)
     }
 
     /// Removing the recording output finalizes the current segment file while `SCStream` keeps running.
@@ -245,9 +264,52 @@ final class ScreenRecordingSession: RecordingSession {
                 // startCapture() can return after the timeout already ran stop(); don't leave the stream live.
                 if bridge.isStopping { try? await stream.stopCapture() }
             }
+            startFilterRefreshObserverIfNeeded()
         } catch {
             _ = await stop()
             throw error
+        }
+    }
+
+    /// Rebuilds and reapplies the display `SCContentFilter` if Notification Center or Finder relaunches
+    /// mid-recording with a new PID. Normal new banners from an already-running `com.apple.notificationcenterui`
+    /// are excluded automatically by `excludingApplications`.
+    private func startFilterRefreshObserverIfNeeded() {
+        guard targetMode == .screen || targetMode == .area,
+              captureFilterOptions.hideNotifications || captureFilterOptions.hideDesktopIcons else {
+            return
+        }
+        filterRefreshTask?.cancel()
+        var watchedBundleIDs: Set<String> = []
+        if captureFilterOptions.hideNotifications {
+            watchedBundleIDs.insert(RecordingCaptureFilterPlanner.notificationCenterBundleID)
+        }
+        if captureFilterOptions.hideDesktopIcons {
+            watchedBundleIDs.insert(RecordingCaptureFilterPlanner.finderBundleID)
+        }
+        let displayID = targetDisplayID
+        let options = captureFilterOptions
+        filterRefreshTask = Task { [weak self] in
+            let notifications = NSWorkspace.shared.notificationCenter.notifications(
+                named: NSWorkspace.didLaunchApplicationNotification
+            )
+            for await notification in notifications {
+                guard !Task.isCancelled, let self, !self.didStop else { break }
+                let launched = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard let bundleID = launched?.bundleIdentifier, watchedBundleIDs.contains(bundleID) else {
+                    continue
+                }
+                do {
+                    if let updatedFilter = try await RecordingSourceResolver.rebuildDisplayFilter(
+                        displayID: displayID,
+                        options: options
+                    ) {
+                        try await self.stream.updateContentFilter(updatedFilter)
+                    }
+                } catch {
+                    Self.logger.debug("Ignoring mid-recording filter refresh error: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
     }
 
@@ -353,6 +415,8 @@ final class ScreenRecordingSession: RecordingSession {
             )
         }
         didStop = true
+        filterRefreshTask?.cancel()
+        filterRefreshTask = nil
         if let pauseTransition {
             _ = try? await pauseTransition.value
         }

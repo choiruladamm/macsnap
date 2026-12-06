@@ -12,12 +12,19 @@ struct RecordingHUDHostView: View {
             isPauseTransitioning: coordinator.isPauseTransitioning,
             stopShortcut: shortcutHint(.stop),
             hideShortcut: shortcutHint(.toggleControls),
+            showsMicrophoneWarning: coordinator.showsMicrophoneWarning,
+            availableMicrophones: coordinator.availableMicrophones,
+            selectedMicrophoneDeviceID: coordinator.selectedMicrophoneDeviceID,
+            diskSpaceStatus: coordinator.diskSpaceStatus,
             actions: RecordingHUDView.Actions(
                 togglePause: { Task { await coordinator.togglePause() } },
                 restart: { Task { await coordinator.restart() } },
                 discard: { Task { await coordinator.discard() } },
                 stop: { Task { await coordinator.stop() } },
-                hide: coordinator.hideControls
+                hide: coordinator.hideControls,
+                selectMicrophoneDevice: { deviceID in
+                    Task { await coordinator.selectMicrophoneDevice(deviceID) }
+                }
             )
         )
     }

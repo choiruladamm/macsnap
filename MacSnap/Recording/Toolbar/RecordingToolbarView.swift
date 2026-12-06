@@ -14,6 +14,8 @@ struct RecordingToolbarView: View {
         var onSelectCountdown: (RecordingCountdownDuration) -> Void = { _ in }
         var onSelectZoomStyle: (ZoomStyle) -> Void = { _ in }
         var onToggleShowRecordingControls: () -> Void = {}
+        var onToggleHideNotifications: () -> Void = {}
+        var onToggleHideDesktopIcons: () -> Void = {}
         var onRecord: () -> Void = {}
         var onClose: () -> Void = {}
     }
@@ -22,6 +24,19 @@ struct RecordingToolbarView: View {
     var actions = Actions()
 
     var body: some View {
+        VStack(spacing: 6) {
+            if state.diskSpaceStatus.showsWarning {
+                RecordingDiskSpaceWarningView(status: state.diskSpaceStatus)
+            }
+
+            toolbarBar
+        }
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Recording toolbar")
+    }
+
+    private var toolbarBar: some View {
         HStack(spacing: 4) {
             Button("Close", systemImage: "xmark", action: actions.onClose)
                 .labelStyle(.iconOnly)
@@ -123,6 +138,24 @@ struct RecordingToolbarView: View {
                         Text("Show Recording Controls")
                     }
                 }
+
+                Divider()
+
+                Button(action: actions.onToggleHideNotifications) {
+                    if state.hideNotifications {
+                        Label("Hide Notifications", systemImage: "checkmark")
+                    } else {
+                        Text("Hide Notifications")
+                    }
+                }
+
+                Button(action: actions.onToggleHideDesktopIcons) {
+                    if state.hideDesktopIcons {
+                        Label("Hide Desktop Icons", systemImage: "checkmark")
+                    } else {
+                        Text("Hide Desktop Icons")
+                    }
+                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "ellipsis.circle")
@@ -160,7 +193,5 @@ struct RecordingToolbarView: View {
         .frame(height: 44)
         .fixedSize()
         .modifier(RecordingHUDBackground())
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Recording toolbar")
     }
 }
