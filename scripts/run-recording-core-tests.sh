@@ -95,6 +95,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExporter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingGIFExporter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPhase.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPendingAction.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPanel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopModel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopHoverTracker.swift" \
@@ -102,6 +103,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopCardBackground.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopExportOptions.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPreview.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPhaseFooter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopController.swift" \
   "$ROOT_DIR/MacSnap/Recording/InputMonitoringPermission.swift" \

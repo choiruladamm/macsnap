@@ -10989,6 +10989,546 @@ private func testExportSheetIssue81(screenshotDir: URL?) throws {
     print("  Saved 4 #81 export sheet screenshots to \(screenshotDir.path(percentEncoded: false))")
 }
 
+// MARK: - Issue #79: Post-stop card Esc routing, stable layout, confirm before cancelling export
+
+private func makePostStopPreviewThumbnail() -> NSImage {
+    let size = NSSize(width: 696, height: 392)
+    let image = NSImage(size: size)
+    image.lockFocus()
+    defer { image.unlockFocus() }
+
+    let bounds = NSRect(origin: .zero, size: size)
+    let gradient = NSGradient(
+        starting: NSColor(calibratedRed: 0.16, green: 0.24, blue: 0.42, alpha: 1.0),
+        ending: NSColor(calibratedRed: 0.30, green: 0.44, blue: 0.64, alpha: 1.0)
+    )
+    gradient?.draw(in: bounds, angle: -35)
+
+    // Neutral document window inside the simulated screen capture.
+    let windowRect = NSRect(x: 72, y: 46, width: 552, height: 300)
+    let windowPath = NSBezierPath(roundedRect: windowRect, xRadius: 12, yRadius: 12)
+    NSColor(calibratedWhite: 0.97, alpha: 0.96).setFill()
+    windowPath.fill()
+
+    let titleBarRect = NSRect(x: windowRect.minX, y: windowRect.maxY - 32, width: windowRect.width, height: 32)
+    NSColor(calibratedWhite: 0.91, alpha: 1.0).setFill()
+    NSBezierPath(roundedRect: titleBarRect, xRadius: 12, yRadius: 12).fill()
+
+    let dotColors: [NSColor] = [
+        NSColor(calibratedRed: 0.95, green: 0.36, blue: 0.33, alpha: 1.0),
+        NSColor(calibratedRed: 0.96, green: 0.74, blue: 0.25, alpha: 1.0),
+        NSColor(calibratedRed: 0.27, green: 0.78, blue: 0.34, alpha: 1.0),
+    ]
+    for (index, color) in dotColors.enumerated() {
+        color.setFill()
+        let dotRect = NSRect(x: windowRect.minX + 14 + Double(index) * 16, y: windowRect.maxY - 21, width: 10, height: 10)
+        NSBezierPath(ovalIn: dotRect).fill()
+    }
+
+    // Neutral chart/content blocks inside the mock window.
+    NSColor(calibratedRed: 0.22, green: 0.48, blue: 0.88, alpha: 0.20).setFill()
+    NSBezierPath(roundedRect: NSRect(x: windowRect.minX + 24, y: windowRect.minY + 184, width: 220, height: 54), xRadius: 8, yRadius: 8).fill()
+    NSColor(calibratedWhite: 0.84, alpha: 1.0).setFill()
+    for row in 0..<4 {
+        let y = windowRect.minY + 34 + Double(row) * 32
+        let width = row == 3 ? 320.0 : 480.0
+        NSBezierPath(roundedRect: NSRect(x: windowRect.minX + 24, y: y, width: width, height: 14), xRadius: 5, yRadius: 5).fill()
+    }
+    return image
+}
+
+private func testPostStopCardIssue79(screenshotDir: URL?) async throws {
+    print("Running testPostStopCardIssue79...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-poststop-79-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 1. Esc routing: popover open -> closes ONLY the popover; card stays open until second Esc.
+    do {
+        var dismissedCount = 0
+        let sampleURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.25.22.mp4")
+        let model = RecordingPostStopModel(
+            masterVideoURL: sampleURL,
+            eventLog: nil,
+            defaultConfig: .default,
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            onDismiss: { dismissedCount += 1 }
+        )
+
+        check(model.allowsCardCancelShortcut, "#79: card cancel shortcut active when no popover is open")
+
+        model.isShowingExportOptions = true
+        check(!model.allowsCardCancelShortcut, "#79: card cancel shortcut disabled while export-options popover is open")
+
+        let panel = RecordingPostStopPanel(
+            contentRect: CGRect(x: 0, y: 0, width: 360, height: 340),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.shouldInterceptEscape = { [weak model] in
+            guard let model else { return false }
+            return model.isShowingExportOptions || model.pendingAction != nil
+        }
+        panel.onEscape = { [weak model] in
+            model?.handleEscape()
+        }
+
+        if let escEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false,
+            keyCode: 53
+        ) {
+            check(RecordingPostStopPanel.isPlainEscapeEvent(escEvent), "#79: plain Escape event detected")
+            let handled = panel.performKeyEquivalent(with: escEvent)
+            check(handled, "#79: panel intercepts Escape while export-options popover is open")
+        }
+        if let cmdEscEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false,
+            keyCode: 53
+        ) {
+            check(!RecordingPostStopPanel.isPlainEscapeEvent(cmdEscEvent), "#79: Cmd+Esc is not treated as plain Escape")
+        }
+
+        check(!model.isShowingExportOptions, "#79: first Esc closes export-options popover")
+        check(dismissedCount == 0, "#79: first Esc while popover is open must NOT dismiss the card")
+        check(model.allowsCardCancelShortcut, "#79: card cancel shortcut re-enables after popover closes")
+
+        model.handleEscape()
+        check(dismissedCount == 1, "#79: second Esc (no popover open) dismisses the card")
+    }
+
+    // 2. Confirm-on-close while exporting: X, Esc, Cancel, Keep Original, Edit, Move to Trash never silently cancel.
+    do {
+        let masterURL = tempDir.appending(path: "Quarterly report.mp4")
+        let exportedURL = tempDir.appending(path: "Quarterly report (zoomed).mp4")
+        let entered = Mutex<Bool>(false)
+        let cancelled = Mutex<Bool>(false)
+        let continuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let notifications = Mutex<[(String, String)]>([])
+
+        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+            onProgress(0.42)
+            entered.withLock { $0 = true }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    continuation.withLock { $0 = cont }
+                }
+            } onCancel: {
+                cancelled.withLock { $0 = true }
+                continuation.withLock { slot in
+                    let cont = slot
+                    slot = nil
+                    return cont
+                }?.resume()
+            }
+            try Task.checkCancellation()
+            onProgress(1.0)
+            return RecordingExportResult(
+                outputURL: exportedURL,
+                outputSize: CGSize(width: 1280, height: 720),
+                duration: 29.0,
+                segmentCount: 1
+            )
+        }
+
+        let controller = RecordingPostStopController(panelBuilder: { _ in nil })
+        controller.present(
+            masterVideoURL: masterURL,
+            eventLog: nil,
+            autoStartExport: true,
+            defaultConfig: .default,
+            exportRunner: runner
+        ) { title, body in
+            notifications.withLock { $0.append((title, body)) }
+        }
+
+        while !entered.withLock({ $0 }) {
+            await Task.yield()
+        }
+        guard let activeModel = controller.model else {
+            check(false, "#79: controller should have active model")
+            return
+        }
+
+        // Clicking X asks first and keeps exporting.
+        activeModel.dismiss()
+        check(activeModel.pendingAction == .dismiss, "#79: X while exporting requests confirmation")
+        check(activeModel.phase.isExporting, "#79: X while exporting does not cancel export")
+        check(!cancelled.withLock({ $0 }), "#79: export task stays alive during confirmation")
+        check(controller.model === activeModel, "#79: card stays open while confirming")
+        check(!activeModel.allowsCardCancelShortcut, "#79: card cancel shortcut disabled while confirmation is open")
+
+        // Pressing Esc while confirmation is open dismisses ONLY the confirmation.
+        activeModel.handleEscape()
+        check(activeModel.pendingAction == nil, "#79: Esc closes confirmation without cancelling export")
+        check(activeModel.phase.isExporting, "#79: export still running after cancelling confirmation")
+
+        // Pressing Esc during export asks first (never silently cancels).
+        activeModel.handleEscape()
+        check(activeModel.pendingAction == .dismiss, "#79: Esc while exporting opens confirmation instead of silently cancelling")
+        check(!cancelled.withLock({ $0 }), "#79: Esc while exporting does not cancel export")
+
+        // Choosing Background detaches the export so it finishes cleanly and notifies the user.
+        activeModel.continueExportInBackground()
+        check(controller.model == nil, "#79: Background closes the active card")
+        check(controller.detachedExportCount == 1, "#79: Background moves running export to detached background list")
+        check(!cancelled.withLock({ $0 }), "#79: Background does not cancel the export")
+
+        continuation.withLock { slot in
+            let cont = slot
+            slot = nil
+            return cont
+        }?.resume()
+        let bgDeadline = ContinuousClock.now + .seconds(2)
+        while controller.detachedExportCount > 0 && ContinuousClock.now < bgDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        check(controller.detachedExportCount == 0, "#79: detached background export cleans up on completion")
+        let posted = notifications.withLock { $0 }
+        check(posted.contains(where: { $0.0 == "Auto-zoom export ready" && $0.1 == exportedURL.lastPathComponent }),
+              "#79: background export posts completion notification")
+    }
+
+    // 3. Cancel button, Keep Original, Edit, and Move to Trash all require confirmation while exporting.
+    do {
+        let masterURL = tempDir.appending(path: "Site Manager walkthrough.mp4")
+        try Data("video".utf8).write(to: masterURL)
+
+        let entered = Mutex<Bool>(false)
+        let cancelled = Mutex<Bool>(false)
+        let continuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        var dismissedCount = 0
+        var openedEditorURL: URL?
+        var trashedURLs: [URL] = []
+
+        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _ in
+            entered.withLock { $0 = true }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    continuation.withLock { $0 = cont }
+                }
+            } onCancel: {
+                cancelled.withLock { $0 = true }
+                continuation.withLock { slot in
+                    let cont = slot
+                    slot = nil
+                    return cont
+                }?.resume()
+            }
+            throw CancellationError()
+        }
+
+        let model = RecordingPostStopModel(
+            masterVideoURL: masterURL,
+            eventLog: nil,
+            defaultConfig: .default,
+            exportRunner: runner,
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            onOpenEditor: { openedEditorURL = $0 },
+            trashItem: { trashedURLs.append($0) },
+            onDismiss: { dismissedCount += 1 }
+        )
+        model.startExport()
+        while !entered.withLock({ $0 }) {
+            await Task.yield()
+        }
+
+        model.requestCancelExport()
+        check(model.pendingAction == .cancelExport && model.phase.isExporting, "#79: Cancel button confirms before stopping")
+        model.cancelPendingAction()
+
+        model.keepOriginal()
+        check(model.pendingAction == .keepOriginal && dismissedCount == 0, "#79: Keep Original confirms before cancelling")
+        model.cancelPendingAction()
+
+        model.moveOriginalToTrash()
+        check(model.pendingAction == .moveToTrash && trashedURLs.isEmpty && dismissedCount == 0, "#79: Move to Trash confirms before cancelling or trashing")
+        model.cancelPendingAction()
+
+        model.openInEditor()
+        check(model.pendingAction == .openInEditor && openedEditorURL == nil && dismissedCount == 0, "#79: Edit confirms before cancelling")
+        check(!cancelled.withLock({ $0 }), "#79: none of the guarded actions cancelled export before confirmation")
+
+        // Confirming Edit cancels the export, dismisses, and opens the editor.
+        model.confirmPendingAction()
+        check(model.pendingAction == nil, "#79: confirming clears pendingAction")
+        check(model.phase == .ready, "#79: confirming stops the running export")
+        check(dismissedCount == 1, "#79: confirming Edit dismisses the card")
+        check(openedEditorURL == masterURL, "#79: confirming Edit opens the master recording in the editor")
+        check(trashedURLs.isEmpty, "#79: file was not trashed when confirming Edit")
+    }
+
+    // 4. Confirming Move to Trash stops export and trashes the file; Done state Edit opens immediately.
+    do {
+        let masterURL = tempDir.appending(path: "Weekly sync.mp4")
+        try Data("video".utf8).write(to: masterURL)
+        let entered = Mutex<Bool>(false)
+        let continuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        var trashedURLs: [URL] = []
+        var dismissedCount = 0
+
+        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _ in
+            entered.withLock { $0 = true }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    continuation.withLock { $0 = cont }
+                }
+            } onCancel: {
+                continuation.withLock { slot in
+                    let cont = slot
+                    slot = nil
+                    return cont
+                }?.resume()
+            }
+            throw CancellationError()
+        }
+
+        let model = RecordingPostStopModel(
+            masterVideoURL: masterURL,
+            eventLog: nil,
+            defaultConfig: .default,
+            exportRunner: runner,
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            trashItem: { trashedURLs.append($0) },
+            onDismiss: { dismissedCount += 1 }
+        )
+        model.startExport()
+        while !entered.withLock({ $0 }) {
+            await Task.yield()
+        }
+        model.moveOriginalToTrash()
+        check(model.pendingAction == .moveToTrash && trashedURLs.isEmpty, "#79: trash waits for confirmation")
+        model.confirmPendingAction()
+        check(trashedURLs == [masterURL], "#79: confirming Move to Trash trashes recording")
+        check(dismissedCount == 1, "#79: confirming Move to Trash dismisses card")
+
+        // Done state offers immediate Edit without confirmation.
+        var openedFromDone: URL?
+        var doneDismissed = 0
+        let doneModel = RecordingPostStopModel(
+            masterVideoURL: masterURL,
+            eventLog: nil,
+            defaultConfig: .default,
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            onOpenEditor: { openedFromDone = $0 },
+            onDismiss: { doneDismissed += 1 }
+        )
+        doneModel.configureForPreview(
+            phase: .completed(
+                RecordingExportResult(
+                    outputURL: tempDir.appending(path: "Weekly sync (zoomed).mp4"),
+                    outputSize: CGSize(width: 1920, height: 1080),
+                    duration: 29.0,
+                    segmentCount: 2
+                )
+            )
+        )
+        doneModel.openInEditor()
+        check(doneModel.pendingAction == nil, "#79: Done state Edit does not prompt for export cancel")
+        check(openedFromDone == masterURL && doneDismissed == 1, "#79: Done state Edit opens editor and dismisses card")
+    }
+
+    // 5. Copy: readable date/time title for auto-generated names, custom titles preserved, natural meta line.
+    do {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        let enUS = Locale(identifier: "en_US")
+        let autoURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.25.22.mp4")
+        let autoTitle = RecordingPostStopModel.displayTitle(for: autoURL, locale: enUS, calendar: calendar)
+        check(autoTitle.hasPrefix("Recording · Dec 6"), "#79: auto-generated title formats readable date/time (got '\(autoTitle)')")
+        check(!autoTitle.contains("MacSnap Recording"), "#79: auto-generated title drops redundant MacSnap Recording prefix")
+
+        let dupURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.25.22 2.mp4")
+        let dupTitle = RecordingPostStopModel.displayTitle(for: dupURL, locale: enUS, calendar: calendar)
+        check(dupTitle.hasSuffix("(2)"), "#79: collision index preserved cleanly (got '\(dupTitle)')")
+
+        let customURL = tempDir.appending(path: "Quarterly report.mp4")
+        check(RecordingPostStopModel.displayTitle(for: customURL, locale: enUS, calendar: calendar) == "Quarterly report",
+              "#79: custom filename preserved unchanged")
+
+        let metaModel = RecordingPostStopModel(
+            masterVideoURL: autoURL,
+            eventLog: nil,
+            defaultConfig: .default,
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            onDismiss: {}
+        )
+        metaModel.zoomStyle = .follow
+        metaModel.configureForPreview(phase: .ready, durationSeconds: 29, detectedSegmentCount: 1)
+        check(metaModel.metaText == "0:29 · 1 zoom · Follow cursor",
+              "#79: meta line reads naturally for 1 zoom + follow (got '\(metaModel.metaText)')")
+
+        metaModel.zoomStyle = .clicks
+        metaModel.configureForPreview(phase: .ready, durationSeconds: 29, detectedSegmentCount: 3)
+        check(metaModel.metaText == "0:29 · 3 zooms · Clicks only",
+              "#79: meta line reads naturally for multiple zooms + clicks (got '\(metaModel.metaText)')")
+
+        metaModel.configureForPreview(phase: .ready, durationSeconds: 29, detectedSegmentCount: 0)
+        check(metaModel.metaText == "0:29 · Cursor only",
+              "#79: meta line reads naturally for cursor-only recording (got '\(metaModel.metaText)')")
+
+        metaModel.configureForPreview(phase: .ready, durationSeconds: 29, detectedSegmentCount: 0, eventLogWarning: "Missing")
+        check(metaModel.metaText == "0:29 · No zoom data",
+              "#79: meta line reads naturally when event log is missing (got '\(metaModel.metaText)')")
+
+        metaModel.configureForPreview(phase: .eventLogError("Unreadable"), durationSeconds: 29, detectedSegmentCount: 0)
+        check(metaModel.metaText == "0:29 · Zoom data unreadable",
+              "#79: meta line reads naturally for event log error (got '\(metaModel.metaText)')")
+    }
+
+    // 6. Stable layout across every phase (ready, hover, warning, exporting, confirm-close, done, failed, eventLogError) + screenshots.
+    do {
+        let previewThumb = makePostStopPreviewThumbnail()
+        let sampleURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.25.22.mp4")
+        let exportedURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.25.22 (zoomed).mp4")
+        let sampleResult = RecordingExportResult(
+            outputURL: exportedURL,
+            outputSize: CGSize(width: 1920, height: 1080),
+            duration: 29.0,
+            segmentCount: 2
+        )
+
+        struct PhaseFixture {
+            let slug: String
+            let phase: RecordingPostStopPhase
+            let hovering: Bool
+            let warning: String?
+            let pendingAction: RecordingPostStopPendingAction?
+            let segments: Int?
+        }
+
+        let fixtures: [PhaseFixture] = [
+            PhaseFixture(slug: "ready", phase: .ready, hovering: true, warning: nil, pendingAction: nil, segments: 1),
+            PhaseFixture(slug: "ready-idle", phase: .ready, hovering: false, warning: nil, pendingAction: nil, segments: 1),
+            PhaseFixture(slug: "ready-warning", phase: .ready, hovering: false, warning: "Cursor and zoom data wasn’t found — export will omit cursor and auto-zoom.", pendingAction: nil, segments: 0),
+            PhaseFixture(slug: "exporting", phase: .exporting(progress: 0.42), hovering: true, warning: nil, pendingAction: nil, segments: 1),
+            PhaseFixture(slug: "confirm-close", phase: .exporting(progress: 0.42), hovering: true, warning: nil, pendingAction: .dismiss, segments: 1),
+            PhaseFixture(slug: "confirm-cancel", phase: .exporting(progress: 0.42), hovering: true, warning: nil, pendingAction: .cancelExport, segments: 1),
+            PhaseFixture(slug: "done", phase: .completed(sampleResult), hovering: true, warning: nil, pendingAction: nil, segments: 2),
+            PhaseFixture(slug: "failed", phase: .failed("Not enough disk space to save the exported recording."), hovering: true, warning: nil, pendingAction: nil, segments: 1),
+            PhaseFixture(slug: "event-log-error", phase: .eventLogError("The cursor & zoom data file is corrupted."), hovering: true, warning: nil, pendingAction: nil, segments: 0),
+        ]
+
+        var baselineHeight: Double?
+        let visibleBounds = CGRect(x: 12, y: 12, width: 1446, height: 899)
+        let anchor = CGPoint(x: 1450, y: 20)
+
+        for fixture in fixtures {
+            let model = RecordingPostStopModel(
+                masterVideoURL: sampleURL,
+                eventLog: nil,
+                defaultConfig: .default,
+                notify: { _, _ in },
+                shouldShowCompletionNotification: { false },
+                onDismiss: {}
+            )
+            model.configureForPreview(
+                phase: fixture.phase,
+                durationSeconds: 29,
+                detectedSegmentCount: fixture.segments,
+                eventLogWarning: fixture.warning,
+                pendingAction: fixture.pendingAction,
+                thumbnail: previewThumb
+            )
+            let view = RecordingPostStopView(
+                model: model,
+                tracksPointer: false,
+                isHovering: fixture.hovering,
+                loadsMediaOnAppear: false
+            )
+            .environment(\.recordingSurfaceUsesMaterial, true)
+
+            let hosting = NSHostingView(rootView: view)
+            hosting.layoutSubtreeIfNeeded()
+            let size = hosting.fittingSize
+            checkApprox(Double(size.width), RecordingPostStopView.cardWidth, tolerance: 0.5,
+                        "#79: \(fixture.slug) width stays \(RecordingPostStopView.cardWidth)pt (got \(size.width))")
+            if let baselineHeight {
+                checkApprox(Double(size.height), baselineHeight, tolerance: 0.5,
+                            "#79: \(fixture.slug) height (\(size.height)pt) matches baseline (\(baselineHeight)pt) with zero layout jump")
+            } else {
+                baselineHeight = Double(size.height)
+            }
+
+            let origin = RecordingPostStopPanel.pinnedOrigin(size: size, bottomRight: anchor, bounds: visibleBounds)
+            let rect = CGRect(origin: origin, size: size)
+            check(visibleBounds.contains(rect),
+                  "#79: \(fixture.slug) card frame \(rect) stays clamped inside visibleFrame \(visibleBounds)")
+        }
+
+        if let dir = screenshotDir {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let screenshotSlugs: Set<String> = ["ready", "exporting", "confirm-close", "done", "failed"]
+            let appearances: [(suffix: String, appearance: NSAppearance.Name, backdrop: Color)] = [
+                ("light", .aqua, Color(nsColor: NSColor(calibratedWhite: 0.90, alpha: 1.0))),
+                ("dark", .darkAqua, Color(nsColor: NSColor(calibratedWhite: 0.12, alpha: 1.0))),
+            ]
+            let cardHeight = (baselineHeight ?? 346.0).rounded(.up)
+            let canvasSize = CGSize(width: RecordingPostStopView.cardWidth + 32, height: cardHeight + 32)
+
+            for fixture in fixtures where screenshotSlugs.contains(fixture.slug) {
+                for entry in appearances {
+                    let model = RecordingPostStopModel(
+                        masterVideoURL: sampleURL,
+                        eventLog: nil,
+                        defaultConfig: .default,
+                        notify: { _, _ in },
+                        shouldShowCompletionNotification: { false },
+                        onDismiss: {}
+                    )
+                    model.configureForPreview(
+                        phase: fixture.phase,
+                        durationSeconds: 29,
+                        detectedSegmentCount: fixture.segments,
+                        eventLogWarning: fixture.warning,
+                        pendingAction: fixture.pendingAction,
+                        thumbnail: previewThumb
+                    )
+                    let card = ZStack {
+                        entry.backdrop
+                        RecordingPostStopView(
+                            model: model,
+                            tracksPointer: false,
+                            isHovering: fixture.hovering,
+                            loadsMediaOnAppear: false
+                        )
+                        .environment(\.recordingSurfaceUsesMaterial, true)
+                    }
+                    try renderOffscreenView(
+                        card,
+                        size: canvasSize,
+                        appearance: entry.appearance,
+                        to: dir.appending(path: "post-stop-\(fixture.slug)-\(entry.suffix).png")
+                    )
+                }
+            }
+        }
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -11005,6 +11545,7 @@ struct RecordingCoreTestRunner {
         var shortcutOverlayScreenshotDir: URL?
         var toolbarMenuStateScreenshotDir: URL?
         var exportSheetScreenshotDir: URL?
+        var postStopScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -11025,6 +11566,9 @@ struct RecordingCoreTestRunner {
         }
         if let flagIndex = args.firstIndex(of: "--save-export-sheet-screenshots"), flagIndex + 1 < args.count {
             exportSheetScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-post-stop-screenshots"), flagIndex + 1 < args.count {
+            postStopScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -11058,6 +11602,7 @@ struct RecordingCoreTestRunner {
             try await testShortcutOverlayIssue51(screenshotDir: shortcutOverlayScreenshotDir)
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
+            try await testPostStopCardIssue79(screenshotDir: postStopScreenshotDir)
             try await testExporterMoveFailureCleanupAndRetry()
             try await testExporterEventLogErrorsAndWarnings()
             try await testEndToEndAutoZoomExport(screenshotDir: screenshotDir)
