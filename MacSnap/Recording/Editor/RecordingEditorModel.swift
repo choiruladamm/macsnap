@@ -10,6 +10,11 @@ import Observation
 /// off-main thumbnail/waveform loading, and MP4/GIF export.
 @Observable
 final class RecordingEditorModel {
+    static let autoDetectTitle = "Auto-Detect"
+    static let autoDetectSymbolName = "viewfinder"
+    static let autoDetectHelpText = "Auto-detect zoom segments from recorded activity while keeping ones you added or edited"
+    static let autoDetectUndoActionName = "Auto-Detect Zoom Segments"
+
     private static let autoSaveDebounceDuration: Duration = .milliseconds(350)
     private static let shuttleRates: [Float] = [1.0, 2.0, 4.0]
 
@@ -660,9 +665,9 @@ final class RecordingEditorModel {
         return true
     }
 
-    /// Re-detects auto zoom segments from recorded activity while keeping manual and user-edited segments.
+    /// Auto-detects zoom segments from recorded activity while keeping manual and user-edited segments.
     func autoDetectSegments(undoManager: UndoManager?) {
-        applyDiscreteEdit(actionName: "Auto-Detect Zoom Segments", undoManager: undoManager) { current in
+        applyDiscreteEdit(actionName: Self.autoDetectUndoActionName, undoManager: undoManager) { current in
             RecordingTimelineEditor.replanAutoSegments(
                 eventLog: eventLog,
                 plannerConfig: effectivePlannerConfig,
@@ -788,7 +793,7 @@ final class RecordingEditorModel {
 
     func setShowKeyboardShortcuts(_ enabled: Bool, undoManager: UndoManager?) {
         applyDiscreteEdit(
-            actionName: enabled ? "Show Keyboard Shortcuts" : "Hide Keyboard Shortcuts",
+            actionName: enabled ? "Show Key Overlay" : "Hide Key Overlay",
             undoManager: undoManager
         ) { current in
             var next = current

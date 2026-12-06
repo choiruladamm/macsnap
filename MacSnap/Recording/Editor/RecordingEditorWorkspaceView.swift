@@ -18,6 +18,7 @@ struct RecordingEditorWorkspaceView: View {
     init(
         model: RecordingEditorModel,
         previewSnapshotImage: CGImage? = nil,
+        isInspectorVisible: Bool = true,
         pendingSwitchTitle: String? = nil,
         onConfirmPendingSwitch: @escaping () -> Void = {},
         onCancelPendingSwitch: @escaping () -> Void = {}
@@ -27,6 +28,7 @@ struct RecordingEditorWorkspaceView: View {
         self.pendingSwitchTitle = pendingSwitchTitle
         self.onConfirmPendingSwitch = onConfirmPendingSwitch
         self.onCancelPendingSwitch = onCancelPendingSwitch
+        _isInspectorVisible = State(initialValue: isInspectorVisible)
     }
 
     var body: some View {
@@ -80,6 +82,7 @@ struct RecordingEditorWorkspaceView: View {
             }
             .navigationTitle(model.recordingTitle)
             .navigationSubtitle(subtitleText)
+            .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
             .sheet(isPresented: $model.isExportSheetPresented) {
                 RecordingExportSheetView(
                     model: model,

@@ -22,10 +22,23 @@ struct RecordingEditorInspectorView: View {
     @State private var isDraggingShadow = false
 
     static let width = 280.0
-    private let backgroundColumns = [GridItem(.adaptive(minimum: 30, maximum: 40), spacing: 8)]
+    private let backgroundColumns = Array(
+        repeating: GridItem(.flexible(minimum: 20), spacing: 6),
+        count: RecordingFrameBackgroundPreset.allCases.count
+    )
 
     var body: some View {
-        Form {
+        inspectorForm
+            .frame(width: Self.width)
+            .background(.background.secondary, ignoresSafeAreaEdges: [])
+            .onAppear(perform: syncDraftsFromModel)
+            .onChange(of: model.project) { syncDraftsFromModel() }
+            .onChange(of: model.selectedSegmentID) { syncDraftsFromModel() }
+    }
+
+    @ViewBuilder
+    private var inspectorForm: some View {
+        let form = Form {
             if let segment = model.selectedSegment {
                 segmentSections(segment)
             } else if model.isTrimSelected {
@@ -36,12 +49,14 @@ struct RecordingEditorInspectorView: View {
         }
         .formStyle(.grouped)
         .controlSize(.small)
-        .frame(width: Self.width)
         .scrollContentBackground(.hidden)
-        .background(.background.secondary)
-        .onAppear(perform: syncDraftsFromModel)
-        .onChange(of: model.project) { syncDraftsFromModel() }
-        .onChange(of: model.selectedSegmentID) { syncDraftsFromModel() }
+        .clipped()
+
+        if #available(macOS 26.0, *) {
+            form.scrollEdgeEffectStyle(.hard, for: .top)
+        } else {
+            form
+        }
     }
 
     // MARK: - Recording Level (nothing selected)
@@ -88,8 +103,8 @@ struct RecordingEditorInspectorView: View {
             Text("Zoom")
         } footer: {
             Text(model.eventLog == nil
-                 ? "No cursor data was recorded, so auto-zoom can’t plan segments. Add zooms manually."
-                 : "\(model.zoomStyle.subtitle) Changing style re-plans auto segments and keeps ones you edited.")
+                 ? "No cursor data was recorded, so automatic zooms aren’t available. Add zooms manually."
+                 : "\(model.zoomStyle.subtitle) Changing style updates automatic zooms while keeping any you added or edited.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -115,30 +130,32 @@ struct RecordingEditorInspectorView: View {
         }
 
         Section {
-            Toggle("Show keyboard shortcuts", isOn: binding(\.showKeyboardShortcuts) {
-                model.setShowKeyboardShortcuts($0, undoManager: undoManager)
-            })
-            .toggleStyle(.switch)
-            .disabled(!model.hasRecordedShortcuts)
-            .accessibilityLabel("Show keyboard shortcuts in export")
-            .accessibilityHint(
-                model.hasRecordedShortcuts
-                    ? "Shows or hides recorded keyboard shortcut overlays in the preview and export."
-                    : "No keyboard shortcuts were recorded in this clip."
-            )
-
             if model.hasRecordedShortcuts {
+                Toggle("Show pressed shortcuts", isOn: binding(\.showKeyboardShortcuts) {
+                    model.setShowKeyboardShortcuts($0, undoManager: undoManager)
+                })
+                .toggleStyle(.switch)
+                .accessibilityLabel("Show key overlay in preview and export")
+                .accessibilityHint("Shows or hides recorded shortcuts near the bottom of the video.")
+
                 LabeledContent("Recorded") {
                     Text(model.recordedShortcutCount, format: .number)
                         .monospacedDigit()
                 }
+            } else {
+                Toggle("Show pressed shortcuts", isOn: .constant(false))
+                    .toggleStyle(.switch)
+                    .foregroundStyle(.secondary)
+                    .disabled(true)
+                    .accessibilityLabel("Show key overlay in preview and export")
+                    .accessibilityHint("Unavailable because no keyboard shortcuts were recorded in this clip.")
             }
         } header: {
-            Text("Keyboard Shortcuts")
+            Text("Key Overlay")
         } footer: {
             Text(model.hasRecordedShortcuts
-                 ? "Drawn near the bottom center in output space, unaffected by auto-zoom."
-                 : "No keyboard shortcuts were recorded. Enable “Show keyboard shortcuts in recordings” in Settings → Recording.")
+                 ? "Shown near the bottom center of the video, unaffected by zoom."
+                 : "No shortcuts were recorded in this clip. Turn on “Show keyboard shortcuts in recordings” in Settings → Recording.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -146,9 +163,9 @@ struct RecordingEditorInspectorView: View {
 
         frameSection
 
-        Section("Trim") {
-            trimSummaryRows
-            if model.isTrimmed {
+        if model.isTrimmed {
+            Section("Trim") {
+                trimSummaryRows
                 Button("Reset Trim", systemImage: "arrow.counterclockwise") {
                     model.resetTrim(undoManager: undoManager)
                 }
@@ -164,10 +181,14 @@ struct RecordingEditorInspectorView: View {
                 .accessibilityHidden(true)
             Text("No zoom segments yet")
                 .font(.callout.weight(.medium))
-            Text(model.eventLog == nil ? "Press Add Zoom to zoom in at the playhead." : "Press Add Zoom or Auto-Detect.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            Text(
+                model.eventLog == nil
+                    ? "Press Add Zoom to zoom in at the playhead."
+                    : "Press Add Zoom or \(RecordingEditorModel.autoDetectTitle)."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
             HStack(spacing: 8) {
                 Button("Add Zoom") {
                     model.addSegmentAtPlayhead(undoManager: undoManager)
@@ -176,11 +197,11 @@ struct RecordingEditorInspectorView: View {
                 .disabled(!model.canAddZoomSegment)
                 .help(model.addZoomHelpText)
                 if model.eventLog != nil {
-                    Button("Auto-Detect") {
+                    Button(RecordingEditorModel.autoDetectTitle) {
                         model.autoDetectSegments(undoManager: undoManager)
                         onFocusWorkspace()
                     }
-                    .help("Re-detect auto zoom segments from recorded activity, keeping manual and edited ones")
+                    .help(RecordingEditorModel.autoDetectHelpText)
                 }
             }
             .padding(.top, 2)

@@ -12579,6 +12579,240 @@ private func testLibraryEditorIssue82(screenshotDir: URL?) async throws {
     print("  Saved #82 Library screenshots to \(screenshotDir.path(percentEncoded: false))")
 }
 
+private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
+    print("Running testEditorLayoutAndPolishIssue78...")
+
+    // 1. Pure integer timecode formatting (tenths + frame precision).
+    do {
+        check(RecordingTransportBarView.formatTimecode(0.0) == "00:00.0", "#78: 0s tenths timecode")
+        check(RecordingTransportBarView.formatTimecode(6.4) == "00:06.4", "#78: 6.4s tenths timecode")
+        check(RecordingTransportBarView.formatTimecode(59.96) == "01:00.0", "#78: rounding carry into next minute")
+        check(RecordingTransportBarView.formatTimecode(6000.0) == "100:00.0", "#78: >=100 minutes tenths timecode")
+        check(RecordingTransportBarView.formatTimecode(-3.0) == "00:00.0", "#78: negative tenths clamps to zero")
+        check(RecordingTransportBarView.formatTimecode(.nan) == "00:00.0", "#78: NaN tenths clamps to zero")
+        check(RecordingTransportBarView.formatTimecode(.infinity) == "00:00.0", "#78: infinity tenths clamps to zero")
+
+        check(RecordingTransportBarView.formatFrameTimecode(0.0, frameRate: 60.0) == "00:00 f00", "#78: 0s 60fps frame timecode")
+        check(RecordingTransportBarView.formatFrameTimecode(5.0, frameRate: 60.0) == "00:05 f00", "#78: 5s 60fps frame timecode")
+        check(
+            RecordingTransportBarView.formatFrameTimecode(5.0 + 1.0 / 60.0, frameRate: 60.0) == "00:05 f01",
+            "#78: +1 frame at 60fps visibly increments frame readout"
+        )
+        check(
+            RecordingTransportBarView.formatFrameTimecode(5.0 + 59.0 / 60.0, frameRate: 60.0) == "00:05 f59",
+            "#78: frame 59 at 60fps"
+        )
+        check(RecordingTransportBarView.formatFrameTimecode(6.0, frameRate: 60.0) == "00:06 f00", "#78: frame wraps at 60fps")
+        check(
+            RecordingTransportBarView.formatFrameTimecode(1.0 + 29.0 / 30.0, frameRate: 30.0) == "00:01 f29",
+            "#78: frame 29 at 30fps"
+        )
+        check(RecordingTransportBarView.formatFrameTimecode(60.0, frameRate: 29.97) == "01:00 f00", "#78: 29.97fps frame readout at 60s")
+        check(RecordingTransportBarView.formatFrameTimecode(600.0, frameRate: 29.97) == "10:00 f00", "#78: 29.97fps frame readout keeps real seconds (no drift)")
+        check(RecordingTransportBarView.formatFrameTimecode(-1.0, frameRate: 60.0) == "00:00 f00", "#78: negative frame clamps to zero")
+        check(RecordingTransportBarView.formatFrameTimecode(.nan, frameRate: 60.0) == "00:00 f00", "#78: NaN frame clamps to zero")
+
+        // Every single frame step changes the paused frame timecode cleanly without duplicate or out-of-range frames.
+        let masterURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue78-step-\(UUID().uuidString).mp4")
+        let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { model.tearDown() }
+        model.configureForTesting(duration: 10.0)
+        model.seek(to: 2.0)
+        var previous = RecordingTransportBarView.formatFrameTimecode(model.currentTime, frameRate: model.frameRate)
+        check(previous == "00:02 f00", "#78: initial frame timecode at 2.0s")
+        for stepIndex in 1...62 {
+            model.step(byFrames: 1)
+            let next = RecordingTransportBarView.formatFrameTimecode(model.currentTime, frameRate: model.frameRate)
+            check(next != previous, "#78: frame step \(stepIndex) changes readout (\(previous) -> \(next))")
+            check(!next.hasSuffix(":60"), "#78: frame index never reaches 60 (\(next))")
+            previous = next
+        }
+        check(previous == "00:03 f02", "#78: 62 frame steps from 00:02:00 reach 00:03:02 (got \(previous))")
+        model.step(byFrames: -1)
+        check(
+            RecordingTransportBarView.formatFrameTimecode(model.currentTime, frameRate: model.frameRate) == "00:03 f01",
+            "#78: backward frame step decrements readout to 00:03:01"
+        )
+    }
+
+    // 2. Narrow zoom segment label layout never truncates into "1,…".
+    do {
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 0) == .none, "#78: 0pt width hides label")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 17.9) == .none, "#78: sub-minimum width hides label")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 18.0) == .iconOnly, "#78: minimum block shows icon only")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 36.0) == .iconOnly, "#78: 36pt narrow block shows icon only")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 47.9) == .iconOnly, "#78: 47.9pt block shows icon only")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 48.0) == .zoomOnly, "#78: 48pt block shows compact zoom level")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 67.9) == .zoomOnly, "#78: 67.9pt block shows compact zoom level")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: 68.0) == .iconAndZoom, "#78: 68pt+ block shows icon and zoom level")
+        check(RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: .nan) == .none, "#78: NaN width hides label")
+    }
+
+    // 3. Player layer view uses transparent letterbox background instead of opaque black.
+    do {
+        let playerView = RecordingPlayerRepresentable.PlayerLayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        check(playerView.wantsLayer, "#78: PlayerLayerView is layer-backed")
+        check(playerView.playerLayer.videoGravity == .resizeAspect, "#78: PlayerLayerView preserves aspect ratio")
+        let bgAlpha = playerView.playerLayer.backgroundColor?.alpha ?? 1.0
+        checkApprox(Double(bgAlpha), 0.0, "#78: PlayerLayerView letterbox background is transparent")
+    }
+
+    // 4. Auto-Detect naming & symbol consistency and Key Overlay undo naming.
+    do {
+        check(RecordingEditorModel.autoDetectTitle == "Auto-Detect", "#78: Auto-Detect title is consistent")
+        check(RecordingEditorModel.autoDetectSymbolName != "sparkles", "#78: Auto-Detect replaces generic sparkles symbol")
+        check(
+            NSImage(systemSymbolName: RecordingEditorModel.autoDetectSymbolName, accessibilityDescription: nil) != nil,
+            "#78: Auto-Detect SF Symbol exists on macOS (\(RecordingEditorModel.autoDetectSymbolName))"
+        )
+        check(
+            RecordingEditorModel.autoDetectHelpText.localizedStandardContains(RecordingEditorModel.autoDetectTitle),
+            "#78: Auto-Detect help text uses consistent Auto-Detect naming"
+        )
+        check(
+            RecordingEditorModel.autoDetectUndoActionName.localizedStandardContains(RecordingEditorModel.autoDetectTitle),
+            "#78: Auto-Detect undo name uses consistent Auto-Detect naming"
+        )
+        check(RecordingFrameBackgroundPreset.allCases.count == 7, "#78: 7 background presets match fixed 7-column row")
+
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let masterURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue78-undo-\(UUID().uuidString).mp4")
+        let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { model.tearDown(undoManager: undoManager) }
+        model.configureForTesting(duration: 10.0)
+        model.setShowKeyboardShortcuts(false, undoManager: undoManager)
+        check(undoManager.undoActionName == "Hide Key Overlay", "#78: Key Overlay undo action name matches renamed section")
+    }
+
+    // 5. Offscreen layout screenshots at minimum size (inspector open + closed) and default size, light + dark.
+    guard let screenshotDir else { return }
+    try FileManager.default.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+
+    let fixturesDir = recordingFixturesDirectory()
+    let logData = try Data(contentsOf: fixturesDir.appending(path: "topbar-hover-nav-26s.events.json"))
+    let log = try RecordingEventLog.decodeJSON(logData)
+    let duration = log.video.duration
+    let sourceSize = CGSize(width: log.video.width, height: log.video.height)
+    let previewURL = URL(filePath: #filePath).deletingLastPathComponent()
+        .appending(path: "../docs/screenshots/recording-f8b/01-idle-full-frame.png")
+    guard let source = CGImageSourceCreateWithURL(previewURL as CFURL, nil),
+          let previewImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        check(false, "#78: preview image for layout screenshots")
+        return
+    }
+    let thumbs = Array(repeating: previewImage, count: 10)
+    let waveform: [Float] = (0..<160).map { (index: Int) -> Float in
+        let t = Double(index)
+        let envelope: Double = 0.6 + 0.4 * abs(cos(t * 0.047))
+        return Float(0.25 + 0.55 * abs(sin(t * 0.21)) * envelope)
+    }
+    let masterURL = FileManager.default.temporaryDirectory.appending(path: "Quarterly report.mp4")
+
+    // Narrow (~24pt), medium (~56pt), and wide (~110pt) segments to verify no "1,…" truncation.
+    let testSegments = [
+        ZoomSegment(startTime: 1.5, endTime: 2.3, zoomLevel: 1.8, focus: .center, source: .click),
+        ZoomSegment(startTime: 5.0, endTime: 7.4, zoomLevel: 2.0, focus: .center, source: .typing),
+        ZoomSegment(startTime: 11.0, endTime: 16.2, zoomLevel: 1.9, focus: .center, source: .manual),
+        ZoomSegment(startTime: 20.0, endTime: 21.8, zoomLevel: 2.2, focus: .center, source: .dwell),
+    ]
+
+    func makeLayoutModel(trimmed: Bool, withShortcuts: Bool, selectSecond: Bool) -> RecordingEditorModel {
+        let model = RecordingEditorModel(masterVideoURL: masterURL, defaultConfig: .default, persistsToDisk: false)
+        let eventLogWithShortcuts = withShortcuts
+            ? RecordingEventLog(
+                schemaVersion: log.schemaVersion,
+                createdAt: log.createdAt,
+                videoFileName: log.videoFileName,
+                source: log.source,
+                video: log.video,
+                audio: log.audio,
+                keyTimingEnabled: log.keyTimingEnabled,
+                cursorSamples: log.cursorSamples,
+                events: log.events,
+                geometryUpdates: log.geometryUpdates,
+                shortcutEvents: [
+                    RecordingEventLog.ShortcutEvent(t: 3.0, display: "⌘C"),
+                    RecordingEventLog.ShortcutEvent(t: 8.5, display: "⌘V"),
+                ]
+            )
+            : log
+        var project = RecordingEditProject.initial(duration: duration, eventLog: eventLogWithShortcuts)
+        project.segments = testSegments
+        project.frameStyle.isEnabled = true
+        if trimmed {
+            project.trimRange = RecordingTrimRange(startTime: 1.4, endTime: duration - 2.2)
+        }
+        model.configureForTesting(
+            duration: duration,
+            sourceSize: sourceSize,
+            eventLog: eventLogWithShortcuts,
+            project: project,
+            thumbnails: thumbs,
+            waveformSamples: waveform
+        )
+        model.seek(to: 6.0 + 14.0 / 60.0)
+        if selectSecond {
+            model.selectSegment(testSegments[1].id)
+        }
+        return model
+    }
+
+    let minSize = CGSize(width: RecordingEditorWindow.minWindowWidth, height: RecordingEditorWindow.minWindowHeight)
+    let defaultSize = CGSize(width: RecordingEditorWindow.defaultWindowWidth, height: RecordingEditorWindow.defaultWindowHeight)
+
+    let minOpenModel = makeLayoutModel(trimmed: false, withShortcuts: false, selectSecond: false)
+    let minClosedModel = makeLayoutModel(trimmed: true, withShortcuts: false, selectSecond: true)
+    let defaultOpenModel = makeLayoutModel(trimmed: true, withShortcuts: true, selectSecond: false)
+    defer {
+        minOpenModel.tearDown()
+        minClosedModel.tearDown()
+        defaultOpenModel.tearDown()
+    }
+
+    let specs: [(name: String, model: RecordingEditorModel, size: CGSize, inspector: Bool)] = [
+        ("01-min-inspector-open", minOpenModel, minSize, true),
+        ("02-min-inspector-closed", minClosedModel, minSize, false),
+        ("03-default-inspector-open", defaultOpenModel, defaultSize, true),
+    ]
+
+    for spec in specs {
+        let view = RecordingEditorWorkspaceView(
+            model: spec.model,
+            previewSnapshotImage: previewImage,
+            isInspectorVisible: spec.inspector
+        )
+        for (suffix, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            try renderOffscreenView(
+                view,
+                size: spec.size,
+                appearance: appearance,
+                to: screenshotDir.appending(path: "\(spec.name)-\(suffix).png")
+            )
+        }
+    }
+
+    // Also render tall inspector strips (untrimmed without shortcuts, trimmed with shortcuts) so all
+    // sections including Key Overlay, 7-column Frame swatches, and conditional Trim are visible in full.
+    let inspectorSpecs: [(name: String, model: RecordingEditorModel)] = [
+        ("04-inspector-untrimmed-no-keys", minOpenModel),
+        ("05-inspector-trimmed-with-keys", defaultOpenModel),
+    ]
+    for spec in inspectorSpecs {
+        let view = RecordingEditorInspectorView(model: spec.model)
+        for (suffix, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            try renderOffscreenView(
+                view,
+                size: CGSize(width: RecordingEditorInspectorView.width, height: 1120),
+                appearance: appearance,
+                to: screenshotDir.appending(path: "\(spec.name)-\(suffix).png")
+            )
+        }
+    }
+
+    print("  Saved #78 editor layout screenshots to \(screenshotDir.path(percentEncoded: false))")
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -12597,6 +12831,7 @@ struct RecordingCoreTestRunner {
         var exportSheetScreenshotDir: URL?
         var postStopScreenshotDir: URL?
         var libraryEditorScreenshotDir: URL?
+        var editorLayoutScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -12623,6 +12858,9 @@ struct RecordingCoreTestRunner {
         }
         if let flagIndex = args.firstIndex(of: "--save-library-editor-screenshots"), flagIndex + 1 < args.count {
             libraryEditorScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-editor-layout-screenshots"), flagIndex + 1 < args.count {
+            editorLayoutScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -12674,6 +12912,7 @@ struct RecordingCoreTestRunner {
             try testEditorPolishIssue50(screenshotDir: polishScreenshotDir)
             try testExportSheetIssue81(screenshotDir: exportSheetScreenshotDir)
             try testZoomSegmentEditingIssue77()
+            try testEditorLayoutAndPolishIssue78(screenshotDir: editorLayoutScreenshotDir)
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()

@@ -26,6 +26,12 @@ struct RecordingPreviewStageView: View {
         model.project.autoZoomEnabled && (model.selectedSegment != nil || model.activeSegmentAtPlayhead != nil)
     }
 
+    private var previewAspectRatio: CGFloat? {
+        let size = model.previewOutputSize
+        guard size.width > 0, size.height > 0 else { return nil }
+        return size.width / size.height
+    }
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12)
@@ -38,6 +44,7 @@ struct RecordingPreviewStageView: View {
                         .aspectRatio(contentMode: .fit)
                 } else {
                     RecordingPlayerRepresentable(player: model.player)
+                        .aspectRatio(previewAspectRatio, contentMode: .fit)
                 }
             }
             .clipShape(.rect(cornerRadius: 10))
@@ -56,7 +63,7 @@ struct RecordingPreviewStageView: View {
                 .padding(18)
         }
         .overlay(alignment: .bottomTrailing) {
-            if canSetFocus {
+            if model.project.autoZoomEnabled && model.selectedSegment != nil {
                 Label("Click preview to set zoom focus", systemImage: "scope")
                     .font(.caption)
                     .foregroundStyle(.primary)
@@ -67,9 +74,10 @@ struct RecordingPreviewStageView: View {
                         Capsule().strokeBorder(.separator, lineWidth: 0.5)
                     }
                     .padding(18)
-                    .opacity(isHoveringVideo ? 1.0 : 0.72)
+                    .opacity(isHoveringVideo ? 1.0 : 0.0)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isHoveringVideo)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(!isHoveringVideo)
             }
         }
     }

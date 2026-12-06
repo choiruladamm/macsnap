@@ -9,6 +9,16 @@ nonisolated enum RecordingZoomTrackGeometry {
     static let minimumBlockWidth = 18.0
     static let blockHeight = 26.0
     static let maxResizeHandleWidth = 10.0
+    static let zoomLabelMinWidth = 48.0
+    static let iconAndZoomLabelMinWidth = 68.0
+    static let selectionBadgeMinWidth = 88.0
+
+    nonisolated enum SegmentLabelLayout: Equatable, Sendable {
+        case none
+        case iconOnly
+        case zoomOnly
+        case iconAndZoom
+    }
 
     nonisolated struct BlockFrame: Equatable, Sendable {
         let segmentID: UUID
@@ -60,6 +70,20 @@ nonisolated enum RecordingZoomTrackGeometry {
     static func resizeHandleWidth(forBlockWidth blockWidth: Double) -> Double {
         guard blockWidth.isFinite, blockWidth > 0 else { return 0 }
         return min(maxResizeHandleWidth, blockWidth * 0.3)
+    }
+
+    /// Chooses a non-truncating label layout for a zoom block of width `blockWidth`.
+    static func segmentLabelLayout(forBlockWidth blockWidth: Double) -> SegmentLabelLayout {
+        guard blockWidth.isFinite else { return .none }
+        if blockWidth >= iconAndZoomLabelMinWidth {
+            return .iconAndZoom
+        } else if blockWidth >= zoomLabelMinWidth {
+            return .zoomOnly
+        } else if blockWidth >= minimumBlockWidth {
+            return .iconOnly
+        } else {
+            return .none
+        }
     }
 
     /// Resolves which segment (and edge/body region) sits under horizontal position `x` on the track.

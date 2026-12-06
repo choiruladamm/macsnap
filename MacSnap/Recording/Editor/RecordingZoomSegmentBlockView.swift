@@ -36,6 +36,7 @@ struct RecordingZoomSegmentBlockView: View {
     var body: some View {
         let frame = blockFrame
         let handleWidth = RecordingZoomTrackGeometry.resizeHandleWidth(forBlockWidth: frame.width)
+        let labelLayout = RecordingZoomTrackGeometry.segmentLabelLayout(forBlockWidth: frame.width)
 
         ZStack {
             RoundedRectangle(cornerRadius: Self.cornerRadius)
@@ -45,27 +46,10 @@ struct RecordingZoomSegmentBlockView: View {
                         .strokeBorder(strokeStyle, lineWidth: strokeLineWidth)
                 }
 
-            HStack(spacing: 4) {
-                if frame.width >= 52 {
-                    Image(systemName: segment.sourceSymbol)
-                        .font(.caption2)
-                        .accessibilityHidden(true)
-                }
-                if frame.width >= 36 {
-                    Text("\(segment.zoomLevel.formatted(.number.precision(.fractionLength(1))))×")
-                        .font(.caption2.weight(.semibold))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-                if isSelected && differentiateWithoutColor && frame.width >= 68 {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption2)
-                        .accessibilityHidden(true)
-                }
-            }
-            .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary.opacity(0.85)))
-            .padding(.horizontal, 10)
-            .allowsHitTesting(false)
+            segmentLabel(layout: labelLayout, blockWidth: frame.width)
+                .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary.opacity(0.85)))
+                .padding(.horizontal, labelLayout == .iconOnly ? 2 : 6)
+                .allowsHitTesting(false)
 
             HStack(spacing: 0) {
                 resizeHandle(edge: .leading, width: handleWidth)
@@ -95,6 +79,41 @@ struct RecordingZoomSegmentBlockView: View {
         // Position via leading padding after all hit-testing and accessibility modifiers so
         // pointer hits, hover tracking, tooltips, and context menus align with the drawn block.
         .padding(.leading, frame.minX)
+    }
+
+    @ViewBuilder
+    private func segmentLabel(
+        layout: RecordingZoomTrackGeometry.SegmentLabelLayout,
+        blockWidth: Double
+    ) -> some View {
+        switch layout {
+        case .none:
+            EmptyView()
+        case .iconOnly:
+            Image(systemName: segment.sourceSymbol)
+                .font(.caption2)
+                .accessibilityHidden(true)
+        case .zoomOnly:
+            Text("\(segment.zoomLevel.formatted(.number.precision(.fractionLength(1))))×")
+                .font(.caption2.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+        case .iconAndZoom:
+            HStack(spacing: 4) {
+                Image(systemName: segment.sourceSymbol)
+                    .font(.caption2)
+                    .accessibilityHidden(true)
+                Text("\(segment.zoomLevel.formatted(.number.precision(.fractionLength(1))))×")
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                if isSelected && differentiateWithoutColor && blockWidth >= RecordingZoomTrackGeometry.selectionBadgeMinWidth {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
     }
 
     private var moveDragGesture: some Gesture {
