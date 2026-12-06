@@ -47,6 +47,7 @@ struct RecordingSettingsView: View {
 
     @State private var microphoneStatus = MicrophonePermission.authorizationStatus
     @State private var hasInputMonitoring = InputMonitoringPermission.isGranted
+    @AppStorage("recordingInputMonitoringRequested") private var requestedInputMonitoring = false
 
     var body: some View {
         Form {
@@ -184,11 +185,19 @@ struct RecordingSettingsView: View {
                         Label("Enabled", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.secondary)
                     } else {
-                        Button("Open Input Monitoring…", action: InputMonitoringPermission.openSettings)
+                        if requestedInputMonitoring {
+                            Button("Open Input Monitoring…", action: InputMonitoringPermission.openSettings)
+                        } else {
+                            Button("Allow…", action: requestInputMonitoring)
+                                .accessibilityLabel("Allow typing timing")
+                        }
                     }
                 } label: {
                     Text("Typing timing (optional)")
-                    Text("Logs key-down timestamps only — typed characters are never recorded.")
+                    Text("Lets auto-zoom follow the text you type. Only key-press timing is recorded, never what you type.")
+                    if requestedInputMonitoring && !hasInputMonitoring {
+                        Text("Switch on MacSnap in Privacy & Security → Input Monitoring. If it stays off here, quit and reopen MacSnap.")
+                    }
                 }
             }
         }
@@ -205,6 +214,12 @@ struct RecordingSettingsView: View {
             _ = await MicrophonePermission.requestAccessIfNeeded()
             microphoneStatus = MicrophonePermission.authorizationStatus
         }
+    }
+
+    private func requestInputMonitoring() {
+        requestedInputMonitoring = true
+        InputMonitoringPermission.request()
+        hasInputMonitoring = InputMonitoringPermission.isGranted
     }
 
     private func refreshPermissions() {

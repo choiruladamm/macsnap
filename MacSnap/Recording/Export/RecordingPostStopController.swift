@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import SwiftUI
 
 /// Presents the post-recording auto-zoom export panel after a recording finishes.
@@ -6,6 +7,7 @@ import SwiftUI
 /// If a new recording finishes while an earlier export is still running, the running export is
 /// detached to finish in the background and post its completion notification instead of being cancelled.
 final class RecordingPostStopController {
+    private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "recording")
     static let shared = RecordingPostStopController()
 
     private var panel: RecordingPostStopPanel?
@@ -93,7 +95,11 @@ final class RecordingPostStopController {
         }
     }
 
-    func presentLatestRecordingInSaveFolder() {
+    /// Finds the newest recording with an `.events.json` sidecar and opens the post-stop panel for it.
+    /// With `autoStartExport`, it also exports right away with the current export settings,
+    /// exactly like pressing Export (`macsnap://export-last-recording`); otherwise it only shows
+    /// the panel (`macsnap://show-last-recording`).
+    func presentLatestRecordingInSaveFolder(autoStartExport: Bool = false) {
         latestLookupTask?.cancel()
         let folder = SaveFolder.resolveURL()
         latestLookupTask = Task { @concurrent [weak self] in
@@ -103,10 +109,14 @@ final class RecordingPostStopController {
                 guard let self else { return }
                 self.latestLookupTask = nil
                 guard let latest else {
-                    Notifier.post("No recording to export", body: "Record your screen first to export with Auto-Zoom.")
+                    if autoStartExport {
+                        Self.logger.info("export-last-recording found no recording with an events sidecar")
+                    } else {
+                        Notifier.post("No recording to export", body: "Record your screen first to export with Auto-Zoom.")
+                    }
                     return
                 }
-                self.present(masterVideoURL: latest, eventLog: nil, autoStartExport: false)
+                self.present(masterVideoURL: latest, eventLog: nil, autoStartExport: autoStartExport)
             }
         }
     }

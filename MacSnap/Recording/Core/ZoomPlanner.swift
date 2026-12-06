@@ -199,6 +199,9 @@ nonisolated enum ZoomPlanner {
     private static let followMinTravelDistance = 0.010
     private static let followBridgeGapSeconds = 3.0
     private static let followIdleZoomOutSeconds = 2.0
+    /// Typing holds the shot longer than other activity (#45): people pause to read what they typed,
+    /// so the camera zooms out no sooner than this after the last key-down, in both modes.
+    static let typingIdleZoomOutSeconds = 3.2
     private static let followMinUnzoomedSegmentGapSeconds = 3.4
     private static let followOutroZoomOutMarginSeconds = 0.65
     private static let followGridStepSeconds = 0.05
@@ -824,9 +827,11 @@ nonisolated enum ZoomPlanner {
         let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
 
         for trigger in triggers {
-            let tailHold = trigger.source == .dwell
-                ? config.dwellIdleZoomOutSeconds
-                : config.idleZoomOutSeconds
+            let tailHold = switch trigger.source {
+            case .dwell: config.dwellIdleZoomOutSeconds
+            case .typing: max(config.idleZoomOutSeconds, typingIdleZoomOutSeconds)
+            default: config.idleZoomOutSeconds
+            }
             let candidateStart = max(0.0, trigger.startTime - config.leadInSeconds)
             let candidateEnd = min(duration, trigger.endTime + tailHold)
 
@@ -1634,7 +1639,10 @@ nonisolated enum ZoomPlanner {
             let initialStart = activity.isDiscrete
                 ? max(0.0, activity.startTime - config.leadInSeconds)
                 : activity.startTime
-            let candidateEnd = min(duration, activity.endTime + followIdleZoomOutSeconds)
+            let idleHold = activity.source == .typing
+                ? max(followIdleZoomOutSeconds, typingIdleZoomOutSeconds)
+                : followIdleZoomOutSeconds
+            let candidateEnd = min(duration, activity.endTime + idleHold)
 
             if var last = spans.last,
                (activity.startTime - last.lastActivityTime) < followBridgeGapSeconds {

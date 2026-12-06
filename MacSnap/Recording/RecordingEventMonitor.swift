@@ -5,7 +5,7 @@ import Foundation
 /// Captures ~60 Hz cursor positions, mouse clicks, scroll events, optional key-down timing,
 /// and live window geometry updates into a `RecordingEventLogWriter`.
 ///
-/// Privacy: key-down monitoring is strictly optional (only enabled if Input Monitoring or Accessibility
+/// Privacy: key-down monitoring is strictly optional (only enabled if Input Monitoring
 /// is already granted, never prompting automatically) and records ONLY timestamps — never characters or key codes.
 final class RecordingEventMonitor {
     private static let cursorSampleInterval: Duration = .microseconds(16_667)
@@ -22,8 +22,8 @@ final class RecordingEventMonitor {
     private var samplingTask: Task<Void, Never>?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
-    private var globalKeyMonitor: Any?
-    private var localKeyMonitor: Any?
+    private var keyTimingTap: CFMachPort?
+    private var keyTimingTapSource: CFRunLoopSource?
     private var isRunning = false
 
     init(
@@ -91,13 +91,14 @@ final class RecordingEventMonitor {
             NSEvent.removeMonitor(monitor)
             localMouseMonitor = nil
         }
-        if let monitor = globalKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalKeyMonitor = nil
+        if let source = keyTimingTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            keyTimingTapSource = nil
         }
-        if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
+        if let tap = keyTimingTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            keyTimingTap = nil
         }
     }
 
@@ -142,21 +143,57 @@ final class RecordingEventMonitor {
         }
     }
 
+    /// Installs a listen-only session event tap for key-down timing when Input Monitoring is
+    /// granted right now (re-checked on every recording start, never prompts).
+    /// The tap sees keys typed into any app, MacSnap included.
     private func installOptionalKeyTimingMonitors() {
-        guard InputMonitoringPermission.isGranted else {
-            keyTimingEnabled = false
+        keyTimingEnabled = false
+        guard InputMonitoringPermission.isGranted else { return }
+
+        let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: Self.keyTimingTapCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
             return
         }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        keyTimingTap = tap
+        keyTimingTapSource = source
+        keyTimingEnabled = true
+    }
 
-        // Record ONLY event timing — never read characters, key codes, or modifier flags.
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleKeyDownTimingOnly(event: event)
+    /// Runs on the main run loop. The tap is removed in `stop()` before the monitor goes away,
+    /// so the unretained `userInfo` is valid whenever this fires.
+    /// Privacy: only the event type is inspected — never characters, key codes or modifier flags.
+    private nonisolated static let keyTimingTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
+        if let userInfo {
+            let monitor = Unmanaged<RecordingEventMonitor>.fromOpaque(userInfo).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                monitor.handleKeyTimingTap(type: type)
+            }
         }
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleKeyDownTimingOnly(event: event)
-            return event
+        return Unmanaged.passUnretained(event)
+    }
+
+    private func handleKeyTimingTap(type: CGEventType) {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            if isRunning, let tap = keyTimingTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+        case .keyDown:
+            guard isRunning else { return }
+            writer.appendKeyDownTiming(hostTime: RecordingTimelineClock.currentHostTimeSeconds())
+        default:
+            break
         }
-        keyTimingEnabled = (globalKeyMonitor != nil || localKeyMonitor != nil)
     }
 
     private func handleMouseEvent(_ event: NSEvent) {
@@ -188,11 +225,6 @@ final class RecordingEventMonitor {
         default:
             break
         }
-    }
-
-    private func handleKeyDownTimingOnly(event: NSEvent) {
-        guard isRunning else { return }
-        writer.appendKeyDownTiming(hostTime: Self.hostTime(for: event))
     }
 
     /// Uses the HID event's own uptime timestamp when valid (same monotonic clock domain as
