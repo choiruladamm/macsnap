@@ -153,8 +153,11 @@ nonisolated enum RecordingFileNaming {
         else {
             return nil
         }
+        // Filenames are always written in the Gregorian calendar; `calendar` only supplies the time zone.
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
         let components = DateComponents(
-            calendar: calendar,
+            calendar: gregorian,
             year: year,
             month: month,
             day: day,
