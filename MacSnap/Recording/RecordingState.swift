@@ -24,4 +24,12 @@ enum RecordingState: Equatable {
     var isRecording: Bool {
         if case .recording = self { true } else { false }
     }
+
+    /// Stop Recording hotkey is live from the countdown until the file starts saving.
+    var acceptsStopHotkey: Bool {
+        switch self {
+        case .countdown, .starting, .recording: true
+        case .idle, .selecting, .stopping: false
+        }
+    }
 }

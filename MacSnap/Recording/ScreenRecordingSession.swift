@@ -114,8 +114,10 @@ final class ScreenRecordingSession: RecordingSession {
     func start() async throws {
         try Task.checkCancellation()
         do {
-            try await Self.startWithTimeout(timeout: startTimeout, bridge: bridge) { [stream] in
+            try await Self.startWithTimeout(timeout: startTimeout, bridge: bridge) { [stream, bridge] in
                 try await stream.startCapture()
+                // startCapture() can return after the timeout already ran stop(); don't leave the stream live.
+                if bridge.isStopping { try? await stream.stopCapture() }
             }
         } catch {
             _ = await stop()
@@ -303,6 +305,10 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
 
     var hasRecordingOutputFinished: Bool {
         state.withLock { $0.hasRecordingOutputFinished }
+    }
+
+    var isStopping: Bool {
+        state.withLock { $0.isStopping }
     }
 
     func markStopping() {

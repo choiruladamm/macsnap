@@ -105,7 +105,7 @@ final class RecordingCoordinator {
 
     private(set) var state: RecordingState = .idle {
         didSet {
-            if oldValue.isRecording != state.isRecording {
+            if oldValue.acceptsStopHotkey != state.acceptsStopHotkey {
                 updateStopRecordingHotkey()
             }
         }
@@ -137,11 +137,11 @@ final class RecordingCoordinator {
 
     func setStopRecordingHotkeyHandler(_ handler: @escaping (Bool) -> Void) {
         stopRecordingHotkeyHandler = handler
-        handler(state.isRecording)
+        handler(state.acceptsStopHotkey)
     }
 
     private func updateStopRecordingHotkey() {
-        let enabled = state.isRecording
+        let enabled = state.acceptsStopHotkey
         dependencies.setStopRecordingHotkeyEnabled(enabled)
         stopRecordingHotkeyHandler?(enabled)
     }

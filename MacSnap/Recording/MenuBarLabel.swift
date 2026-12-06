@@ -84,9 +84,6 @@ struct MenuBarLabel: View {
         for window in app.windows {
             guard let button = findStatusBarButton(in: window.contentView) else { continue }
             button.setAccessibilityLabel(label)
-            button.cell?.setAccessibilityLabel(label)
-            button.cell?.setAccessibilityTitle(label)
-            button.image?.accessibilityDescription = label
         }
     }
 
