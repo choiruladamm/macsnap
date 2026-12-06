@@ -27,6 +27,13 @@ List the skills you loaded in the PR body.
 - Core tests: `<core test command>`; run with full output to a log and kill after ~15 minutes if it hangs.
 - Screenshots: add/use `<screenshot flag> docs/screenshots/<feature>` to render the new UI offscreen in light and dark mode.
 
+**Keep the app light** (it's a selling point; no hard benchmark, but don't regress it):
+- Nothing new runs while idle: no timers, polling, observers or capture sessions unless a feature is in use. Tear them down when it ends.
+- Load heavy parts lazily (editors, pipelines, large views) and release them on close.
+- Prefer native frameworks; no new dependency without a stated reason in the PR body.
+- Watch memory in loops over frames or images (autoreleasepool, no unbounded caches).
+- If the feature unavoidably adds idle cost or memory, say so in the PR body under **Performance**.
+
 **Hard limits:**
 - Don't launch the app.
 - Don't open System Settings or trigger permission prompts.

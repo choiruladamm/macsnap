@@ -16,6 +16,8 @@ Review PR #<P> "<title>" (head `<sha>`, branch `<branch>`) in `<repo>`, implemen
 - <e.g. privacy: can Z leak user content into stored files?>
 - <e.g. regression risk in the fix for …>
 
+**Lightness check** (soft: report as should-fix, not must-fix, unless it's a leak or runaway CPU): anything new running while idle (timers, polling, observers, capture sessions), heavy parts not loaded lazily or not released, new dependencies, unbounded caches or per-frame allocations.
+
 **Previous round** (re-review only): findings were <list>; the fix is in `<old sha>..<new sha>`. Confirm each is fixed and nothing regressed.
 
 **Do:**
