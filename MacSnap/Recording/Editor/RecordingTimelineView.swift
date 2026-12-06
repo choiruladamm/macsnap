@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Multi-track timeline displaying a time ruler, thumbnail strip with trim handles,
@@ -9,12 +10,18 @@ struct RecordingTimelineView: View {
     @State private var tracksWidth = 600.0
     @State private var trimStartDragOrigin: Double?
     @State private var trimEndDragOrigin: Double?
+    @State private var snapGuideTime: Double?
+    /// Snap targets captured when a trim drag begins (trim preview moves the playhead while dragging).
+    @State private var trimSnapTargets: [Double] = []
+    @State private var hoveredTrimHandle: Bool?
 
     private static let labelColumnWidth = 64.0
     private static let rulerHeight = 22.0
     private static let videoTrackHeight = 48.0
     private static let audioTrackHeight = 28.0
     private static let zoomTrackHeight = 34.0
+    /// Pointer distance within which drags snap to the playhead, trim, and segment edges.
+    static let snapThresholdPoints = 8.0
 
     private var totalDuration: Double {
         max(0.001, model.totalDuration)
@@ -61,6 +68,7 @@ struct RecordingTimelineView: View {
                         tracksWidth = width
                     }
 
+                    snapGuideOverlay
                     playheadOverlay
                 }
             }
@@ -176,53 +184,71 @@ struct RecordingTimelineView: View {
 
             // Active trim window frame
             RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(.yellow, lineWidth: 2)
-                .frame(width: max(12, trimEndX - trimStartX), height: Self.videoTrackHeight)
+                .strokeBorder(.yellow, lineWidth: 3)
+                .frame(width: max(24, trimEndX - trimStartX), height: Self.videoTrackHeight)
                 .offset(x: trimStartX)
                 .allowsHitTesting(false)
 
             // Leading trim handle
             trimHandle(isStart: true)
-                .offset(x: max(0, trimStartX - 6))
+                .offset(x: min(max(0, trimStartX), max(0, tracksWidth - 24)))
 
             // Trailing trim handle
             trimHandle(isStart: false)
-                .offset(x: min(max(0, tracksWidth - 12), trimEndX - 6))
+                .offset(x: min(max(12, trimEndX - 12), max(12, tracksWidth - 12)))
         }
         .frame(height: Self.videoTrackHeight)
     }
 
     private func trimHandle(isStart: Bool) -> some View {
-        RoundedRectangle(cornerRadius: 4)
-            .fill(.yellow)
-            .frame(width: 12, height: Self.videoTrackHeight)
-            .overlay {
-                Capsule()
-                    .fill(.black.opacity(0.55))
-                    .frame(width: 2.5, height: 18)
-            }
+        let isHovered = hoveredTrimHandle == isStart
+        let isActive = model.isTrimSelected || (isStart ? trimStartDragOrigin != nil : trimEndDragOrigin != nil)
+        return UnevenRoundedRectangle(
+            topLeadingRadius: isStart ? 6 : 0,
+            bottomLeadingRadius: isStart ? 6 : 0,
+            bottomTrailingRadius: isStart ? 0 : 6,
+            topTrailingRadius: isStart ? 0 : 6
+        )
+        .fill(isHovered || isActive ? Color.yellow.mix(with: .orange, by: 0.25) : Color.yellow)
+        .frame(width: 12, height: Self.videoTrackHeight)
+        .overlay {
+            Image(systemName: isStart ? "chevron.compact.left" : "chevron.compact.right")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.black.opacity(0.7))
+                .accessibilityHidden(true)
+        }
+        .onHover { inside in
+            hoveredTrimHandle = inside ? isStart : (hoveredTrimHandle == isStart ? nil : hoveredTrimHandle)
+        }
+        .pointerStyle(.frameResize(position: isStart ? .leading : .trailing))
+        .help(isStart ? "Trim start · I sets in at playhead" : "Trim end · O sets out at playhead")
             .contentShape(.rect)
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
                         guard tracksWidth > 1 else { return }
-                        if isStart {
-                            if trimStartDragOrigin == nil {
-                                model.beginInteractiveEdit()
+                        let delta = (Double(value.translation.width) / tracksWidth) * totalDuration
+                        if trimStartDragOrigin == nil && trimEndDragOrigin == nil {
+                            // Trim edges snap to the playhead and zoom segment edges, captured before the drag moves the playhead.
+                            trimSnapTargets = [model.currentTime] + model.project.segments.flatMap { [$0.startTime, $0.endTime] }
+                            model.selectTrim()
+                            model.beginInteractiveEdit()
+                            if isStart {
                                 trimStartDragOrigin = model.project.trimRange.startTime
-                            }
-                            let delta = (Double(value.translation.width) / tracksWidth) * totalDuration
-                            model.previewTrimStart((trimStartDragOrigin ?? 0.0) + delta)
-                        } else {
-                            if trimEndDragOrigin == nil {
-                                model.beginInteractiveEdit()
+                            } else {
                                 trimEndDragOrigin = model.project.trimRange.endTime
                             }
-                            let delta = (Double(value.translation.width) / tracksWidth) * totalDuration
-                            model.previewTrimEnd((trimEndDragOrigin ?? totalDuration) + delta)
+                        }
+                        if isStart {
+                            let raw = (trimStartDragOrigin ?? 0.0) + delta
+                            model.previewTrimStart(applySnap(raw, targets: trimSnapTargets))
+                        } else {
+                            let raw = (trimEndDragOrigin ?? totalDuration) + delta
+                            model.previewTrimEnd(applySnap(raw, targets: trimSnapTargets))
                         }
                     }
                     .onEnded { _ in
+                        snapGuideTime = nil
                         if isStart {
                             trimStartDragOrigin = nil
                             model.commitInteractiveEdit(actionName: "Trim Start", undoManager: undoManager)
@@ -232,6 +258,7 @@ struct RecordingTimelineView: View {
                         }
                     }
             )
+            .onTapGesture { model.selectTrim() }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(isStart ? "Trim start handle" : "Trim end handle")
             .accessibilityValue(
@@ -259,10 +286,14 @@ struct RecordingTimelineView: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(.quaternary.opacity(0.55))
 
-            if model.waveformSamples.isEmpty {
-                Text(model.hasAudioTrack ? "Loading audio…" : "No audio track")
+            if !model.hasAudioTrack {
+                Label("No audio", systemImage: "speaker.slash")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
+            } else if model.waveformSamples.isEmpty {
+                Text("Loading audio…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             } else {
                 Canvas { context, size in
                     let samples = model.waveformSamples
@@ -306,14 +337,14 @@ struct RecordingTimelineView: View {
                 .fill(.quaternary.opacity(0.55))
                 .contentShape(.rect)
                 .onTapGesture(coordinateSpace: .local) { location in
-                    model.selectSegment(nil)
+                    model.clearSelection()
                     seekToX(Double(location.x))
                 }
 
             if model.project.segments.isEmpty {
-                Text("No zoom segments — click “Add Zoom” to insert one at the playhead")
+                Text("No zoom segments yet — press Add Zoom or Auto-Detect")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .allowsHitTesting(false)
             } else {
@@ -335,15 +366,25 @@ struct RecordingTimelineView: View {
                             model.beginInteractiveEdit()
                         },
                         onMove: { newStart in
-                            model.previewMoveSegment(id: segment.id, toStartTime: newStart)
+                            let snapped = RecordingTimelineEditor.snapMove(
+                                start: newStart,
+                                length: segment.endTime - segment.startTime,
+                                to: segmentSnapTargets(excluding: segment.id),
+                                threshold: snapThresholdSeconds
+                            )
+                            updateSnapGuide(snapped.target)
+                            model.previewMoveSegment(id: segment.id, toStartTime: snapped.start)
                         },
                         onResizeStart: { newStart in
-                            model.previewResizeSegmentStart(id: segment.id, to: newStart)
+                            let snapped = applySnap(newStart, targets: segmentSnapTargets(excluding: segment.id))
+                            model.previewResizeSegmentStart(id: segment.id, to: snapped)
                         },
                         onResizeEnd: { newEnd in
-                            model.previewResizeSegmentEnd(id: segment.id, to: newEnd)
+                            let snapped = applySnap(newEnd, targets: segmentSnapTargets(excluding: segment.id))
+                            model.previewResizeSegmentEnd(id: segment.id, to: snapped)
                         },
                         onCommitDrag: { actionName in
+                            snapGuideTime = nil
                             model.commitInteractiveEdit(actionName: actionName, undoManager: undoManager)
                         },
                         onDelete: {
@@ -373,6 +414,50 @@ struct RecordingTimelineView: View {
         }
         .offset(x: playheadX - 5)
         .allowsHitTesting(false)
+    }
+
+    // MARK: - Snapping
+
+    private var snapThresholdSeconds: Double {
+        guard tracksWidth > 1 else { return 0 }
+        return Self.snapThresholdPoints / tracksWidth * totalDuration
+    }
+
+    private func segmentSnapTargets(excluding id: UUID) -> [Double] {
+        RecordingTimelineEditor.snapTargets(
+            in: model.project,
+            playhead: model.currentTime,
+            totalDuration: model.totalDuration,
+            excludingSegment: id
+        )
+    }
+
+    /// Returns `time` snapped to the nearest target within the threshold and updates the guide line.
+    private func applySnap(_ time: Double, targets: [Double]) -> Double {
+        let target = RecordingTimelineEditor.snap(time, to: targets, threshold: snapThresholdSeconds)
+        updateSnapGuide(target)
+        return target ?? time
+    }
+
+    /// Shows the snap guide and plays a light alignment haptic each time a new target engages.
+    private func updateSnapGuide(_ target: Double?) {
+        if let target, target != snapGuideTime {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        snapGuideTime = target
+    }
+
+    @ViewBuilder
+    private var snapGuideOverlay: some View {
+        if let snapGuideTime {
+            let totalHeight = Self.rulerHeight + Self.videoTrackHeight + Self.audioTrackHeight + Self.zoomTrackHeight + 18.0
+            Rectangle()
+                .fill(Color.orange)
+                .frame(width: 1, height: totalHeight)
+                .offset(x: (snapGuideTime / totalDuration) * tracksWidth)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
     // MARK: - Scrubbing

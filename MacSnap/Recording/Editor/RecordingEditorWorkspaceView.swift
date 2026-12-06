@@ -2,12 +2,13 @@ import CoreGraphics
 import SwiftUI
 
 /// Main Recording Editor workspace combining live preview, transport controls, multi-track timeline,
-/// toggleable style/segment inspector, keyboard shortcuts (Space, J/K/L, arrows, Delete, ⌘Z/⇧⌘Z), and export sheet.
+/// contextual inspector, keyboard shortcuts (see `RecordingEditorShortcutsView`), and export sheet.
 struct RecordingEditorWorkspaceView: View {
     @Bindable var model: RecordingEditorModel
     let previewSnapshotImage: CGImage?
 
     @State private var isInspectorVisible = true
+    @State private var isShortcutsPresented = false
     @FocusState private var isWorkspaceFocused: Bool
     @Environment(\.undoManager) private var undoManager
 
@@ -55,13 +56,27 @@ struct RecordingEditorWorkspaceView: View {
             handleShuttleKey(press)
         }
         .onKeyPress(.leftArrow, phases: [.down, .repeat]) { press in
-            let step = press.modifiers.contains(.shift) ? -1.0 : -0.1
-            model.step(bySeconds: step)
+            if press.modifiers.contains(.shift) {
+                model.step(bySeconds: -1.0)
+            } else {
+                model.step(byFrames: -1)
+            }
             return .handled
         }
         .onKeyPress(.rightArrow, phases: [.down, .repeat]) { press in
-            let step = press.modifiers.contains(.shift) ? 1.0 : 0.1
-            model.step(bySeconds: step)
+            if press.modifiers.contains(.shift) {
+                model.step(bySeconds: 1.0)
+            } else {
+                model.step(byFrames: 1)
+            }
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "iIoO"), phases: .down) { press in
+            handleTrimKey(press)
+        }
+        .onKeyPress(.escape, phases: .down) { _ in
+            guard model.selectedSegmentID != nil || model.isTrimSelected else { return .ignored }
+            model.clearSelection()
             return .handled
         }
         .onKeyPress(.delete, phases: .down) { _ in
@@ -75,7 +90,7 @@ struct RecordingEditorWorkspaceView: View {
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "zZ"), phases: .down) { press in
-            handleUndoRedoKey(press)
+            handleZKey(press)
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -93,13 +108,13 @@ struct RecordingEditorWorkspaceView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                Button(
-                    isInspectorVisible ? "Hide Inspector" : "Show Inspector",
-                    systemImage: "sidebar.trailing"
-                ) {
-                    isInspectorVisible.toggle()
+                Button("Keyboard Shortcuts", systemImage: "keyboard") {
+                    isShortcutsPresented.toggle()
                 }
-                .help("Toggle Inspector")
+                .help("Keyboard Shortcuts")
+                .popover(isPresented: $isShortcutsPresented, arrowEdge: .bottom) {
+                    RecordingEditorShortcutsView()
+                }
 
                 Button {
                     model.resetExportPhase()
@@ -109,7 +124,19 @@ struct RecordingEditorWorkspaceView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.isLoaded)
-                .help("Export MP4 or GIF")
+                .help("Export MP4 or GIF (⌘E)")
+                .keyboardShortcut("e", modifiers: .command)
+
+                Button(
+                    isInspectorVisible ? "Hide Inspector" : "Show Inspector",
+                    systemImage: "sidebar.trailing"
+                ) {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isInspectorVisible.toggle()
+                    }
+                }
+                .help(isInspectorVisible ? "Hide Inspector (⌥⌘I)" : "Show Inspector (⌥⌘I)")
+                .keyboardShortcut("i", modifiers: [.command, .option])
             }
         }
         .navigationTitle(model.recordingTitle)
@@ -209,8 +236,27 @@ struct RecordingEditorWorkspaceView: View {
         }
     }
 
-    private func handleUndoRedoKey(_ press: KeyPress) -> KeyPress.Result {
+    private func handleTrimKey(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers.subtracting(.capsLock).isEmpty else { return .ignored }
+        switch press.characters.lowercased() {
+        case "i":
+            model.setTrimInAtPlayhead(undoManager: undoManager)
+            return .handled
+        case "o":
+            model.setTrimOutAtPlayhead(undoManager: undoManager)
+            return .handled
+        default:
+            return .ignored
+        }
+    }
+
+    /// Z adds a zoom at the playhead; ⌘Z / ⇧⌘Z undo and redo.
+    private func handleZKey(_ press: KeyPress) -> KeyPress.Result {
         let modifiers = press.modifiers.subtracting(.capsLock)
+        if modifiers.isEmpty {
+            model.addSegmentAtPlayhead(undoManager: undoManager)
+            return .handled
+        }
         if modifiers == .command {
             model.performUndo(using: undoManager)
             return .handled

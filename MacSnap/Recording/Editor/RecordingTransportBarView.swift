@@ -14,7 +14,7 @@ struct RecordingTransportBarView: View {
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
-                .help("Jump back 1 second")
+                .help("Back 1 second (⇧←) · ← steps one frame")
 
                 Button(
                     model.isPlaying ? "Pause" : "Play",
@@ -31,7 +31,7 @@ struct RecordingTransportBarView: View {
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
-                .help("Jump forward 1 second")
+                .help("Forward 1 second (⇧→) · → steps one frame")
             }
 
             if abs(model.playbackRate) > 0.01 && abs(model.playbackRate - 1.0) > 0.01 {
@@ -82,7 +82,7 @@ struct RecordingTransportBarView: View {
             }
             .controlSize(.small)
             .disabled(!model.isLoaded || model.totalDuration < RecordingTimelineEditor.minSegmentDuration)
-            .help("Add a zoom segment at the playhead")
+            .help("Add a zoom segment at the playhead (Z)")
 
             if model.eventLog != nil {
                 Button {
