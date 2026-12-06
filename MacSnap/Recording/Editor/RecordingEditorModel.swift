@@ -16,6 +16,8 @@ final class RecordingEditorModel {
     static let autoDetectUndoActionName = "Auto-Detect Zoom Segments"
 
     private static let autoSaveDebounceDuration: Duration = .milliseconds(350)
+    /// Minimum interval between live composition rebuilds during interactive drags (~60 Hz display frame).
+    private static let liveCompositionFrameInterval: Duration = .nanoseconds(16_666_667)
     private static let shuttleRates: [Float] = [1.0, 2.0, 4.0]
 
     private(set) var masterVideoURL: URL
@@ -24,22 +26,48 @@ final class RecordingEditorModel {
 
     let player = AVPlayer()
 
-    private(set) var eventLog: RecordingEventLog?
+    private(set) var eventLog: RecordingEventLog? {
+        didSet {
+            eventLogRevision &+= 1
+            invalidateRenderPlanCaches()
+        }
+    }
     private(set) var eventLogErrorMessage: String?
     private(set) var isEventLogMissing = false
     private(set) var projectFileErrorMessage: String?
     private(set) var isSavingDisabled = false
     private(set) var wasMasterTrashed = false
-    private(set) var totalDuration = 0.0
-    private(set) var sourceSize = CGSize(width: 1920, height: 1080)
+    private(set) var totalDuration = 0.0 {
+        didSet {
+            refreshPlayheadDerivedState()
+            refreshAddZoomState()
+        }
+    }
+    private(set) var sourceSize = CGSize(width: 1920, height: 1080) {
+        didSet {
+            refreshPreviewOutputSize()
+        }
+    }
     private(set) var frameRate = 60.0
-    private(set) var hasAudioTrack = false
-    private(set) var isLoaded = false
+    private(set) var hasAudioTrack = false {
+        didSet {
+            refreshWaveformStatus()
+        }
+    }
+    private(set) var isLoaded = false {
+        didSet {
+            refreshAddZoomState()
+        }
+    }
     private(set) var loadErrorMessage: String?
     private(set) var saveErrorMessage: String?
     var isSaveErrorPresented = false
 
-    private(set) var project: RecordingEditProject
+    private(set) var project: RecordingEditProject {
+        didSet {
+            refreshProjectDerivedState()
+        }
+    }
     var selectedSegmentID: UUID? {
         didSet {
             if selectedSegmentID != nil { isTrimSelected = false }
@@ -48,15 +76,44 @@ final class RecordingEditorModel {
     /// True while a trim handle is the inspector's selection (cleared by selecting a segment).
     private(set) var isTrimSelected = false
 
-    private(set) var currentTime = 0.0
+    private(set) var currentTime = 0.0 {
+        didSet {
+            refreshPlayheadDerivedState()
+        }
+    }
     private(set) var isPlaying = false
     private(set) var playbackRate: Float = 0.0
 
-    private(set) var thumbnails: [CGImage] = []
-    private(set) var waveformSamples: [Float] = []
-    private(set) var isLoadingMedia = false
+    /// Stored playhead-derived flags so views do not subscribe to 30 Hz `currentTime` updates.
+    private(set) var isPlayheadOutsideTrim = false
+    private(set) var hasActiveSegmentAtPlayhead = false
 
-    private(set) var renderPlan: RecordingRenderPlan?
+    /// Stored low-frequency projections of `project` so unrelated views skip re-evaluation during segment drags.
+    private(set) var trimRange: RecordingTrimRange = .full(duration: 0.0)
+    private(set) var autoZoomEnabled = true
+    private(set) var frameStyle: RecordingFrameStyle = .none
+    private(set) var canAddZoomSegment = false
+    private(set) var addZoomHelpText = "Add a zoom segment at the playhead (Z)"
+    private(set) var previewOutputSize = CGSize(width: 1920, height: 1080)
+
+    private(set) var thumbnails: [CGImage] = []
+    private(set) var waveformSamples: [Float] = [] {
+        didSet {
+            refreshWaveformStatus()
+        }
+    }
+    private(set) var isLoadingMedia = false {
+        didSet {
+            refreshWaveformStatus()
+        }
+    }
+    private(set) var waveformStatus: RecordingWaveformStatus = .noAudio
+
+    private(set) var renderPlan: RecordingRenderPlan? {
+        didSet {
+            refreshPreviewOutputSize()
+        }
+    }
     private(set) var canUndo = false
     private(set) var canRedo = false
     private(set) var hasUnsavedChanges = false
@@ -73,6 +130,26 @@ final class RecordingEditorModel {
     @ObservationIgnored private var mediaTask: Task<Void, Never>?
     @ObservationIgnored private var autoSaveTask: Task<Void, Never>?
     @ObservationIgnored private var seekRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var liveCompositionCoalesceTask: Task<Void, Never>?
+    @ObservationIgnored private var hasPendingLiveCompositionUpdate = false
+    @ObservationIgnored private var lastLiveCompositionUpdateInstant: ContinuousClock.Instant?
+    @ObservationIgnored private var eventLogRevision: UInt64 = 0
+    @ObservationIgnored private var cachedShortcutTimeline: (revision: UInt64, timeline: ShortcutOverlayTimeline)?
+    @ObservationIgnored private var cachedCursorTimeline: (
+        revision: UInt64,
+        duration: Double,
+        sourceSize: CGSize,
+        style: RecordingCursorStyle,
+        timeline: CursorTimeline
+    )?
+    @ObservationIgnored private var cachedCameraTimeline: (
+        revision: UInt64,
+        duration: Double,
+        sourceSize: CGSize,
+        autoZoomEnabled: Bool,
+        segments: [ZoomSegment],
+        timeline: ZoomCameraTimeline
+    )?
     @ObservationIgnored private var exportTask: Task<Void, Never>?
     @ObservationIgnored private var exportGeneration: UInt64 = 0
     @ObservationIgnored private var interactiveStartProject: RecordingEditProject?
@@ -105,6 +182,8 @@ final class RecordingEditorModel {
             eventLog: nil,
             defaultConfig: defaultConfig
         )
+        refreshProjectDerivedState()
+        refreshWaveformStatus()
         player.actionAtItemEnd = .pause
         startObservingLibraryChanges()
     }
@@ -124,23 +203,15 @@ final class RecordingEditorModel {
     }
 
     var isTrimmed: Bool {
-        project.trimRange.isTrimmed(totalDuration: totalDuration)
+        trimRange.isTrimmed(totalDuration: totalDuration)
     }
 
     var trimmedDuration: Double {
-        project.trimRange.duration
-    }
-
-    var isPlayheadOutsideTrim: Bool {
-        isTrimmed && !project.trimRange.contains(currentTime, tolerance: 0.02)
-    }
-
-    var previewOutputSize: CGSize {
-        renderPlan?.outputSize ?? project.exportConfig().resolvedOutputSize(for: sourceSize)
+        trimRange.duration
     }
 
     var currentCameraRect: CameraRect {
-        guard project.autoZoomEnabled, let renderPlan else {
+        guard autoZoomEnabled, let renderPlan else {
             return .fullFrame
         }
         return renderPlan.cameraTimeline.cameraRect(at: currentTime)
@@ -234,20 +305,8 @@ final class RecordingEditorModel {
         interactiveStartProject != nil
     }
 
-    var canAddZoomSegment: Bool {
-        isLoaded && RecordingTimelineEditor.hasAvailableSegmentGap(in: project, totalDuration: totalDuration)
-    }
-
-    var addZoomHelpText: String {
-        if !isLoaded {
-            "Add a zoom segment at the playhead (Z)"
-        } else if totalDuration < RecordingTimelineEditor.minSegmentDuration {
-            "Recording is too short to add a zoom segment"
-        } else if !RecordingTimelineEditor.hasAvailableSegmentGap(in: project, totalDuration: totalDuration) {
-            "No room left on the timeline — shorten or delete a zoom segment first"
-        } else {
-            "Add a zoom segment at the playhead (Z)"
-        }
+    var isLiveCompositionCoalescePending: Bool {
+        liveCompositionCoalesceTask != nil || hasPendingLiveCompositionUpdate
     }
 
     var hasRecordedShortcuts: Bool {
@@ -340,6 +399,7 @@ final class RecordingEditorModel {
             )
             guard !Task.isCancelled, !isTornDown else { return }
 
+            storeRenderPlanCaches(from: plan)
             self.renderPlan = plan
             applyTrimPlaybackBounds(to: playerItem)
             player.replaceCurrentItem(with: playerItem)
@@ -366,15 +426,19 @@ final class RecordingEditorModel {
         eventLog: RecordingEventLog? = nil,
         project: RecordingEditProject? = nil,
         thumbnails: [CGImage] = [],
-        waveformSamples: [Float] = []
+        waveformSamples: [Float] = [],
+        hasAudioTrack: Bool? = nil,
+        isLoadingMedia: Bool = false
     ) {
+        cancelCoalescedLiveCompositionUpdate()
         self.eventLog = eventLog
         self.totalDuration = max(0.0, duration)
         self.assetDuration = CMTime(seconds: max(0.0, duration), preferredTimescale: 600)
         self.sourceSize = sourceSize
-        self.hasAudioTrack = !waveformSamples.isEmpty
+        self.hasAudioTrack = hasAudioTrack ?? !waveformSamples.isEmpty
         self.thumbnails = thumbnails
         self.waveformSamples = waveformSamples
+        self.isLoadingMedia = isLoadingMedia
         self.project = (project ?? RecordingEditProject.initial(
             duration: duration,
             eventLog: eventLog,
@@ -382,7 +446,7 @@ final class RecordingEditorModel {
         )).clamped(to: duration)
         self.selectedSegmentID = nil
         self.currentTime = self.project.trimRange.startTime
-        self.renderPlan = RecordingRenderPlan.make(
+        let plan = RecordingRenderPlan.make(
             eventLog: eventLog,
             overrideSegments: self.project.segments,
             sourceSize: sourceSize,
@@ -390,11 +454,14 @@ final class RecordingEditorModel {
             frameRate: frameRate,
             config: self.project.exportConfig(plannerConfig: effectivePlannerConfig)
         )
+        storeRenderPlanCaches(from: plan)
+        self.renderPlan = plan
         self.isLoaded = true
     }
 
     func tearDown(undoManager: UndoManager? = nil) {
         isTornDown = true
+        cancelCoalescedLiveCompositionUpdate()
         pause()
         interactiveStartProject = nil
         interactiveStartSelection = nil
@@ -439,15 +506,15 @@ final class RecordingEditorModel {
         if currentTime < project.trimRange.startTime - 0.02 || currentTime >= project.trimRange.endTime - 0.05 {
             seek(to: project.trimRange.startTime, exact: true)
         }
-        playbackRate = 1.0
-        isPlaying = true
+        if playbackRate != 1.0 { playbackRate = 1.0 }
+        if !isPlaying { isPlaying = true }
         player.playImmediately(atRate: 1.0)
     }
 
     func pause() {
         player.pause()
-        playbackRate = 0.0
-        isPlaying = false
+        if playbackRate != 0.0 { playbackRate = 0.0 }
+        if isPlaying { isPlaying = false }
     }
 
     /// J key: step into or accelerate reverse playback (`-1× → -2× → -4×`).
@@ -500,7 +567,9 @@ final class RecordingEditorModel {
 
     func seek(to seconds: Double, exact: Bool = false) {
         let clamped = min(max(seconds.isFinite ? seconds : 0.0, 0.0), totalDuration)
-        currentTime = clamped
+        if currentTime != clamped {
+            currentTime = clamped
+        }
         guard player.currentItem != nil else { return }
 
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
@@ -589,7 +658,15 @@ final class RecordingEditorModel {
         interactiveStartProject = nil
         interactiveStartSelection = nil
 
-        guard project != previousProject else { return }
+        let hadPendingUpdate = hasPendingLiveCompositionUpdate
+        cancelCoalescedLiveCompositionUpdate()
+
+        guard project != previousProject else {
+            if hadPendingUpdate {
+                applyLiveCompositionUpdate(fullRebuild: true)
+            }
+            return
+        }
         finishMutation(
             previousProject: previousProject,
             previousSelection: previousSelection,
@@ -607,7 +684,7 @@ final class RecordingEditorModel {
         )
         guard updated != project else { return }
         project = updated
-        applyLiveCompositionUpdate()
+        scheduleCoalescedLiveCompositionUpdate()
     }
 
     func previewResizeSegmentStart(id: UUID, to startTime: Double) {
@@ -619,7 +696,7 @@ final class RecordingEditorModel {
         )
         guard updated != project else { return }
         project = updated
-        applyLiveCompositionUpdate()
+        scheduleCoalescedLiveCompositionUpdate()
     }
 
     func previewResizeSegmentEnd(id: UUID, to endTime: Double) {
@@ -631,7 +708,7 @@ final class RecordingEditorModel {
         )
         guard updated != project else { return }
         project = updated
-        applyLiveCompositionUpdate()
+        scheduleCoalescedLiveCompositionUpdate()
     }
 
     func setSegmentZoomLevel(_ zoomLevel: Double, for id: UUID, undoManager: UndoManager?, isInteractive: Bool = false) {
@@ -639,7 +716,7 @@ final class RecordingEditorModel {
         guard updated != project else { return }
         if isInteractive {
             project = updated
-            applyLiveCompositionUpdate()
+            scheduleCoalescedLiveCompositionUpdate()
         } else {
             applyDiscreteEdit(actionName: "Change Zoom Level", undoManager: undoManager) { _ in updated }
         }
@@ -823,7 +900,7 @@ final class RecordingEditorModel {
         let clamped = min(max(paddingFraction.isFinite ? paddingFraction : project.frameStyle.paddingFraction, 0.0), 0.20)
         guard abs(clamped - project.frameStyle.paddingFraction) > 1e-9 else { return }
         project.frameStyle.paddingFraction = clamped
-        applyLiveCompositionUpdate()
+        scheduleCoalescedLiveCompositionUpdate()
     }
 
     func setFramePadding(_ paddingFraction: Double, undoManager: UndoManager?) {
@@ -840,7 +917,7 @@ final class RecordingEditorModel {
         let clamped = min(max(radius.isFinite ? radius : project.frameStyle.cornerRadius, 0.0), 36.0)
         guard abs(clamped - project.frameStyle.cornerRadius) > 1e-9 else { return }
         project.frameStyle.cornerRadius = clamped
-        applyLiveCompositionUpdate()
+        scheduleCoalescedLiveCompositionUpdate()
     }
 
     func setFrameCornerRadius(_ radius: Double, undoManager: UndoManager?) {
@@ -857,7 +934,7 @@ final class RecordingEditorModel {
         let clamped = min(max(radius.isFinite ? radius : project.frameStyle.shadowRadius, 0.0), 40.0)
         guard abs(clamped - project.frameStyle.shadowRadius) > 1e-9 else { return }
         project.frameStyle.shadowRadius = clamped
-        applyLiveCompositionUpdate()
+        scheduleCoalescedLiveCompositionUpdate()
     }
 
     func setFrameShadowRadius(_ radius: Double, undoManager: UndoManager?) {
@@ -1175,7 +1252,7 @@ final class RecordingEditorModel {
                 undoManager: undoManager
             )
         }
-        applyLiveCompositionUpdate()
+        applyLiveCompositionUpdate(fullRebuild: true)
         applyTrimPlaybackBounds(to: player.currentItem)
         hasUnsavedChanges = true
         scheduleAutoSave()
@@ -1210,7 +1287,7 @@ final class RecordingEditorModel {
                     actionName: actionName,
                     undoManager: undoManager
                 )
-                target.applyLiveCompositionUpdate()
+                target.applyLiveCompositionUpdate(fullRebuild: true)
                 target.applyTrimPlaybackBounds(to: target.player.currentItem)
                 target.hasUnsavedChanges = true
                 target.scheduleAutoSave()
@@ -1223,15 +1300,112 @@ final class RecordingEditorModel {
         }
     }
 
-    private func applyLiveCompositionUpdate() {
+    /// Coalesces rapid interactive drag/slider edits to at most one live composition rebuild per display frame.
+    /// The sleep runs off the main actor; once the drag commits or tears down, no task remains active.
+    private func scheduleCoalescedLiveCompositionUpdate() {
+        guard !isTornDown else { return }
+        hasPendingLiveCompositionUpdate = true
+        guard liveCompositionCoalesceTask == nil else { return }
+
+        let now = ContinuousClock.now
+        let delay: Duration
+        if let last = lastLiveCompositionUpdateInstant {
+            let elapsed = last.duration(to: now)
+            delay = elapsed < Self.liveCompositionFrameInterval
+                ? Self.liveCompositionFrameInterval - elapsed
+                : .zero
+        } else {
+            delay = .zero
+        }
+
+        liveCompositionCoalesceTask = Task { @concurrent [weak self] in
+            if delay > .zero {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, !self.isTornDown, !Task.isCancelled else { return }
+                self.liveCompositionCoalesceTask = nil
+                guard self.hasPendingLiveCompositionUpdate else { return }
+                self.hasPendingLiveCompositionUpdate = false
+                self.applyLiveCompositionUpdate(fullRebuild: false)
+            }
+        }
+    }
+
+    private func cancelCoalescedLiveCompositionUpdate() {
+        liveCompositionCoalesceTask?.cancel()
+        liveCompositionCoalesceTask = nil
+        hasPendingLiveCompositionUpdate = false
+    }
+
+    private func applyLiveCompositionUpdate(fullRebuild: Bool = true) {
+        #if MACSNAP_RENDER_METRICS
+        let start = ContinuousClock.now
+        defer {
+            let elapsed = start.duration(to: .now)
+            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            RecordingEditorRenderMetrics.recordLiveCompositionUpdate(seconds: seconds)
+        }
+        #endif
+        cancelCoalescedLiveCompositionUpdate()
+        lastLiveCompositionUpdateInstant = .now
+
+        let config = project.exportConfig(plannerConfig: effectivePlannerConfig)
+        let safeDuration = max(totalDuration, eventLog?.video.duration ?? 0.0)
+
+        let shortcutCache: ShortcutOverlayTimeline?
+        let cursorCache: CursorTimeline?
+        let cameraCache: ZoomCameraTimeline?
+        if fullRebuild {
+            shortcutCache = nil
+            cursorCache = nil
+            cameraCache = nil
+        } else {
+            if let cached = cachedShortcutTimeline, cached.revision == eventLogRevision {
+                shortcutCache = cached.timeline
+            } else {
+                shortcutCache = nil
+            }
+            if let cached = cachedCursorTimeline,
+               cached.revision == eventLogRevision,
+               cached.duration == safeDuration,
+               cached.sourceSize == sourceSize,
+               cached.style == config.cursorStyle {
+                cursorCache = cached.timeline
+            } else {
+                cursorCache = nil
+            }
+            if let cached = cachedCameraTimeline,
+               cached.revision == eventLogRevision,
+               cached.duration == safeDuration,
+               cached.sourceSize == sourceSize,
+               cached.autoZoomEnabled == config.autoZoomEnabled,
+               cached.segments == project.segments {
+                cameraCache = cached.timeline
+            } else {
+                cameraCache = nil
+            }
+        }
+
         let plan = RecordingRenderPlan.make(
             eventLog: eventLog,
             overrideSegments: project.segments,
             sourceSize: sourceSize,
             duration: totalDuration,
             frameRate: frameRate,
-            config: project.exportConfig(plannerConfig: effectivePlannerConfig)
+            config: config,
+            cachedCameraTimeline: cameraCache,
+            cachedCursorTimeline: cursorCache,
+            cachedShortcutTimeline: shortcutCache
         )
+        storeRenderPlanCaches(from: plan)
         self.renderPlan = plan
 
         guard let playerItem = player.currentItem, let videoTrackID else { return }
@@ -1244,6 +1418,99 @@ final class RecordingEditorModel {
 
         if !isPlaying {
             refreshPausedFrame()
+        }
+    }
+
+    private func storeRenderPlanCaches(from plan: RecordingRenderPlan) {
+        cachedShortcutTimeline = (revision: eventLogRevision, timeline: plan.shortcutTimeline)
+        cachedCursorTimeline = (
+            revision: eventLogRevision,
+            duration: plan.duration,
+            sourceSize: plan.sourceSize,
+            style: plan.cursorStyle,
+            timeline: plan.cursorTimeline
+        )
+        cachedCameraTimeline = (
+            revision: eventLogRevision,
+            duration: plan.duration,
+            sourceSize: plan.sourceSize,
+            autoZoomEnabled: plan.autoZoomEnabled,
+            segments: plan.segments,
+            timeline: plan.cameraTimeline
+        )
+    }
+
+    private func invalidateRenderPlanCaches() {
+        cachedShortcutTimeline = nil
+        cachedCursorTimeline = nil
+        cachedCameraTimeline = nil
+    }
+
+    private func refreshPlayheadDerivedState() {
+        let outsideTrim = isTrimmed && !project.trimRange.contains(currentTime, tolerance: 0.02)
+        if isPlayheadOutsideTrim != outsideTrim {
+            isPlayheadOutsideTrim = outsideTrim
+        }
+        let hasActiveSegment = RecordingTimelineEditor.activeSegment(at: currentTime, in: project) != nil
+        if hasActiveSegmentAtPlayhead != hasActiveSegment {
+            hasActiveSegmentAtPlayhead = hasActiveSegment
+        }
+    }
+
+    private func refreshProjectDerivedState() {
+        if trimRange != project.trimRange {
+            trimRange = project.trimRange
+        }
+        if autoZoomEnabled != project.autoZoomEnabled {
+            autoZoomEnabled = project.autoZoomEnabled
+        }
+        if frameStyle != project.frameStyle {
+            frameStyle = project.frameStyle
+        }
+        refreshPlayheadDerivedState()
+        refreshAddZoomState()
+        refreshPreviewOutputSize()
+    }
+
+    private func refreshAddZoomState() {
+        let hasGap = RecordingTimelineEditor.hasAvailableSegmentGap(in: project, totalDuration: totalDuration)
+        let nextCanAdd = isLoaded && hasGap
+        if canAddZoomSegment != nextCanAdd {
+            canAddZoomSegment = nextCanAdd
+        }
+        let nextHelpText: String = if !isLoaded {
+            "Add a zoom segment at the playhead (Z)"
+        } else if totalDuration < RecordingTimelineEditor.minSegmentDuration {
+            "Recording is too short to add a zoom segment"
+        } else if !hasGap {
+            "No room left on the timeline — shorten or delete a zoom segment first"
+        } else {
+            "Add a zoom segment at the playhead (Z)"
+        }
+        if addZoomHelpText != nextHelpText {
+            addZoomHelpText = nextHelpText
+        }
+    }
+
+    private func refreshPreviewOutputSize() {
+        let nextSize = renderPlan?.outputSize ?? project.exportConfig().resolvedOutputSize(for: sourceSize)
+        if previewOutputSize != nextSize {
+            previewOutputSize = nextSize
+        }
+    }
+
+    private func refreshWaveformStatus() {
+        let nextStatus: RecordingWaveformStatus = if !hasAudioTrack {
+            .noAudio
+        } else if !waveformSamples.isEmpty {
+            .loaded
+        } else if isLoadingMedia {
+            .loading
+        } else {
+            .unavailable
+        }
+        if waveformStatus != nextStatus {
+            waveformStatus = nextStatus
         }
     }
 
@@ -1328,6 +1595,32 @@ final class RecordingEditorModel {
         libraryObserverTokens.removeAll()
     }
 
+    func handlePeriodicTimeUpdate(seconds: Double, rate: Float) {
+        let clamped = min(max(0.0, seconds), totalDuration)
+        if currentTime != clamped {
+            currentTime = clamped
+        }
+        if playbackRate != rate {
+            playbackRate = rate
+        }
+        let playing = abs(rate) > 0.001
+        if isPlaying != playing {
+            isPlaying = playing
+        }
+
+        if rate > 0, currentTime >= project.trimRange.endTime - 0.015 {
+            pause()
+            if currentTime != project.trimRange.endTime {
+                currentTime = project.trimRange.endTime
+            }
+        } else if rate < 0, currentTime <= project.trimRange.startTime + 0.015 {
+            pause()
+            if currentTime != project.trimRange.startTime {
+                currentTime = project.trimRange.startTime
+            }
+        }
+    }
+
     private func installPlayerObservers(for playerItem: AVPlayerItem) {
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
@@ -1339,18 +1632,7 @@ final class RecordingEditorModel {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let seconds = (time.isValid && time.seconds.isFinite) ? max(0.0, time.seconds) : 0.0
-                self.currentTime = min(seconds, self.totalDuration)
-                let rate = self.player.rate
-                self.playbackRate = rate
-                self.isPlaying = abs(rate) > 0.001
-
-                if rate > 0, self.currentTime >= self.project.trimRange.endTime - 0.015 {
-                    self.pause()
-                    self.currentTime = self.project.trimRange.endTime
-                } else if rate < 0, self.currentTime <= self.project.trimRange.startTime + 0.015 {
-                    self.pause()
-                    self.currentTime = self.project.trimRange.startTime
-                }
+                self.handlePeriodicTimeUpdate(seconds: seconds, rate: self.player.rate)
             }
         }
 

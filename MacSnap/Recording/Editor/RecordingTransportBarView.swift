@@ -14,15 +14,10 @@ struct RecordingTransportBarView: View {
         self.onFocusWorkspace = onFocusWorkspace
     }
 
-    private var displayedCurrentTimecode: String {
-        if model.isPlaying {
-            Self.formatTimecode(model.currentTime)
-        } else {
-            Self.formatFrameTimecode(model.currentTime, frameRate: model.frameRate)
-        }
-    }
-
     var body: some View {
+        #if MACSNAP_RENDER_METRICS
+        let _ = RecordingEditorRenderMetrics.transportBarBody += 1
+        #endif
         HStack(spacing: 10) {
             HStack(spacing: 4) {
                 Button {
@@ -69,25 +64,7 @@ struct RecordingTransportBarView: View {
                     .accessibilityLabel("Playback speed \(Int(model.playbackRate.rounded()))x")
             }
 
-            HStack(spacing: 4) {
-                // Reserve the wider paused width so "/ total" doesn't shift on play/pause.
-                ZStack(alignment: .trailing) {
-                    Text(verbatim: "00:00 f00").hidden()
-                    Text(displayedCurrentTimecode)
-                        .foregroundStyle(.primary)
-                }
-                Text("/")
-                    .foregroundStyle(.tertiary)
-                Text(Self.formatTimecode(model.totalDuration))
-                    .foregroundStyle(.secondary)
-            }
-            .font(.callout)
-            .monospacedDigit()
-            .lineLimit(1)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(
-                "Playhead \(displayedCurrentTimecode) of \(Self.formatTimecode(model.totalDuration))"
-            )
+            RecordingTransportTimecodeView(model: model)
 
             Spacer(minLength: 4)
 

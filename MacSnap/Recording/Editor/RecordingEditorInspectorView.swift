@@ -28,6 +28,9 @@ struct RecordingEditorInspectorView: View {
     )
 
     var body: some View {
+        #if MACSNAP_RENDER_METRICS
+        let _ = RecordingEditorRenderMetrics.inspectorBody += 1
+        #endif
         inspectorForm
             .frame(width: Self.width)
             .background(.background.secondary, ignoresSafeAreaEdges: [])

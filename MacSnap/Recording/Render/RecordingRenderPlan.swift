@@ -46,6 +46,8 @@ nonisolated struct RecordingRenderPlan: Sendable {
     /// Builds a render plan from an F8a event log and export configuration.
     ///
     /// Pass explicit `overrideSegments` (for F8c manual timeline edits) to bypass `ZoomPlanner`.
+    /// Callers doing interactive live preview edits may pass pre-baked sub-timelines whose inputs
+    /// have not changed to avoid redundant O(duration) re-baking on the main actor.
     static func make(
         eventLog: RecordingEventLog?,
         overrideSegments: [ZoomSegment]? = nil,
@@ -54,7 +56,10 @@ nonisolated struct RecordingRenderPlan: Sendable {
         sourceSize: CGSize,
         duration: Double,
         frameRate: Double,
-        config: RecordingExportConfig
+        config: RecordingExportConfig,
+        cachedCameraTimeline: ZoomCameraTimeline? = nil,
+        cachedCursorTimeline: CursorTimeline? = nil,
+        cachedShortcutTimeline: ShortcutOverlayTimeline? = nil
     ) -> RecordingRenderPlan {
         let safeDuration = max(duration, eventLog?.video.duration ?? 0.0)
         let safeFrameRate = resolveFrameRate(
@@ -77,13 +82,13 @@ nonisolated struct RecordingRenderPlan: Sendable {
         let cursorSamples = eventLog?.cursorSamples ?? []
         let events = eventLog?.events ?? []
 
-        let cameraTimeline = ZoomCameraTimeline(
+        let cameraTimeline = cachedCameraTimeline ?? ZoomCameraTimeline(
             duration: safeDuration,
             videoSize: sourceSize,
             segments: activeSegments,
             cursorSamples: cursorSamples
         )
-        let cursorTimeline = CursorTimeline(
+        let cursorTimeline = cachedCursorTimeline ?? CursorTimeline(
             duration: safeDuration,
             videoSize: sourceSize,
             cursorSamples: cursorSamples,
@@ -91,7 +96,7 @@ nonisolated struct RecordingRenderPlan: Sendable {
             style: config.cursorStyle
         )
 
-        let shortcutTimeline = ShortcutOverlayTimeline(events: eventLog?.shortcutEvents ?? [])
+        let shortcutTimeline = cachedShortcutTimeline ?? ShortcutOverlayTimeline(events: eventLog?.shortcutEvents ?? [])
 
         return RecordingRenderPlan(
             sourceSize: sourceSize,
