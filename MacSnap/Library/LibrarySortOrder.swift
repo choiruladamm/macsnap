@@ -33,13 +33,13 @@ nonisolated enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable 
     private func isOrderedBefore(_ lhs: CaptureItem, _ rhs: CaptureItem) -> Bool {
         switch self {
         case .dateNewest:
-            if lhs.modificationDate != rhs.modificationDate {
-                return lhs.modificationDate > rhs.modificationDate
+            if lhs.displayDate != rhs.displayDate {
+                return lhs.displayDate > rhs.displayDate
             }
             return lhs.fileName.localizedStandardCompare(rhs.fileName) == .orderedDescending
         case .dateOldest:
-            if lhs.modificationDate != rhs.modificationDate {
-                return lhs.modificationDate < rhs.modificationDate
+            if lhs.displayDate != rhs.displayDate {
+                return lhs.displayDate < rhs.displayDate
             }
             return lhs.fileName.localizedStandardCompare(rhs.fileName) == .orderedAscending
         case .name:
@@ -52,8 +52,8 @@ nonisolated enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable 
             if lhs.fileSize != rhs.fileSize {
                 return lhs.fileSize > rhs.fileSize
             }
-            if lhs.modificationDate != rhs.modificationDate {
-                return lhs.modificationDate > rhs.modificationDate
+            if lhs.displayDate != rhs.displayDate {
+                return lhs.displayDate > rhs.displayDate
             }
             return lhs.fileName.localizedStandardCompare(rhs.fileName) == .orderedAscending
         }

@@ -13,6 +13,7 @@ struct LibraryListView: View {
     let customTagNames: [String]
     let thumbnailCache: ThumbnailCache
     let onOpen: ([CaptureItem]) -> Void
+    let onOpenInDefaultApp: ([CaptureItem]) -> Void
     let onEditRecording: (CaptureItem) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
@@ -61,9 +62,11 @@ struct LibraryListView: View {
                 )
                 .tag(item.id)
                 .accessibilityAction(.default) { onOpen(targets) }
-                .accessibilityAction(named: "Open") { onOpen(targets) }
+                .accessibilityAction(named: item.canEditInRecordingEditor ? "Open in Default App" : "Open") {
+                    onOpenInDefaultApp(targets)
+                }
                 .accessibilityAction(named: "Edit Recording") {
-                    if item.isVideo { onEditRecording(item) }
+                    if item.canEditInRecordingEditor { onEditRecording(item) }
                 }
                 .accessibilityAction(named: "Copy") { onCopy(targets) }
                 .accessibilityAction(named: "Pin") { onPin(targets) }
@@ -77,7 +80,7 @@ struct LibraryListView: View {
                 LibraryItemContextMenu(
                     items: resolvedItems(for: selectedIDs),
                     customTagNames: customTagNames,
-                    onOpen: onOpen,
+                    onOpenInDefaultApp: onOpenInDefaultApp,
                     onEditRecording: onEditRecording,
                     onCopy: onCopy,
                     onPin: onPin,

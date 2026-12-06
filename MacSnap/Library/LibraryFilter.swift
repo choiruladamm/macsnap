@@ -79,9 +79,9 @@ nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
         case .all:
             true
         case .today:
-            calendar.isDateInToday(item.modificationDate)
+            calendar.isDateInToday(item.displayDate)
         case .thisWeek:
-            Self.isWithinPastWeek(item.modificationDate, now: now, calendar: calendar)
+            Self.isWithinPastWeek(item.displayDate, now: now, calendar: calendar)
         case .recordings:
             item.isVideo
         case .withText:

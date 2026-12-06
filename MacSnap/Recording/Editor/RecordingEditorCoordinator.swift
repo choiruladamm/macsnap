@@ -9,12 +9,24 @@ final class RecordingEditorCoordinator {
 
     private(set) var activeMasterVideoURL: URL?
     private(set) var openRequestID = UUID()
+    private(set) var isEditorOpen = false
+    private(set) var canReuseActiveSession = false
+    private(set) var isExporting = false
+    private(set) var pendingSwitchMasterVideoURL: URL?
 
     @ObservationIgnored private var windowOpener: (() -> Void)?
     @ObservationIgnored private var libraryObserverTokens: [any NSObjectProtocol] = []
 
-    private init() {
-        startObservingLibraryChanges()
+    init(observeLibraryNotifications: Bool = true) {
+        if observeLibraryNotifications {
+            startObservingLibraryChanges()
+        }
+    }
+
+    var pendingSwitchDisplayTitle: String? {
+        guard let url = pendingSwitchMasterVideoURL else { return nil }
+        return LibraryCaptureTitleFormatter.recordingTitle(forFileName: url.lastPathComponent)
+            ?? url.deletingPathExtension().lastPathComponent
     }
 
     private func startObservingLibraryChanges() {
@@ -27,11 +39,15 @@ final class RecordingEditorCoordinator {
             let oldURL = notification.userInfo?[LibraryFileOperations.oldURLUserInfoKey] as? URL
             let newURL = notification.userInfo?[LibraryFileOperations.newURLUserInfoKey] as? URL
             MainActor.assumeIsolated {
-                guard let self, let oldURL, let newURL,
-                      self.activeMasterVideoURL?.standardizedFileURL == oldURL.standardizedFileURL else {
-                    return
+                guard let self, let oldURL, let newURL else { return }
+                if let active = self.activeMasterVideoURL,
+                   RecordingEditorOpenDecision.isSameFile(active, oldURL) {
+                    self.activeMasterVideoURL = newURL
                 }
-                self.activeMasterVideoURL = newURL
+                if let pending = self.pendingSwitchMasterVideoURL,
+                   RecordingEditorOpenDecision.isSameFile(pending, oldURL) {
+                    self.pendingSwitchMasterVideoURL = newURL
+                }
             }
         }
         let trashToken = center.addObserver(
@@ -41,12 +57,15 @@ final class RecordingEditorCoordinator {
         ) { [weak self] notification in
             let trashedURLs = notification.userInfo?[LibraryFileOperations.trashedURLsUserInfoKey] as? [URL]
             MainActor.assumeIsolated {
-                guard let self, let trashedURLs,
-                      let active = self.activeMasterVideoURL?.standardizedFileURL else {
-                    return
-                }
-                if trashedURLs.contains(where: { $0.standardizedFileURL == active }) {
+                guard let self, let trashedURLs else { return }
+                if let active = self.activeMasterVideoURL,
+                   trashedURLs.contains(where: { RecordingEditorOpenDecision.isSameFile($0, active) }) {
                     self.activeMasterVideoURL = nil
+                    self.canReuseActiveSession = false
+                }
+                if let pending = self.pendingSwitchMasterVideoURL,
+                   trashedURLs.contains(where: { RecordingEditorOpenDecision.isSameFile($0, pending) }) {
+                    self.pendingSwitchMasterVideoURL = nil
                 }
             }
         }
@@ -57,10 +76,58 @@ final class RecordingEditorCoordinator {
         windowOpener = opener
     }
 
-    /// Stages `masterVideoURL` as the editor's active target before opening the SwiftUI window scene.
-    func prepare(masterVideoURL: URL) {
-        activeMasterVideoURL = masterVideoURL
+    func setEditorOpen(_ open: Bool) {
+        isEditorOpen = open
+        if !open {
+            canReuseActiveSession = false
+            isExporting = false
+            pendingSwitchMasterVideoURL = nil
+        }
+    }
+
+    func setCanReuseActiveSession(_ canReuse: Bool) {
+        canReuseActiveSession = canReuse
+    }
+
+    func setExporting(_ exporting: Bool) {
+        isExporting = exporting
+    }
+
+    func cancelPendingSwitch() {
+        pendingSwitchMasterVideoURL = nil
+    }
+
+    func confirmPendingSwitch() {
+        guard let nextURL = pendingSwitchMasterVideoURL else { return }
+        pendingSwitchMasterVideoURL = nil
+        isExporting = false
+        activeMasterVideoURL = nextURL
         openRequestID = UUID()
+    }
+
+    /// Stages `masterVideoURL` as the editor's active target before opening the SwiftUI window scene.
+    /// Re-opening the currently loaded recording preserves its playhead and selection; opening a different
+    /// recording while an export is running stages a confirmation prompt instead of cancelling immediately.
+    @discardableResult
+    func prepare(masterVideoURL: URL) -> RecordingEditorOpenDecision {
+        let decision = RecordingEditorOpenDecision.resolve(
+            requestedURL: masterVideoURL,
+            activeURL: activeMasterVideoURL,
+            isEditorOpen: isEditorOpen,
+            canReuseActiveSession: canReuseActiveSession,
+            isExporting: isExporting
+        )
+        switch decision {
+        case .focusExisting:
+            pendingSwitchMasterVideoURL = nil
+        case .confirmSwitchDuringExport:
+            pendingSwitchMasterVideoURL = masterVideoURL
+        case .loadRecording:
+            pendingSwitchMasterVideoURL = nil
+            activeMasterVideoURL = masterVideoURL
+            openRequestID = UUID()
+        }
+        return decision
     }
 
     /// Opens the Recording Editor window for `masterVideoURL` from AppKit or SwiftUI callers.

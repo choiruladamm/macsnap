@@ -11895,6 +11895,690 @@ func testWindowActivationPolicyAndMatching() {
     )
 }
 
+// MARK: - Issue #82: Library Open Routing, Honest Search, Consistent Titles, Editor Switching
+
+private func testLibraryEditorIssue82(screenshotDir: URL?) async throws {
+    print("Running testLibraryEditorIssue82...")
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+    let locale = Locale(identifier: "en_GB")
+
+    func makeDate(
+        year: Int,
+        month: Int,
+        day: Int,
+        hour: Int,
+        minute: Int,
+        second: Int,
+        in targetCalendar: Calendar = calendar
+    ) throws -> Date {
+        var components = DateComponents()
+        components.calendar = targetCalendar
+        components.timeZone = targetCalendar.timeZone
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        components.second = second
+        guard let date = targetCalendar.date(from: components) else {
+            throw NSError(domain: "Issue82Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid test date"])
+        }
+        return date
+    }
+
+    // 1. Open routing (video -> editor, image -> default app)
+    let recordingURL = URL(filePath: "/tmp/MacSnap Recording 2026-12-06 at 19.22.44.mp4")
+    let secondRecordingURL = URL(filePath: "/tmp/MacSnap Recording 2026-12-06 at 19.25.22.mp4")
+    let zoomedExportURL = URL(filePath: "/tmp/MacSnap Recording 2026-12-06 at 19.22.44 (zoomed).mp4")
+    let screenshotURL = URL(filePath: "/tmp/MacSnap 2026-12-06 at 19.30.00.png")
+    let secondScreenshotURL = URL(filePath: "/tmp/MacSnap 2026-12-06 at 19.31.00.png")
+
+    let recordingStartDate = try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 22, second: 44)
+    let recordingEndDate = try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 23, second: 16)
+    let exportMtime = try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 45, second: 10)
+
+    let recordingItem = CaptureItem(
+        url: recordingURL,
+        fileName: recordingURL.lastPathComponent,
+        modificationDate: recordingEndDate,
+        fileSize: 4_800_000,
+        pixelWidth: 1920,
+        pixelHeight: 1080,
+        isVideo: true,
+        duration: 32,
+        hasEventLog: true,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+    let secondRecordingItem = CaptureItem(
+        url: secondRecordingURL,
+        fileName: secondRecordingURL.lastPathComponent,
+        modificationDate: try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 25, second: 54),
+        fileSize: 3_200_000,
+        pixelWidth: 1920,
+        pixelHeight: 1080,
+        isVideo: true,
+        duration: 32,
+        hasEventLog: true,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+    let zoomedExportItem = CaptureItem(
+        url: zoomedExportURL,
+        fileName: zoomedExportURL.lastPathComponent,
+        modificationDate: exportMtime,
+        fileSize: 5_100_000,
+        pixelWidth: 1920,
+        pixelHeight: 1080,
+        isVideo: true,
+        duration: 28,
+        hasEventLog: false,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+    let screenshotItem = CaptureItem(
+        url: screenshotURL,
+        fileName: screenshotURL.lastPathComponent,
+        modificationDate: try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 30, second: 0),
+        fileSize: 420_000,
+        pixelWidth: 1440,
+        pixelHeight: 900,
+        isVideo: false,
+        ocrText: "Level 2 east side checklist",
+        hasOCRSidecar: true
+    )
+    let secondScreenshotItem = CaptureItem(
+        url: secondScreenshotURL,
+        fileName: secondScreenshotURL.lastPathComponent,
+        modificationDate: try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 31, second: 0),
+        fileSize: 380_000,
+        pixelWidth: 1440,
+        pixelHeight: 900,
+        isVideo: false,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+
+    let videoWithoutEventsURL = URL(filePath: "/tmp/Imported Clip.mp4")
+    let videoWithoutEventsItem = CaptureItem(
+        url: videoWithoutEventsURL,
+        fileName: videoWithoutEventsURL.lastPathComponent,
+        modificationDate: recordingEndDate,
+        fileSize: 2_100_000,
+        pixelWidth: 1920,
+        pixelHeight: 1080,
+        isVideo: true,
+        duration: 18,
+        hasEventLog: false,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+    let zoomedExportWithSidecar = CaptureItem(
+        url: zoomedExportURL,
+        fileName: zoomedExportURL.lastPathComponent,
+        modificationDate: exportMtime,
+        isVideo: true,
+        duration: 28,
+        hasEventLog: true,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+
+    check(recordingItem.canEditInRecordingEditor, "#82: master recording with events.json is editable")
+    check(!zoomedExportItem.canEditInRecordingEditor, "#82: zoomed export is not editable as a master")
+    check(!zoomedExportWithSidecar.canEditInRecordingEditor, "#82: zoomed export stays non-editable even if sidecar exists")
+    check(!videoWithoutEventsItem.canEditInRecordingEditor, "#82: video without events.json is not editable as a master")
+    check(!screenshotItem.canEditInRecordingEditor, "#82: screenshot is not editable in Recording Editor")
+
+    let singleVideoPlan = LibraryOpenPlan.resolve(for: [recordingItem])
+    check(singleVideoPlan.editorRecordingURL == recordingURL, "#82: single master recording routes to Recording Editor")
+    check(singleVideoPlan.defaultAppURLs.isEmpty, "#82: single master recording does not open in default app")
+
+    let zoomedExportPlan = LibraryOpenPlan.resolve(for: [zoomedExportItem])
+    check(zoomedExportPlan.editorRecordingURL == nil, "#82: zoomed export does not open in Recording Editor")
+    check(zoomedExportPlan.defaultAppURLs == [zoomedExportURL], "#82: zoomed export opens in default app")
+
+    let videoWithoutEventsPlan = LibraryOpenPlan.resolve(for: [videoWithoutEventsItem])
+    check(videoWithoutEventsPlan.editorRecordingURL == nil, "#82: video without events.json does not open in Recording Editor")
+    check(videoWithoutEventsPlan.defaultAppURLs == [videoWithoutEventsURL], "#82: video without events.json opens in default app")
+
+    let singleImagePlan = LibraryOpenPlan.resolve(for: [screenshotItem])
+    check(singleImagePlan.editorRecordingURL == nil, "#82: single image does not open Recording Editor")
+    check(singleImagePlan.defaultAppURLs == [screenshotURL], "#82: single image routes to default app")
+
+    let multiImagePlan = LibraryOpenPlan.resolve(for: [screenshotItem, secondScreenshotItem])
+    check(multiImagePlan.editorRecordingURL == nil, "#82: multiple images stay in default app")
+    check(multiImagePlan.defaultAppURLs == [screenshotURL, secondScreenshotURL], "#82: all selected images route to default app")
+
+    let mixedPlan = LibraryOpenPlan.resolve(for: [screenshotItem, recordingItem])
+    check(mixedPlan.editorRecordingURL == nil, "#82: mixed multi-selection routes to default app consistently")
+    check(mixedPlan.defaultAppURLs == [screenshotURL, recordingURL], "#82: mixed multi-selection opens all items in default app")
+
+    let multiVideoPlan = LibraryOpenPlan.resolve(for: [recordingItem, secondRecordingItem])
+    check(multiVideoPlan.editorRecordingURL == nil, "#82: multi-recording selection does not silently open one editor")
+    check(
+        multiVideoPlan.defaultAppURLs == [recordingURL, secondRecordingURL],
+        "#82: multi-recording selection opens all selected recordings in default app"
+    )
+
+    let emptyPlan = LibraryOpenPlan.resolve(for: [])
+    check(emptyPlan.editorRecordingURL == nil && emptyPlan.defaultAppURLs.isEmpty, "#82: empty selection opens nothing")
+
+    // 2. Recording & zoomed-export title derivation from filename start time (Gregorian parsing for all calendars)
+    let parsedRaw = ParsedRecordingFileName.parse(
+        fileName: "MacSnap Recording 2026-12-06 at 19.22.44.mp4",
+        calendar: calendar
+    )
+    check(parsedRaw?.startDate == recordingStartDate, "#82: parsed start time matches filename 19.22.44")
+    check(parsedRaw?.isZoomedExport == false, "#82: raw recording is not zoomed export")
+    check(parsedRaw?.collisionIndex == nil, "#82: raw recording has no collision index")
+
+    var buddhist = Calendar(identifier: .buddhist)
+    buddhist.timeZone = calendar.timeZone
+    var persian = Calendar(identifier: .persian)
+    persian.timeZone = calendar.timeZone
+
+    check(
+        ParsedRecordingFileName.parse(
+            fileName: "MacSnap Recording 2026-12-06 at 19.22.44.mp4",
+            calendar: buddhist
+        )?.startDate == recordingStartDate,
+        "#82: Buddhist calendar parses Gregorian filename timestamp identically"
+    )
+    check(
+        ParsedRecordingFileName.parse(
+            fileName: "MacSnap Recording 2026-12-06 at 19.22.44.mp4",
+            calendar: persian
+        )?.startDate == recordingStartDate,
+        "#82: Persian calendar parses Gregorian filename timestamp identically"
+    )
+    check(
+        ParsedRecordingFileName.parse(
+            fileName: "MacSnap Recording 2026-12-06 at 19.22.44 (zoomed).mp4",
+            calendar: buddhist
+        )?.startDate == recordingStartDate,
+        "#82: Buddhist calendar parses zoomed-export Gregorian timestamp identically"
+    )
+    check(
+        ParsedRecordingFileName.parse(
+            fileName: "MacSnap Recording 2026-12-06 at 19.22.44 (zoomed).mp4",
+            calendar: persian
+        )?.startDate == recordingStartDate,
+        "#82: Persian calendar parses zoomed-export Gregorian timestamp identically"
+    )
+    check(
+        RecordingFileNaming.autoGeneratedTimestamp(
+            from: "MacSnap Recording 2026-12-06 at 19.22.44",
+            calendar: buddhist
+        )?.date == recordingStartDate,
+        "#82: RecordingFileNaming.autoGeneratedTimestamp matches Gregorian date under Buddhist calendar"
+    )
+    check(
+        RecordingFileNaming.autoGeneratedTimestamp(
+            from: "MacSnap Recording 2026-12-06 at 19.22.44",
+            calendar: persian
+        )?.date == recordingStartDate,
+        "#82: RecordingFileNaming.autoGeneratedTimestamp matches Gregorian date under Persian calendar"
+    )
+
+    let parsedZoomed = ParsedRecordingFileName.parse(
+        fileName: "MacSnap Recording 2026-12-06 at 19.22.44 (zoomed).mp4",
+        calendar: calendar
+    )
+    check(parsedZoomed?.startDate == recordingStartDate, "#82: zoomed export parses start time from filename")
+    check(parsedZoomed?.isZoomedExport == true, "#82: zoomed export flag is true")
+    check(
+        RecordingFileNaming.isAutoGeneratedStem("MacSnap Recording 2026-12-06 at 19.22.44 (zoomed)"),
+        "#82: zoomed export stem is recognized as auto-generated"
+    )
+    check(
+        RecordingFileNaming.isZoomedExportStem("MacSnap Recording 2026-12-06 at 19.22.44 (zoomed)"),
+        "#82: auto-generated zoomed export stem recognized"
+    )
+    check(
+        RecordingFileNaming.isZoomedExportStem("Site Manager Walkthrough (zoomed) 2"),
+        "#82: custom zoomed export stem recognized"
+    )
+    check(
+        !RecordingFileNaming.isZoomedExportStem("MacSnap Recording 2026-12-06 at 19.22.44"),
+        "#82: raw recording stem is not zoomed export"
+    )
+
+    let rawTitle = recordingItem.displayTitle(locale: locale, calendar: calendar)
+    let zoomedTitle = zoomedExportItem.displayTitle(locale: locale, calendar: calendar)
+    check(rawTitle.hasPrefix("Recording · "), "#82: raw recording title uses 'Recording · ' style, got '\(rawTitle)'")
+    check(rawTitle.contains("19:22:44"), "#82: raw recording title uses start time 19:22:44, got '\(rawTitle)'")
+    check(!rawTitle.contains("19:23:16"), "#82: raw recording title does not use mtime 19:23:16, got '\(rawTitle)'")
+    check(zoomedTitle.hasPrefix("Zoomed · "), "#82: zoomed export uses consistent 'Zoomed · ' style, got '\(zoomedTitle)'")
+    check(zoomedTitle.contains("19:22:44"), "#82: zoomed export title uses filename start time, got '\(zoomedTitle)'")
+    check(!zoomedTitle.contains("MacSnap Recording"), "#82: zoomed export does not show raw filename stem, got '\(zoomedTitle)'")
+    check(
+        rawTitle.replacing("Recording · ", with: "") == zoomedTitle.replacing("Zoomed · ", with: ""),
+        "#82: recordings and zoomed exports share identical date/time formatting style"
+    )
+
+    let collisionTitle = LibraryCaptureTitleFormatter.recordingTitle(
+        forFileName: "MacSnap Recording 2026-12-06 at 19.22.44 2.mp4",
+        locale: locale,
+        calendar: calendar
+    )
+    check(collisionTitle == "\(rawTitle) (2)", "#82: collision suffix formatted cleanly, got '\(collisionTitle ?? "nil")'")
+
+    let zoomedCollisionTitle = LibraryCaptureTitleFormatter.recordingTitle(
+        forFileName: "MacSnap Recording 2026-12-06 at 19.22.44 (zoomed) 2.mp4",
+        locale: locale,
+        calendar: calendar
+    )
+    check(zoomedCollisionTitle == "\(zoomedTitle) (2)", "#82: zoomed collision suffix formatted cleanly, got '\(zoomedCollisionTitle ?? "nil")'")
+
+    let customRecording = CaptureItem(
+        url: URL(filePath: "/tmp/Site Manager Walkthrough.mp4"),
+        fileName: "Site Manager Walkthrough.mp4",
+        modificationDate: recordingEndDate,
+        isVideo: true,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+    check(customRecording.displayTitle(locale: locale, calendar: calendar) == "Site Manager Walkthrough", "#82: custom recording title preserved")
+
+    let customZoomed = CaptureItem(
+        url: URL(filePath: "/tmp/Site Manager Walkthrough (zoomed).mp4"),
+        fileName: "Site Manager Walkthrough (zoomed).mp4",
+        modificationDate: exportMtime,
+        isVideo: true,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+    check(customZoomed.displayTitle(locale: locale, calendar: calendar) == "Site Manager Walkthrough (zoomed)", "#82: custom zoomed export title preserved")
+
+    check(
+        ParsedRecordingFileName.parse(fileName: "MacSnap Recording 2026-02-31 at 19.22.44.mp4", calendar: calendar) == nil,
+        "#82: invalid calendar date returns nil"
+    )
+    check(screenshotItem.displayTitle(locale: locale, calendar: calendar) == "Level 2 east side checklist", "#82: screenshot OCR title unchanged")
+
+    // One canonical date per item across title, List Date column, day grouping, sorting, and Today/Week filters.
+    let localParsed = ParsedRecordingFileName.parse(fileName: recordingURL.lastPathComponent)
+    check(recordingItem.displayDate == localParsed?.startDate, "#82: raw recording displayDate derives from filename start time")
+    check(zoomedExportItem.displayDate == localParsed?.startDate, "#82: zoomed export displayDate matches filename start time consistently")
+
+    let localCal = Calendar.current
+    let dec6Noon = try makeDate(year: 2026, month: 12, day: 6, hour: 12, minute: 0, second: 0, in: localCal)
+    let midnightCrossingItem = CaptureItem(
+        url: URL(filePath: "/tmp/MacSnap Recording 2026-12-05 at 23.59.45.mp4"),
+        fileName: "MacSnap Recording 2026-12-05 at 23.59.45.mp4",
+        modificationDate: try makeDate(year: 2026, month: 12, day: 6, hour: 0, minute: 0, second: 15, in: localCal),
+        isVideo: true,
+        duration: 30,
+        hasEventLog: true,
+        ocrText: "",
+        hasOCRSidecar: false
+    )
+    let dec5Groups = CaptureDateGroup.group([midnightCrossingItem], now: dec6Noon, calendar: localCal)
+    check(
+        dec5Groups.count == 1 && dec5Groups[0].day == localCal.startOfDay(for: midnightCrossingItem.displayDate),
+        "#82: day grouping uses displayDate (Dec 5 start time, not Dec 6 mtime)"
+    )
+    check(
+        !LibraryFilter.today.matches(midnightCrossingItem, pinnedURLs: [], now: dec6Noon, calendar: localCal),
+        "#82: Today filter uses displayDate (Dec 5 start time is not Today on Dec 6)"
+    )
+    check(
+        LibraryFilter.thisWeek.matches(midnightCrossingItem, pinnedURLs: [], now: dec6Noon, calendar: localCal),
+        "#82: This Week filter uses displayDate"
+    )
+    let sortedByDate = LibrarySortOrder.dateNewest.sort([midnightCrossingItem, recordingItem])
+    check(sortedByDate.first?.id == recordingItem.id, "#82: date sort orders by displayDate")
+
+    // Editor window title uses the same shared Library formatter.
+    let editorAutoModel = RecordingEditorModel(masterVideoURL: recordingURL, persistsToDisk: false)
+    check(
+        editorAutoModel.recordingTitle == recordingItem.displayTitle,
+        "#82: RecordingEditorModel.recordingTitle matches Library title ('\(editorAutoModel.recordingTitle)' vs '\(recordingItem.displayTitle)')"
+    )
+    editorAutoModel.tearDown()
+
+    let editorCustomModel = RecordingEditorModel(
+        masterVideoURL: URL(filePath: "/tmp/Site Manager Walkthrough.mp4"),
+        persistsToDisk: false
+    )
+    check(
+        editorCustomModel.recordingTitle == "Site Manager Walkthrough",
+        "#82: RecordingEditorModel.recordingTitle preserves custom filename"
+    )
+    editorCustomModel.tearDown()
+
+    // 3. Editor open decision & coordinator session protection
+    let coordinator = RecordingEditorCoordinator(observeLibraryNotifications: false)
+
+    // Initial open when editor is closed -> loadRecording
+    let initialRequestID = coordinator.openRequestID
+    let decision1 = coordinator.prepare(masterVideoURL: recordingURL)
+    check(decision1 == .loadRecording, "#82: initial open loads recording")
+    check(coordinator.activeMasterVideoURL == recordingURL, "#82: initial open sets active URL")
+    check(coordinator.openRequestID != initialRequestID, "#82: initial open bumps openRequestID")
+
+    // Simulate editor mounted and loaded
+    coordinator.setEditorOpen(true)
+    coordinator.setCanReuseActiveSession(true)
+    let loadedRequestID = coordinator.openRequestID
+
+    // Re-opening the same recording focuses existing without regenerating openRequestID
+    let decision2 = coordinator.prepare(masterVideoURL: recordingURL)
+    check(decision2 == .focusExisting, "#82: re-opening same URL focuses existing session")
+    check(coordinator.openRequestID == loadedRequestID, "#82: re-opening same URL keeps openRequestID unchanged")
+    check(coordinator.pendingSwitchMasterVideoURL == nil, "#82: no pending switch on same URL")
+
+    // Unstandardized equivalent path also matches same recording
+    let unstandardizedSameURL = URL(filePath: "/tmp/subdir/../MacSnap Recording 2026-12-06 at 19.22.44.mp4")
+    let decision3 = coordinator.prepare(masterVideoURL: unstandardizedSameURL)
+    check(decision3 == .focusExisting, "#82: unstandardized same path focuses existing session")
+    check(coordinator.openRequestID == loadedRequestID, "#82: unstandardized same path keeps openRequestID unchanged")
+
+    // Opening a different recording while idle loads immediately
+    let decision4 = coordinator.prepare(masterVideoURL: secondRecordingURL)
+    check(decision4 == .loadRecording, "#82: different URL while idle loads immediately")
+    check(coordinator.activeMasterVideoURL == secondRecordingURL, "#82: active URL switches to second recording")
+    check(coordinator.openRequestID != loadedRequestID, "#82: switching while idle bumps openRequestID")
+
+    // Opening a different recording while exporting asks first
+    coordinator.setExporting(true)
+    let exportingRequestID = coordinator.openRequestID
+    let decision5 = coordinator.prepare(masterVideoURL: recordingURL)
+    check(decision5 == .confirmSwitchDuringExport, "#82: different URL while exporting requests confirmation")
+    check(coordinator.activeMasterVideoURL == secondRecordingURL, "#82: active URL preserved while awaiting confirmation")
+    check(coordinator.openRequestID == exportingRequestID, "#82: openRequestID unchanged while awaiting confirmation")
+    check(coordinator.pendingSwitchMasterVideoURL == recordingURL, "#82: pending switch URL recorded")
+    check(
+        coordinator.pendingSwitchDisplayTitle?.hasPrefix("Recording · ") == true,
+        "#82: pending switch display title uses readable recording title"
+    )
+
+    // Re-opening the currently exporting recording focuses existing and clears pending switch
+    let decision6 = coordinator.prepare(masterVideoURL: secondRecordingURL)
+    check(decision6 == .focusExisting, "#82: re-opening same URL while exporting focuses existing")
+    check(coordinator.pendingSwitchMasterVideoURL == nil, "#82: re-opening same URL clears stale pending switch")
+    check(coordinator.openRequestID == exportingRequestID, "#82: re-opening same URL while exporting keeps openRequestID")
+
+    // Trigger confirmation again, then cancel -> export continues undisturbed
+    _ = coordinator.prepare(masterVideoURL: recordingURL)
+    coordinator.cancelPendingSwitch()
+    check(coordinator.pendingSwitchMasterVideoURL == nil, "#82: cancelPendingSwitch clears pending URL")
+    check(coordinator.activeMasterVideoURL == secondRecordingURL, "#82: cancelPendingSwitch keeps current recording")
+    check(coordinator.openRequestID == exportingRequestID, "#82: cancelPendingSwitch keeps openRequestID")
+
+    // Trigger confirmation again, then confirm -> switches to requested recording
+    _ = coordinator.prepare(masterVideoURL: recordingURL)
+    coordinator.confirmPendingSwitch()
+    check(coordinator.pendingSwitchMasterVideoURL == nil, "#82: confirmPendingSwitch clears pending URL")
+    check(coordinator.activeMasterVideoURL == recordingURL, "#82: confirmPendingSwitch switches active URL")
+    check(coordinator.openRequestID != exportingRequestID, "#82: confirmPendingSwitch bumps openRequestID")
+    check(!coordinator.isExporting, "#82: confirmPendingSwitch clears exporting flag for next recording")
+
+    // Re-opening after load failure reloads instead of reusing broken session
+    let afterConfirmID = coordinator.openRequestID
+    coordinator.setCanReuseActiveSession(false)
+    let decision7 = coordinator.prepare(masterVideoURL: recordingURL)
+    check(decision7 == .loadRecording, "#82: failed session is reloaded rather than reused")
+    check(coordinator.openRequestID != afterConfirmID, "#82: reloading failed session bumps openRequestID")
+
+    // Closing the editor resets open/export state so re-opening the same URL loads fresh
+    coordinator.setCanReuseActiveSession(true)
+    coordinator.setExporting(true)
+    coordinator.setEditorOpen(false)
+    check(!coordinator.isEditorOpen && !coordinator.isExporting, "#82: closing editor clears open & exporting state")
+    let closedID = coordinator.openRequestID
+    let decision8 = coordinator.prepare(masterVideoURL: recordingURL)
+    check(decision8 == .loadRecording && coordinator.openRequestID != closedID, "#82: opening after window close reloads")
+
+    // 4. Optional offscreen light + dark screenshots for PR #82
+    guard let screenshotDir else { return }
+    let fm = FileManager.default
+    try fm.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue82-shots-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    func makeSampleImage(size: CGSize, topColor: NSColor, bottomColor: NSColor, badge: String) throws -> CGImage {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width),
+            pixelsHigh: Int(size.height),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            throw NSError(domain: "Issue82Test", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not allocate sample image"])
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let rect = CGRect(origin: .zero, size: size)
+        if let gradient = NSGradient(starting: bottomColor, ending: topColor) {
+            gradient.draw(in: rect, angle: 90)
+        }
+        let cardRect = rect.insetBy(dx: 36, dy: 28)
+        NSColor.windowBackgroundColor.withAlphaComponent(0.92).setFill()
+        NSBezierPath(roundedRect: cardRect, xRadius: 10, yRadius: 10).fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 18, weight: .semibold),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        (badge as NSString).draw(at: CGPoint(x: cardRect.minX + 18, y: cardRect.midY - 10), withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let image = rep.cgImage else {
+            throw NSError(domain: "Issue82Test", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not read sample CGImage"])
+        }
+        return image
+    }
+
+    let shotRawURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.22.44.mp4")
+    let shotZoomedURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.22.44 (zoomed).mp4")
+    let shotImageURL = tempDir.appending(path: "MacSnap 2026-12-06 at 19.30.00.png")
+
+    try writePNG(
+        try makeSampleImage(
+            size: CGSize(width: 480, height: 300),
+            topColor: NSColor(calibratedRed: 0.16, green: 0.36, blue: 0.62, alpha: 1),
+            bottomColor: NSColor(calibratedRed: 0.08, green: 0.18, blue: 0.34, alpha: 1),
+            badge: "Level 2 east side"
+        ),
+        to: shotImageURL
+    )
+    // Write small synthetic videos for realistic video thumbnails.
+    try await generateSyntheticMP4(
+        at: shotRawURL,
+        width: 640,
+        height: 400,
+        fps: 15,
+        frameCount: 15,
+        renderWorkspacePattern: true
+    )
+    try await generateSyntheticMP4(
+        at: shotZoomedURL,
+        width: 640,
+        height: 400,
+        fps: 15,
+        frameCount: 15,
+        renderWorkspacePattern: true
+    )
+
+    let localCalendar = Calendar.current
+    let shotItems = [
+        CaptureItem(
+            url: shotRawURL,
+            fileName: shotRawURL.lastPathComponent,
+            modificationDate: try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 23, second: 16, in: localCalendar),
+            fileSize: 4_820_000,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isVideo: true,
+            duration: 32,
+            hasEventLog: true,
+            ocrText: "",
+            hasOCRSidecar: false
+        ),
+        CaptureItem(
+            url: shotZoomedURL,
+            fileName: shotZoomedURL.lastPathComponent,
+            modificationDate: try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 45, second: 10, in: localCalendar),
+            fileSize: 5_140_000,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isVideo: true,
+            duration: 28,
+            hasEventLog: false,
+            ocrText: "",
+            hasOCRSidecar: false
+        ),
+        CaptureItem(
+            url: shotImageURL,
+            fileName: shotImageURL.lastPathComponent,
+            modificationDate: try makeDate(year: 2026, month: 12, day: 6, hour: 19, minute: 30, second: 0, in: localCalendar),
+            fileSize: 412_000,
+            pixelWidth: 1440,
+            pixelHeight: 900,
+            isVideo: false,
+            ocrText: "Level 2 east side",
+            hasOCRSidecar: true
+        ),
+    ]
+
+    let cache = ThumbnailCache()
+    for item in shotItems {
+        _ = await cache.image(for: item)
+    }
+
+    let appearances: [(suffix: String, appearance: NSAppearance.Name)] = [
+        ("light", .aqua),
+        ("dark", .darkAqua),
+    ]
+
+    for entry in appearances {
+        let gridView = VStack(alignment: .leading, spacing: 12) {
+            LibraryDateSectionHeader(title: "Today", count: shotItems.count)
+            HStack(alignment: .top, spacing: LibraryLayout.gridSpacing) {
+                ForEach(shotItems) { item in
+                    LibraryGridItem(
+                        item: item,
+                        isSelected: item.id == shotRawURL,
+                        isPinned: false,
+                        isRenaming: false,
+                        renameDraft: .constant(""),
+                        showsFileSize: false,
+                        actionTargets: [item],
+                        customTagNames: [],
+                        thumbnailCache: cache,
+                        onSelect: { _ in },
+                        onOpen: { _ in },
+                        onOpenInDefaultApp: { _ in },
+                        onEditRecording: { _ in },
+                        onCopy: { _ in },
+                        onPin: { _ in },
+                        onRename: { _ in },
+                        onCommitRename: {},
+                        onCancelRename: {},
+                        onToggleTag: { _, _ in },
+                        onAddCustomTag: { _ in },
+                        onReveal: { _ in },
+                        onTrash: { _ in }
+                    )
+                    .frame(width: 240)
+                }
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+
+        try renderOffscreenView(
+            gridView,
+            size: CGSize(width: 800, height: 280),
+            appearance: entry.appearance,
+            to: screenshotDir.appending(path: "grid-titles-\(entry.suffix).png")
+        )
+
+        // SwiftUI `List` wraps `NSTableView`, which defers row layout offscreen without a window;
+        // render the LibraryListView column header paired directly with `LibraryListRow` rows.
+        let listView = VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("Preview")
+                    .frame(width: 48, alignment: .leading)
+                Text("Title")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Kind")
+                    .frame(width: 100, alignment: .leading)
+                Text("Date")
+                    .frame(width: 128, alignment: .leading)
+                Text("Size")
+                    .frame(width: 92, alignment: .trailing)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            VStack(spacing: 0) {
+                ForEach(Array(shotItems.enumerated()), id: \.element.id) { index, item in
+                    LibraryListRow(
+                        item: item,
+                        isSelected: false,
+                        isPinned: false,
+                        isRenaming: false,
+                        renameDraft: .constant(""),
+                        showsFileSize: false,
+                        thumbnailCache: cache,
+                        onCommitRename: {},
+                        onCancelRename: {}
+                    )
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 4)
+                    .background(index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.035))
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+
+        try renderOffscreenView(
+            listView,
+            size: CGSize(width: 800, height: 196),
+            appearance: entry.appearance,
+            to: screenshotDir.appending(path: "list-titles-\(entry.suffix).png")
+        )
+
+        let emptySearchView = LibraryEmptyView(
+            hasAnyCaptures: true,
+            hasScreenPermission: true,
+            isSearching: true,
+            searchText: "Site visit",
+            selectedFilter: .all,
+            onCaptureArea: {},
+            onOpenScreenPermission: {},
+            onClearSearch: {}
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+
+        try renderOffscreenView(
+            emptySearchView,
+            size: CGSize(width: 640, height: 340),
+            appearance: entry.appearance,
+            to: screenshotDir.appending(path: "search-empty-\(entry.suffix).png")
+        )
+    }
+
+    print("  Saved #82 Library screenshots to \(screenshotDir.path(percentEncoded: false))")
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -11912,6 +12596,7 @@ struct RecordingCoreTestRunner {
         var toolbarMenuStateScreenshotDir: URL?
         var exportSheetScreenshotDir: URL?
         var postStopScreenshotDir: URL?
+        var libraryEditorScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -11935,6 +12620,9 @@ struct RecordingCoreTestRunner {
         }
         if let flagIndex = args.firstIndex(of: "--save-post-stop-screenshots"), flagIndex + 1 < args.count {
             postStopScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-library-editor-screenshots"), flagIndex + 1 < args.count {
+            libraryEditorScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -11990,6 +12678,7 @@ struct RecordingCoreTestRunner {
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
             testWindowActivationPolicyAndMatching()
+            try await testLibraryEditorIssue82(screenshotDir: libraryEditorScreenshotDir)
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
             }

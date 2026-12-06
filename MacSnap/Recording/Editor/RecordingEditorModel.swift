@@ -105,7 +105,8 @@ final class RecordingEditorModel {
     }
 
     var recordingTitle: String {
-        masterVideoURL.deletingPathExtension().lastPathComponent
+        let stem = masterVideoURL.deletingPathExtension().lastPathComponent
+        return LibraryCaptureTitleFormatter.recordingTitle(forStem: stem) ?? stem
     }
 
     var selectedSegment: ZoomSegment? {

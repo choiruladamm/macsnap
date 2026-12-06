@@ -45,6 +45,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaMemory.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingWindowPickerCycle.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameRate.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ParsedRecordingFileName.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFileNaming.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLog.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingShortcutModifiers.swift" \
@@ -166,6 +167,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Recording/MenuBarLabel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWindow.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorOpenDecision.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryWindow.swift" \
   "$ROOT_DIR/MacSnap/WindowActivation.swift" \
@@ -181,13 +183,21 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorInspectorView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorShortcutsView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSegmentedControl.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorSwitchAlertModifier.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSheetView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorDeleteContext.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorDeleteCommand.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWorkspaceView.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureKind.swift" \
   "$ROOT_DIR/MacSnap/Library/DetectedBarcode.swift" \
+  "$ROOT_DIR/MacSnap/Library/FinderTag.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryLayout.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryLayoutMode.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryCaptureTitleFormatter.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureItem.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryOpenPlan.swift" \
+  "$ROOT_DIR/MacSnap/Library/CaptureDateGroup.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibrarySortOrder.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryFilter.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryScanner.swift" \
   "$ROOT_DIR/MacSnap/Library/ThumbnailCache.swift" \
@@ -195,6 +205,14 @@ swiftc \
   "$ROOT_DIR/MacSnap/Library/TrashedCapture.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryFileOperations.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryHoverActionBar.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryTagDotsView.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryRenameField.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryItemContextMenu.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryDateSectionHeader.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryGridItem.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryListRow.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryListView.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryEmptyView.swift" \
   "$ROOT_DIR/MacSnap/Menu/MenuThumbnailRenderer.swift" \
   "$ROOT_DIR/MacSnap/Settings/SettingsLayout.swift" \
   "$ROOT_DIR/MacSnap/Settings/RecordingCursorAndEventsSettingsSection.swift" \

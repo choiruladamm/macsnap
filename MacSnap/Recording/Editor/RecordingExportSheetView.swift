@@ -6,6 +6,9 @@ struct RecordingExportSheetView: View {
     private static let optionControlWidth = 292.0
 
     @Bindable var model: RecordingEditorModel
+    var pendingSwitchTitle: String? = nil
+    var onConfirmPendingSwitch: () -> Void = {}
+    var onCancelPendingSwitch: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
 
@@ -81,6 +84,12 @@ struct RecordingExportSheetView: View {
                 refreshDestinationURL()
             }
         }
+        .recordingEditorSwitchAlert(
+            isActive: pendingSwitchTitle != nil,
+            nextRecordingTitle: pendingSwitchTitle,
+            onConfirmSwitch: onConfirmPendingSwitch,
+            onCancelSwitch: onCancelPendingSwitch
+        )
     }
 
     private var configurationContent: some View {

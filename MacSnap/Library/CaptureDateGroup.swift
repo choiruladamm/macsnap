@@ -20,7 +20,7 @@ nonisolated struct CaptureDateGroup: Identifiable, Equatable, Sendable {
         var currentItems: [CaptureItem] = []
 
         for item in items {
-            let day = calendar.startOfDay(for: item.modificationDate)
+            let day = calendar.startOfDay(for: item.displayDate)
             if day == currentDay {
                 currentItems.append(item)
             } else {

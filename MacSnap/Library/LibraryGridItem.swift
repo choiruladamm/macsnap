@@ -13,6 +13,7 @@ struct LibraryGridItem: View {
     let thumbnailCache: ThumbnailCache
     let onSelect: (NSEvent.ModifierFlags) -> Void
     let onOpen: ([CaptureItem]) -> Void
+    let onOpenInDefaultApp: ([CaptureItem]) -> Void
     let onEditRecording: (CaptureItem) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
@@ -142,7 +143,7 @@ struct LibraryGridItem: View {
             LibraryItemContextMenu(
                 items: actionTargets,
                 customTagNames: customTagNames,
-                onOpen: onOpen,
+                onOpenInDefaultApp: onOpenInDefaultApp,
                 onEditRecording: onEditRecording,
                 onCopy: onCopy,
                 onPin: onPin,
@@ -160,9 +161,11 @@ struct LibraryGridItem: View {
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default) { onOpen(actionTargets) }
-        .accessibilityAction(named: "Open") { onOpen(actionTargets) }
+        .accessibilityAction(named: item.canEditInRecordingEditor ? "Open in Default App" : "Open") {
+            onOpenInDefaultApp(actionTargets)
+        }
         .accessibilityAction(named: "Edit Recording") {
-            if item.isVideo { onEditRecording(item) }
+            if item.canEditInRecordingEditor { onEditRecording(item) }
         }
         .accessibilityAction(named: "Copy") { onCopy(actionTargets) }
         .accessibilityAction(named: "Pin") { onPin(actionTargets) }
