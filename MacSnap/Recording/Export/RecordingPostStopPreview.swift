@@ -1,14 +1,18 @@
 import AVFoundation
 import SwiftUI
 
-/// Card preview: first frame at rest, muted scrubbing as the pointer moves across it, a duration
-/// badge, and drag-out of the recording file (to Finder, Mail, Slack…).
+/// Card preview: fixed 16:9 stage with first frame at rest, muted scrubbing as the pointer moves
+/// across it, a duration badge, and drag-out of the recording file (to Finder, Mail, Slack…).
 struct RecordingPostStopPreview: View {
+    static let previewHeight = 196.0
+
     let model: RecordingPostStopModel
     /// Close button shows while the pointer is over the card (always with VoiceOver).
     let showsCloseButton: Bool
     var tracksPointer = true
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var player: AVPlayer?
     @State private var scrubFraction: Double?
 
@@ -25,6 +29,7 @@ struct RecordingPostStopPreview: View {
                 Image(systemName: "video")
                     .font(.title2)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
 
             if let player, scrubFraction != nil {
@@ -32,7 +37,8 @@ struct RecordingPostStopPreview: View {
                     .allowsHitTesting(false)
             }
         }
-        .aspectRatio(model.videoAspectRatio, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.previewHeight)
         .overlay(alignment: .bottomTrailing) {
             Text(model.formattedDuration)
                 .font(.caption.weight(.medium))
@@ -40,7 +46,7 @@ struct RecordingPostStopPreview: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(.black.opacity(0.6), in: .capsule)
+                .background(.black.opacity(contrast == .increased ? 0.85 : 0.6), in: .capsule)
                 .padding(6)
                 .accessibilityHidden(true)
         }
@@ -68,15 +74,23 @@ struct RecordingPostStopPreview: View {
             Button("Close", systemImage: "xmark", action: model.dismiss)
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(contrast == .increased ? .primary : .secondary)
                 .frame(width: 22, height: 22)
                 .background(.regularMaterial, in: .circle)
+                .overlay {
+                    Circle()
+                        .strokeBorder(
+                            contrast == .increased ? AnyShapeStyle(.primary.opacity(0.4)) : AnyShapeStyle(.separator),
+                            lineWidth: contrast == .increased ? 1 : 0.5
+                        )
+                }
                 .contentShape(.circle)
                 .padding(6)
                 .opacity(showsCloseButton ? 1 : 0)
-                .keyboardShortcut(model.phase.isExporting ? nil : .cancelAction)
-                .help("Close (Esc)")
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsCloseButton)
+                .keyboardShortcut(model.allowsCardCancelShortcut ? .cancelAction : nil)
+                .help(model.phase.isExporting ? "Close or hide export (Esc)" : "Close (Esc)")
         }
         .clipShape(.rect(cornerRadius: 10))
         .onDrag {

@@ -43,21 +43,17 @@ final class RecordingPostStopController {
         panel = nil
         if let existingModel = model {
             model = nil
-            if existingModel.phase.isExporting {
-                let modelID = existingModel.id
-                detachedModels[modelID] = existingModel
-                existingModel.detachForBackgroundCompletion { [weak self] in
-                    self?.detachedModels.removeValue(forKey: modelID)
-                }
-            } else {
-                existingModel.cancelNonExportTasks()
-            }
+            detachOrCleanup(existingModel)
         }
 
         weak var weakModel: RecordingPostStopModel?
         let onDismiss: () -> Void = { [weak self] in
             guard let self, let weakModel else { return }
             self.dismissPanelIfActive(weakModel)
+        }
+        let onDetachToBackground: () -> Void = { [weak self] in
+            guard let self, let weakModel else { return }
+            self.detachPanelToBackgroundIfActive(weakModel)
         }
 
         let postStopModel: RecordingPostStopModel
@@ -68,6 +64,7 @@ final class RecordingPostStopController {
                 defaultConfig: defaultConfig,
                 exportRunner: exportRunner,
                 notify: notify ?? { title, body in Notifier.post(title, body: body) },
+                onDetachToBackground: onDetachToBackground,
                 onDismiss: onDismiss
             )
         } else {
@@ -76,6 +73,7 @@ final class RecordingPostStopController {
                 eventLog: eventLog,
                 defaultConfig: defaultConfig,
                 notify: notify ?? { title, body in Notifier.post(title, body: body) },
+                onDetachToBackground: onDetachToBackground,
                 onDismiss: onDismiss
             )
         }
@@ -154,6 +152,26 @@ final class RecordingPostStopController {
         model = nil
     }
 
+    private func detachPanelToBackgroundIfActive(_ target: RecordingPostStopModel) {
+        guard model === target else { return }
+        panel?.orderOut(nil)
+        panel = nil
+        model = nil
+        detachOrCleanup(target)
+    }
+
+    private func detachOrCleanup(_ target: RecordingPostStopModel) {
+        if target.phase.isExporting {
+            let modelID = target.id
+            detachedModels[modelID] = target
+            target.detachForBackgroundCompletion { [weak self] in
+                self?.detachedModels.removeValue(forKey: modelID)
+            }
+        } else {
+            target.cancelNonExportTasks()
+        }
+    }
+
     private static func makePanel(for model: RecordingPostStopModel) -> RecordingPostStopPanel {
         let hostingView = NSHostingView(rootView: RecordingPostStopView(model: model))
         // The card's size follows its phase; the panel keeps its bottom-right corner (see `RecordingPostStopPanel`).
@@ -191,6 +209,13 @@ final class RecordingPostStopController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.bottomRightAnchor = CGPoint(x: Double(visibleFrame.maxX) - 20.0, y: Double(visibleFrame.minY) + 20.0)
         panel.anchorBounds = visibleFrame.insetBy(dx: 12, dy: 12)
+        panel.shouldInterceptEscape = { [weak model] in
+            guard let model else { return false }
+            return model.isShowingExportOptions || model.pendingAction != nil
+        }
+        panel.onEscape = { [weak model] in
+            model?.handleEscape()
+        }
         panel.contentView = hostingView
         panel.setFrame(panel.frame, display: false)
         return panel
