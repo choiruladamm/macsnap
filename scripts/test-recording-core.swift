@@ -7888,6 +7888,574 @@ private func testPausedSegmentSecondReviewIssue47() async throws {
     }
 }
 
+// MARK: - UI-5 Recording Start Tests (#48)
+
+private func testRecordingStartIssue48(screenshotDir: URL?) async throws {
+    print("Running testRecordingStartIssue48...")
+    let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+
+    // 1. Selection geometry: drag, aspect lock, 8-handle resize, clamping, nudging, even pixel sizes.
+    do {
+        // Freeform drag clamped to display bounds
+        let dragged = RecordingAreaGeometry.rectFromDrag(
+            origin: CGPoint(x: 100, y: 100),
+            current: CGPoint(x: 1600, y: 1050),
+            aspectRatio: nil,
+            in: bounds
+        )
+        checkApprox(Double(dragged.minX), 100, "#48: drag origin X preserved")
+        checkApprox(Double(dragged.minY), 100, "#48: drag origin Y preserved")
+        checkApprox(Double(dragged.maxX), 1440, "#48: drag clamps maxX to display bounds")
+        checkApprox(Double(dragged.maxY), 900, "#48: drag clamps maxY to display bounds")
+
+        // Aspect-locked drag (16:9)
+        let lockedDrag = RecordingAreaGeometry.rectFromDrag(
+            origin: CGPoint(x: 200, y: 200),
+            current: CGPoint(x: 840, y: 700),
+            aspectRatio: RecordingAreaAspectPreset.widescreen16x9.ratio,
+            in: bounds
+        )
+        checkApprox(Double(lockedDrag.width / lockedDrag.height), 16.0 / 9.0, tolerance: 0.01, "#48: aspect-locked drag preserves 16:9 ratio")
+        check(bounds.contains(lockedDrag), "#48: aspect-locked drag stays inside bounds")
+
+        // Apply every preset ratio and verify bounds + ratio
+        let baseRect = CGRect(x: 300, y: 200, width: 600, height: 400)
+        for preset in RecordingAreaAspectPreset.allCases {
+            if let ratio = preset.ratio {
+                let fitted = RecordingAreaGeometry.applyAspectRatio(ratio, to: baseRect, in: bounds)
+                check(bounds.contains(fitted), "#48: applyAspectRatio(\(preset.title)) stays inside bounds")
+                checkApprox(Double(fitted.width / fitted.height), ratio, tolerance: 0.01, "#48: applyAspectRatio(\(preset.title)) matches ratio")
+            }
+        }
+
+        // All 8 resize handles (freeform + aspect-locked 4:3 + clamping)
+        for handle in RecordingAreaResizeHandle.allCases {
+            let farTarget: CGPoint = switch handle {
+            case .topLeft: CGPoint(x: -50, y: 1100)
+            case .top: CGPoint(x: 600, y: 1100)
+            case .topRight: CGPoint(x: 1700, y: 1100)
+            case .right: CGPoint(x: 1700, y: 400)
+            case .bottomRight: CGPoint(x: 1700, y: -50)
+            case .bottom: CGPoint(x: 600, y: -50)
+            case .bottomLeft: CGPoint(x: -50, y: -50)
+            case .left: CGPoint(x: -50, y: 400)
+            }
+            let freeResized = RecordingAreaGeometry.resize(baseRect, handle: handle, to: farTarget, aspectRatio: nil, in: bounds)
+            check(bounds.contains(freeResized), "#48: freeform resize(\(handle)) clamped to display bounds")
+            check(freeResized.width >= RecordingAreaGeometry.minimumSize && freeResized.height >= RecordingAreaGeometry.minimumSize,
+                  "#48: freeform resize(\(handle)) respects minimum size")
+
+            let lockedResized = RecordingAreaGeometry.resize(
+                baseRect,
+                handle: handle,
+                to: farTarget,
+                aspectRatio: RecordingAreaAspectPreset.standard4x3.ratio,
+                in: bounds
+            )
+            check(bounds.contains(lockedResized), "#48: locked resize(\(handle)) clamped to display bounds")
+            checkApprox(Double(lockedResized.width / lockedResized.height), 4.0 / 3.0, tolerance: 0.02,
+                        "#48: locked resize(\(handle)) keeps 4:3 ratio even when hitting display edge")
+        }
+
+        // Collapse attempt enforces minimum size
+        let tinyResized = RecordingAreaGeometry.resize(
+            baseRect,
+            handle: .topRight,
+            to: CGPoint(x: 302, y: 202),
+            aspectRatio: nil,
+            in: bounds
+        )
+        checkApprox(Double(tinyResized.width), RecordingAreaGeometry.minimumSize, "#48: minimum width enforced on resize")
+        checkApprox(Double(tinyResized.height), RecordingAreaGeometry.minimumSize, "#48: minimum height enforced on resize")
+
+        // Nudging: 1 pt and Shift = 10 pt, clamping to bounds without shrinking
+        let nudge1 = RecordingAreaGeometry.nudge(baseRect, dx: RecordingAreaGeometry.arrowNudgeStep, dy: -RecordingAreaGeometry.arrowNudgeStep, in: bounds)
+        checkApprox(Double(nudge1.origin.x), 301, "#48: 1 pt nudge right")
+        checkApprox(Double(nudge1.origin.y), 199, "#48: 1 pt nudge down")
+        checkApprox(Double(nudge1.width), 600, "#48: nudge preserves width")
+        checkApprox(Double(nudge1.height), 400, "#48: nudge preserves height")
+
+        let nudge10 = RecordingAreaGeometry.nudge(baseRect, dx: -RecordingAreaGeometry.shiftArrowNudgeStep, dy: RecordingAreaGeometry.shiftArrowNudgeStep, in: bounds)
+        checkApprox(Double(nudge10.origin.x), 290, "#48: 10 pt Shift-nudge left")
+        checkApprox(Double(nudge10.origin.y), 210, "#48: 10 pt Shift-nudge up")
+
+        let edgeRect = CGRect(x: 1440 - 200, y: 900 - 150, width: 200, height: 150)
+        let clampedNudge = RecordingAreaGeometry.nudge(edgeRect, dx: 50, dy: 50, in: bounds)
+        checkApprox(Double(clampedNudge.maxX), 1440, "#48: nudge clamps at right display edge")
+        checkApprox(Double(clampedNudge.maxY), 900, "#48: nudge clamps at top display edge")
+        checkApprox(Double(clampedNudge.width), 200, "#48: edge-clamped nudge preserves width")
+        checkApprox(Double(clampedNudge.height), 150, "#48: edge-clamped nudge preserves height")
+
+        // Even pixel sizes + size input parser
+        let oddPointRect = CGRect(x: 100, y: 100, width: 333.3, height: 221.7)
+        let (px1xW, px1xH) = RecordingAreaGeometry.evenPixelDimensions(for: oddPointRect, scaleFactor: 1.0)
+        check(px1xW % 2 == 0 && px1xH % 2 == 0, "#48: 1x pixel dimensions are even (\(px1xW)x\(px1xH))")
+        let (px2xW, px2xH) = RecordingAreaGeometry.evenPixelDimensions(for: oddPointRect, scaleFactor: 2.0)
+        check(px2xW % 2 == 0 && px2xH % 2 == 0, "#48: 2x pixel dimensions are even (\(px2xW)x\(px2xH))")
+
+        let parsed1 = RecordingAreaGeometry.parseSizeInput("1920 × 1080")
+        check(parsed1?.width == 1920 && parsed1?.height == 1080, "#48: parses '1920 × 1080'")
+        let parsed2 = RecordingAreaGeometry.parseSizeInput("1280x720")
+        check(parsed2?.width == 1280 && parsed2?.height == 720, "#48: parses '1280x720'")
+        let parsed3 = RecordingAreaGeometry.parseSizeInput("800, 600")
+        check(parsed3?.width == 800 && parsed3?.height == 600, "#48: parses '800, 600'")
+        check(RecordingAreaGeometry.parseSizeInput("abc") == nil, "#48: rejects invalid size text")
+        check(RecordingAreaGeometry.parseSizeInput("0 x 100") == nil, "#48: rejects zero size text")
+
+        let appliedOdd = RecordingAreaGeometry.applyPixelSize(width: 1001, height: 503, to: baseRect, scaleFactor: 2.0, in: bounds)
+        let (appliedW, appliedH) = RecordingAreaGeometry.evenPixelDimensions(for: appliedOdd, scaleFactor: 2.0)
+        check(appliedW % 2 == 0 && appliedH % 2 == 0, "#48: applyPixelSize produces even pixels (\(appliedW)x\(appliedH))")
+        check(bounds.contains(appliedOdd), "#48: applyPixelSize clamps inside display bounds")
+
+        let appliedHuge = RecordingAreaGeometry.applyPixelSize(width: 9999, height: 9999, to: baseRect, scaleFactor: 2.0, in: bounds)
+        check(bounds.contains(appliedHuge), "#48: oversized pixel input clamps inside display bounds")
+
+        // Hit-testing all 8 handles
+        for handle in RecordingAreaResizeHandle.allCases {
+            let pt = handle.position(on: baseRect)
+            check(RecordingAreaGeometry.hitTestHandle(at: pt, selection: baseRect) == handle,
+                  "#48: hitTestHandle finds \(handle)")
+        }
+
+        // Inline bar placement: below, above fallback, near-fullscreen inside fallback
+        let barSize = CGSize(width: 560, height: 40)
+        let belowOrigin = RecordingAreaGeometry.inlineBarOrigin(barSize: barSize, selection: CGRect(x: 400, y: 200, width: 500, height: 400), in: bounds)
+        check(Double(belowOrigin.y) < 200 && Double(belowOrigin.y) >= 12, "#48: inline bar sits below selection when room exists")
+        let aboveOrigin = RecordingAreaGeometry.inlineBarOrigin(barSize: barSize, selection: CGRect(x: 400, y: 20, width: 500, height: 400), in: bounds)
+        check(Double(aboveOrigin.y) > 420, "#48: inline bar moves above selection when near bottom edge")
+        let insideOrigin = RecordingAreaGeometry.inlineBarOrigin(barSize: barSize, selection: CGRect(x: 10, y: 10, width: 1420, height: 880), in: bounds)
+        check(Double(insideOrigin.y) >= 12 && Double(insideOrigin.y) + Double(barSize.height) <= 888, "#48: inline bar stays clamped on near-fullscreen selection")
+    }
+
+    // 2. Last-area persistence per display (isolated ephemeral UserDefaults suite).
+    do {
+        let suiteName = "com.choiruladamm.macsnap.tests.area-memory.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let display1: CGDirectDisplayID = 101
+        let display2: CGDirectDisplayID = 202
+        check(!RecordingAreaMemory.hasSavedArea(for: display1, in: defaults), "#48: no saved area initially")
+        check(RecordingAreaMemory.load(for: display1, clampedTo: bounds, in: defaults) == nil, "#48: load returns nil initially")
+
+        let rect1 = CGRect(x: 120, y: 140, width: 640, height: 360)
+        let rect2 = CGRect(x: 40, y: 80, width: 800, height: 600)
+        RecordingAreaMemory.save(rect1, for: display1, in: defaults)
+        RecordingAreaMemory.save(rect2, for: display2, in: defaults)
+
+        check(RecordingAreaMemory.hasSavedArea(for: display1, in: defaults), "#48: display 1 saved area exists")
+        let loaded1 = RecordingAreaMemory.load(for: display1, clampedTo: bounds, in: defaults)
+        let loaded2 = RecordingAreaMemory.load(for: display2, clampedTo: bounds, in: defaults)
+        check(loaded1 == rect1, "#48: display 1 area round-trips")
+        check(loaded2 == rect2, "#48: display 2 area round-trips independently")
+
+        // Clamping when display shrinks
+        let smallerBounds = CGRect(x: 0, y: 0, width: 500, height: 400)
+        let clampedLoaded = RecordingAreaMemory.load(for: display2, clampedTo: smallerBounds, in: defaults)
+        check(clampedLoaded != nil && smallerBounds.contains(clampedLoaded!), "#48: loaded area clamps when display bounds shrink")
+
+        // Ignores undersized rects
+        RecordingAreaMemory.save(CGRect(x: 10, y: 10, width: 8, height: 8), for: display1, in: defaults)
+        check(RecordingAreaMemory.load(for: display1, clampedTo: bounds, in: defaults) == rect1, "#48: undersized rect does not overwrite saved area")
+    }
+
+    // 3. Countdown duration mapping & legacy UserDefaults compatibility.
+    do {
+        check(RecordingCountdownDuration.off.seconds == 0 && !RecordingCountdownDuration.off.isEnabled, "#48: Off maps to 0 s")
+        check(RecordingCountdownDuration.three.seconds == 3 && RecordingCountdownDuration.three.isEnabled, "#48: 3 s maps to 3")
+        check(RecordingCountdownDuration.five.seconds == 5 && RecordingCountdownDuration.five.isEnabled, "#48: 5 s maps to 5")
+        check(RecordingCountdownDuration.ten.seconds == 10 && RecordingCountdownDuration.ten.isEnabled, "#48: 10 s maps to 10")
+
+        check(RecordingCountdownDuration.resolve(storedSeconds: nil, legacyEnabled: nil) == .three, "#48: default countdown is 3 s")
+        check(RecordingCountdownDuration.resolve(storedSeconds: nil, legacyEnabled: false) == .off, "#48: legacy false migrates to Off")
+        check(RecordingCountdownDuration.resolve(storedSeconds: nil, legacyEnabled: true) == .three, "#48: legacy true migrates to 3 s")
+        check(RecordingCountdownDuration.resolve(storedSeconds: 5, legacyEnabled: false) == .five, "#48: explicit 5 s overrides legacy bool")
+        check(RecordingCountdownDuration.resolve(storedSeconds: 10, legacyEnabled: true) == .ten, "#48: explicit 10 s maps to .ten")
+        check(RecordingCountdownDuration.resolve(storedSeconds: 0, legacyEnabled: true) == .off, "#48: explicit 0 maps to .off")
+        check(RecordingCountdownDuration.resolve(storedSeconds: 99, legacyEnabled: false) == .off, "#48: unsupported seconds falls back to legacy bool")
+
+        let suiteName = "com.choiruladamm.macsnap.tests.countdown.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(false, forKey: AppPreferences.recordingCountdownKey)
+        check(AppPreferences.countdownDuration(from: defaults) == .off, "#48: AppPreferences reads legacy disabled countdown as .off")
+        AppPreferences.syncCountdownPreferenceIfNeeded(in: defaults)
+        check(defaults.integer(forKey: AppPreferences.recordingCountdownSecondsKey) == 0, "#48: sync migrates legacy disabled countdown to 0")
+
+        AppPreferences.setCountdownDuration(.ten, in: defaults)
+        check(AppPreferences.countdownDuration(from: defaults) == .ten, "#48: AppPreferences persists 10 s")
+        check(defaults.bool(forKey: AppPreferences.recordingCountdownKey) == true, "#48: legacy bool stays synced true for 10 s")
+        AppPreferences.setCountdownDuration(.off, in: defaults)
+        check(defaults.bool(forKey: AppPreferences.recordingCountdownKey) == false, "#48: legacy bool stays synced false for Off")
+    }
+
+    // 4. New hotkey does not clash with any existing shortcut.
+    do {
+        let allSpecs = DefaultShortcutCatalog.all
+        let uniqueNames = Set(allSpecs.map(\.name))
+        check(uniqueNames.count == allSpecs.count, "#48: all shortcut names are unique")
+
+        let boundSpecs = allSpecs.compactMap { spec -> (String, DefaultShortcutSpec.Binding)? in
+            guard let binding = spec.bindingKey else { return nil }
+            return (spec.name, binding)
+        }
+        let uniqueBindings = Set(boundSpecs.map(\.1))
+        check(uniqueBindings.count == boundSpecs.count, "#48: every default shortcut binding is unique (no clashes)")
+
+        let toolbarSpec = DefaultShortcutCatalog.openRecordingToolbar
+        check(toolbarSpec.bindingKey != nil, "#48: openRecordingToolbar has a default shortcut")
+        let otherBindings = Set(allSpecs.filter { $0.name != toolbarSpec.name }.compactMap(\.bindingKey))
+        check(!otherBindings.contains(toolbarSpec.bindingKey!), "#48: openRecordingToolbar shortcut does not clash with any existing shortcut")
+    }
+
+    // 5. Window picker Tab / Shift-Tab cycling & toolbar origin placement.
+    do {
+        let ids: [CGWindowID] = [10, 20, 30]
+        check(RecordingWindowPickerCycle.nextWindowID(in: ids, current: nil, reverse: false) == 10, "#48: Tab from nil picks frontmost window")
+        check(RecordingWindowPickerCycle.nextWindowID(in: ids, current: nil, reverse: true) == 30, "#48: Shift-Tab from nil picks backmost window")
+        check(RecordingWindowPickerCycle.nextWindowID(in: ids, current: 10, reverse: false) == 20, "#48: Tab advances forward")
+        check(RecordingWindowPickerCycle.nextWindowID(in: ids, current: 30, reverse: false) == 10, "#48: Tab wraps around")
+        check(RecordingWindowPickerCycle.nextWindowID(in: ids, current: 10, reverse: true) == 30, "#48: Shift-Tab wraps backward")
+        check(RecordingWindowPickerCycle.nextWindowID(in: [], current: nil, reverse: false) == nil, "#48: empty window list returns nil")
+
+        let toolbarOrigin = RecordingToolbarController.origin(
+            panelSize: CGSize(width: 620, height: 44),
+            visibleFrame: CGRect(x: 0, y: 70, width: 1440, height: 805)
+        )
+        checkApprox(Double(toolbarOrigin.x), (1440 - 620) / 2.0, "#48: toolbar centers horizontally on active screen")
+        checkApprox(Double(toolbarOrigin.y), 98, "#48: toolbar sits above bottom of visibleFrame")
+    }
+
+    // 6. Coordinator toolbar lifecycle + countdown .off skips countdown.
+    do {
+        var toolbarVisible = false
+        var toolbarShowCount = 0
+        var toolbarHideCount = 0
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "macsnap-test-ui5-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let target = makeStubTarget(mode: .screen)
+        var deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { _ in target },
+            recordSystemAudio: { true },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { true },
+            recordingFrameRate: { .fps60 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, url, _, _, _, _ in
+                StubRecordingSession(
+                    onStart: {
+                        try? Data("fake-mp4".utf8).write(to: url)
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(
+                            timing: RecordingSessionTiming(
+                                firstVideoFramePTS: 100.0,
+                                fallbackStartHostTime: 100.0,
+                                lastVideoFramePTS: 101.0,
+                                recordedDuration: 1.0
+                            )
+                        )
+                    }
+                )
+            },
+            startEventMonitor: { _, _, _ in
+                RecordingCoordinator.EventMonitorHandle(stop: {}, isKeyTimingEnabled: { false })
+            },
+            postNotification: { _, _ in }
+        )
+        deps.countdownDuration = { RecordingCountdownDuration.off }
+        deps.isToolbarVisible = { toolbarVisible }
+        deps.showToolbar = { (_: @escaping (RecordingSourceMode) -> Void) in
+            toolbarVisible = true
+            toolbarShowCount += 1
+        }
+        deps.hideToolbar = {
+            if toolbarVisible {
+                toolbarVisible = false
+                toolbarHideCount += 1
+            }
+        }
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        coordinator.toggleToolbar()
+        check(toolbarVisible && toolbarShowCount == 1, "#48: toggleToolbar opens toolbar when idle")
+        coordinator.toggleToolbar()
+        check(!toolbarVisible && toolbarHideCount == 1, "#48: second toggleToolbar closes toolbar")
+
+        coordinator.openToolbar()
+        await coordinator.start(.screen)
+        check(!toolbarVisible, "#48: starting recording hides toolbar")
+        check(coordinator.state.isRecording, "#48: countdownDuration .off skips countdown and enters recording")
+        await coordinator.stop()
+        check(coordinator.state.isIdle, "#48: coordinator returns to idle after stop")
+    }
+
+    // 7. Library hover-bar trash button multi-selection label.
+    do {
+        check(LibraryHoverActionBar.trashLabel(for: 0) == "Move to Trash", "#48: trash label for 0 targets")
+        check(LibraryHoverActionBar.trashLabel(for: 1) == "Move to Trash", "#48: trash label for single target")
+        check(LibraryHoverActionBar.trashLabel(for: 2) == "Move 2 Items to Trash", "#48: trash label for 2 targets")
+        check(LibraryHoverActionBar.trashLabel(for: 3) == "Move 3 Items to Trash", "#48: trash label for 3 targets")
+    }
+
+    // 8. Optional offscreen screenshots (light + dark) for PR #48 documentation.
+    if let screenshotDir {
+        try FileManager.default.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+        try renderRecordingStartScreenshots(to: screenshotDir)
+    }
+}
+
+private func renderRecordingStartScreenshots(to dir: URL) throws {
+    let appearances: [(suffix: String, appearance: NSAppearance.Name)] = [
+        ("light", .aqua),
+        ("dark", .darkAqua),
+    ]
+
+    let sampleDevices = [
+        RecordingAudioInputDevice(id: "built-in", name: "MacBook Pro Microphone", isDefault: true),
+        RecordingAudioInputDevice(id: "usb-mic", name: "Studio USB Mic", isDefault: false),
+    ]
+
+    let toolbarState = RecordingToolbarState(
+        mode: .area,
+        isMicrophoneEnabled: true,
+        microphoneAvailability: .available,
+        microphoneLevel: 0.68,
+        selectedMicrophoneDeviceID: nil,
+        availableMicrophones: sampleDevices,
+        isSystemAudioEnabled: true,
+        countdownDuration: .three,
+        zoomStyle: .follow,
+        showRecordingControls: true
+    )
+
+    let deniedToolbarState = RecordingToolbarState(
+        mode: .screen,
+        isMicrophoneEnabled: false,
+        microphoneAvailability: .unavailable,
+        microphoneLevel: 0,
+        selectedMicrophoneDeviceID: nil,
+        availableMicrophones: sampleDevices,
+        isSystemAudioEnabled: true,
+        countdownDuration: .five,
+        zoomStyle: .clicks,
+        showRecordingControls: true
+    )
+
+    let sampleIcon = NSWorkspace.shared.icon(forFile: "/System/Applications/Notes.app")
+
+    for entry in appearances {
+        let isDark = entry.appearance == .darkAqua
+        let canvasBackdrop = LinearGradient(
+            colors: isDark
+                ? [Color(red: 0.12, green: 0.15, blue: 0.22), Color(red: 0.18, green: 0.16, blue: 0.28)]
+                : [Color(red: 0.78, green: 0.85, blue: 0.94), Color(red: 0.88, green: 0.84, blue: 0.93)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+
+        // 1. Recording toolbar (normal + mic unavailable)
+        let toolbarCard = ZStack {
+            canvasBackdrop
+            RecordingToolbarView(state: toolbarState)
+                .environment(\.recordingSurfaceUsesMaterial, true)
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        }
+        try renderOffscreenView(
+            toolbarCard,
+            size: CGSize(width: 740, height: 104),
+            appearance: entry.appearance,
+            to: dir.appending(path: "toolbar-\(entry.suffix).png")
+        )
+
+        let deniedCard = ZStack {
+            canvasBackdrop
+            RecordingToolbarView(state: deniedToolbarState)
+                .environment(\.recordingSurfaceUsesMaterial, true)
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        }
+        try renderOffscreenView(
+            deniedCard,
+            size: CGSize(width: 740, height: 104),
+            appearance: entry.appearance,
+            to: dir.appending(path: "toolbar-mic-denied-\(entry.suffix).png")
+        )
+
+        // 2. Area selection with handles + size pill + inline bar
+        try renderOffscreenAreaSelection(
+            size: CGSize(width: 820, height: 500),
+            appearance: entry.appearance,
+            to: dir.appending(path: "area-selection-\(entry.suffix).png")
+        )
+
+        // 3. Window picker badge + hint over dimmed backdrop
+        let windowPickerMock = ZStack {
+            canvasBackdrop
+            // Simulated target window
+            RoundedRectangle(cornerRadius: 12)
+                .fill(isDark ? Color(white: 0.16) : Color(white: 0.97))
+                .overlay(alignment: .topLeading) {
+                    HStack(spacing: 6) {
+                        Circle().fill(.red.opacity(0.85)).frame(width: 10, height: 10)
+                        Circle().fill(.yellow.opacity(0.85)).frame(width: 10, height: 10)
+                        Circle().fill(.green.opacity(0.85)).frame(width: 10, height: 10)
+                    }
+                    .padding(12)
+                }
+                .frame(width: 440, height: 240)
+                .offset(y: -18)
+                .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
+
+            // Dimmed outer mask leaving the highlighted window crisp (even-odd fill matching WindowPickerView)
+            GeometryReader { proxy in
+                let fullRect = CGRect(origin: .zero, size: proxy.size)
+                let windowRect = CGRect(
+                    x: (proxy.size.width - 440) / 2,
+                    y: (proxy.size.height - 240) / 2 - 18,
+                    width: 440,
+                    height: 240
+                )
+                Path { path in
+                    path.addRect(fullRect)
+                    path.addRoundedRect(in: windowRect, cornerSize: CGSize(width: 12, height: 12))
+                }
+                .fill(Color.black.opacity(0.45), style: FillStyle(eoFill: true))
+            }
+
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.accentColor, lineWidth: 2.5)
+                .frame(width: 440, height: 240)
+                .offset(y: -18)
+
+            RecordingWindowPickerBadgeView(
+                appName: "Notes",
+                windowTitle: "Product Launch Demo — Q2 Script",
+                appIcon: sampleIcon
+            )
+            .environment(\.recordingSurfaceUsesMaterial, true)
+            .offset(y: -18)
+
+            VStack {
+                Spacer()
+                RecordingWindowPickerHintView()
+                    .environment(\.recordingSurfaceUsesMaterial, true)
+                    .padding(.bottom, 18)
+            }
+        }
+        try renderOffscreenView(
+            windowPickerMock,
+            size: CGSize(width: 680, height: 390),
+            appearance: entry.appearance,
+            to: dir.appending(path: "window-picker-\(entry.suffix).png")
+        )
+
+        // 4. Countdown plate + progress ring + hint
+        let countdownMock = ZStack {
+            canvasBackdrop
+            RecordingCountdownView(remaining: 3, total: 3, ringProgress: 0.68)
+                .environment(\.recordingSurfaceUsesMaterial, true)
+                .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
+        }
+        try renderOffscreenView(
+            countdownMock,
+            size: CGSize(width: 420, height: 270),
+            appearance: entry.appearance,
+            to: dir.appending(path: "countdown-\(entry.suffix).png")
+        )
+    }
+}
+
+private func renderOffscreenAreaSelection(
+    size: CGSize,
+    appearance: NSAppearance.Name,
+    to url: URL
+) throws {
+    let app = NSApplication.shared
+    _ = app
+    let nsAppearance = NSAppearance(named: appearance)
+    let isDark = appearance == .darkAqua
+    let colorScheme: ColorScheme = isDark ? .dark : .light
+
+    let container = NSView(frame: CGRect(origin: .zero, size: size))
+    container.appearance = nsAppearance
+
+    // Realistic desktop + app window backdrop so the cutout, 45% dim, vignette, and handles stand out clearly.
+    let backdropView = ZStack {
+        LinearGradient(
+            colors: isDark
+                ? [Color(red: 0.11, green: 0.14, blue: 0.22), Color(red: 0.2, green: 0.15, blue: 0.27)]
+                : [Color(red: 0.76, green: 0.85, blue: 0.95), Color(red: 0.9, green: 0.85, blue: 0.92)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        RoundedRectangle(cornerRadius: 12)
+            .fill(isDark ? Color(white: 0.15) : Color(white: 0.98))
+            .overlay(alignment: .topLeading) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Circle().fill(.red.opacity(0.85)).frame(width: 10, height: 10)
+                        Circle().fill(.yellow.opacity(0.85)).frame(width: 10, height: 10)
+                        Circle().fill(.green.opacity(0.85)).frame(width: 10, height: 10)
+                    }
+                    RoundedRectangle(cornerRadius: 6).fill(.secondary.opacity(0.22)).frame(width: 240, height: 14)
+                    RoundedRectangle(cornerRadius: 6).fill(.secondary.opacity(0.14)).frame(width: 380, height: 10)
+                    RoundedRectangle(cornerRadius: 6).fill(.secondary.opacity(0.14)).frame(width: 320, height: 10)
+                    HStack(spacing: 12) {
+                        RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.24)).frame(width: 180, height: 96)
+                        RoundedRectangle(cornerRadius: 8).fill(.secondary.opacity(0.14)).frame(width: 180, height: 96)
+                    }
+                    .padding(.top, 8)
+                }
+                .padding(18)
+            }
+            .frame(width: 540, height: 280)
+            .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+    }
+    .frame(width: size.width, height: size.height)
+    .environment(\.colorScheme, colorScheme)
+
+    let backdropHost = NSHostingView(rootView: backdropView)
+    backdropHost.frame = container.bounds
+    backdropHost.appearance = nsAppearance
+    container.addSubview(backdropHost)
+
+    let selection = CGRect(x: 150, y: 120, width: 520, height: 292.5)
+    let canvas = RecordingAreaCanvasView(
+        frame: container.bounds,
+        scaleFactor: 2.0,
+        showsHint: true,
+        hasLastArea: true,
+        initialSelection: selection,
+        forceMaterialForOffscreen: true
+    )
+    canvas.model.aspectPreset = .widescreen16x9
+    canvas.appearance = nsAppearance
+    container.addSubview(canvas)
+
+    container.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date.now.addingTimeInterval(0.05))
+    canvas.needsLayout = true
+    container.layoutSubtreeIfNeeded()
+
+    guard let rep = container.bitmapImageRepForCachingDisplay(in: container.bounds) else {
+        throw NSError(domain: "OffscreenRender", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create bitmap rep"])
+    }
+    nsAppearance?.performAsCurrentDrawingAppearance {
+        container.cacheDisplay(in: container.bounds, to: rep)
+    }
+    guard let pngData = rep.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "OffscreenRender", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not encode PNG"])
+    }
+    try pngData.write(to: url, options: .atomic)
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -7899,11 +8467,15 @@ struct RecordingCoreTestRunner {
         }
         var editorScreenshotDir: URL?
         var polishScreenshotDir: URL?
+        var recordingStartScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
         if let flagIndex = args.firstIndex(of: "--save-editor-screenshots"), flagIndex + 1 < args.count {
             editorScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-recording-start-screenshots"), flagIndex + 1 < args.count {
+            recordingStartScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -7930,6 +8502,7 @@ struct RecordingCoreTestRunner {
             try await testJoinPausedSegmentsIssue47()
             try await testPausedSegmentTimelineIssue47Review()
             try await testPausedSegmentSecondReviewIssue47()
+            try await testRecordingStartIssue48(screenshotDir: recordingStartScreenshotDir)
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
             try await testExporterMoveFailureCleanupAndRetry()

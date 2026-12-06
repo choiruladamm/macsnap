@@ -12,6 +12,7 @@ struct ShortcutsSettingsView: View {
             }
 
             Section("Recording") {
+                KeyboardShortcuts.Recorder("Record…", name: .openRecordingToolbar)
                 KeyboardShortcuts.Recorder("Record Area", name: .recordArea)
                 KeyboardShortcuts.Recorder("Record Window", name: .recordWindow)
                 KeyboardShortcuts.Recorder("Record Screen", name: .recordScreen)

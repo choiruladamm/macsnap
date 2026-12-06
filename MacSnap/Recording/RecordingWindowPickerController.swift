@@ -1,13 +1,19 @@
 import AppKit
 import CoreGraphics
 import ScreenCaptureKit
+import SwiftUI
 
-/// Multi-display hover-and-click overlay picker for selecting a single `SCWindow` to record.
+/// Multi-display hover-and-keyboard overlay picker for selecting a single `SCWindow` to record.
+///
+/// Dims everything except the highlighted window, shows an app icon + title badge, and supports
+/// Tab / Shift-Tab front-to-back window cycling plus Space / Return selection and Esc cancel.
 final class RecordingWindowPickerController {
     private struct WindowCandidate {
         let windowID: CGWindowID
         let frameAppKit: CGRect
-        let label: String
+        let appName: String
+        let windowTitle: String?
+        let appIcon: NSImage?
     }
 
     private var panels: [WindowPickerPanel] = []
@@ -16,7 +22,8 @@ final class RecordingWindowPickerController {
     private var mouseMoveMonitor: Any?
     private var continuation: CheckedContinuation<CGWindowID?, Never>?
     private var candidates: [WindowCandidate] = []
-    private var hoveredWindowID: CGWindowID?
+    private var highlightedWindowID: CGWindowID?
+    private var lastMouseLocation: CGPoint?
     private var didPushCursor = false
 
     func selectWindow(from windows: [SCWindow], primaryDisplayHeight: Double) async -> CGWindowID? {
@@ -29,17 +36,16 @@ final class RecordingWindowPickerController {
                 primaryDisplayHeight: primaryDisplayHeight
             )
             let appName = window.owningApplication?.applicationName ?? ""
-            let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let label: String = if !appName.isEmpty, !title.isEmpty, title != appName {
-                "\(appName) — \(title)"
-            } else if !appName.isEmpty {
-                appName
-            } else if !title.isEmpty {
-                title
-            } else {
-                "Window"
-            }
-            return WindowCandidate(windowID: window.windowID, frameAppKit: frameAppKit, label: label)
+            let cleanedTitle = window.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (cleanedTitle?.isEmpty == false) ? cleanedTitle : nil
+            let icon = window.owningApplication.flatMap { NSRunningApplication(processIdentifier: $0.processID)?.icon }
+            return WindowCandidate(
+                windowID: window.windowID,
+                frameAppKit: frameAppKit,
+                appName: appName,
+                windowTitle: title,
+                appIcon: icon
+            )
         }
 
         return await withCheckedContinuation { continuation in
@@ -76,7 +82,7 @@ final class RecordingWindowPickerController {
                 screen: screen,
                 showsHint: screen == mouseScreen,
                 onHoverMoved: { [weak self] in
-                    self?.updateHover(at: NSEvent.mouseLocation)
+                    self?.handleMouseMoved(to: NSEvent.mouseLocation)
                 },
                 onSelect: { [weak self] in
                     self?.selectWindowAtMouse()
@@ -94,35 +100,77 @@ final class RecordingWindowPickerController {
             views.append(view)
         }
 
-        updateHover(at: NSEvent.mouseLocation)
+        let initialLocation = NSEvent.mouseLocation
+        lastMouseLocation = initialLocation
+        if let hovered = candidates.first(where: { $0.frameAppKit.contains(initialLocation) }) {
+            setHighlightedWindow(hovered.windowID)
+        } else {
+            setHighlightedWindow(candidates.first?.windowID)
+        }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
-                self?.finish(with: nil)
-                return nil
-            }
-            return event
+            self?.handleKeyDown(event) ?? event
         }
         mouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            self?.updateHover(at: NSEvent.mouseLocation)
+            self?.handleMouseMoved(to: NSEvent.mouseLocation)
         }
     }
 
-    private func updateHover(at mouseLocation: CGPoint) {
+    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        switch event.keyCode {
+        case 53: // Esc
+            finish(with: nil)
+            return nil
+        case 48: // Tab / Shift-Tab
+            let reverse = event.modifierFlags.contains(.shift)
+            let nextID = RecordingWindowPickerCycle.nextWindowID(
+                in: candidates.map(\.windowID),
+                current: highlightedWindowID,
+                reverse: reverse
+            )
+            setHighlightedWindow(nextID)
+            return nil
+        case 36, 76, 49: // Return / Enter / Space
+            if let highlightedWindowID {
+                finish(with: highlightedWindowID)
+                return nil
+            }
+            return event
+        default:
+            return event
+        }
+    }
+
+    private func handleMouseMoved(to mouseLocation: CGPoint) {
+        if let previous = lastMouseLocation {
+            let dx = Double(mouseLocation.x - previous.x)
+            let dy = Double(mouseLocation.y - previous.y)
+            guard hypot(dx, dy) >= 2.0 else { return }
+        }
+        lastMouseLocation = mouseLocation
         let match = candidates.first { $0.frameAppKit.contains(mouseLocation) }
-        let nextID = match?.windowID
-        guard nextID != hoveredWindowID else { return }
-        hoveredWindowID = nextID
+        setHighlightedWindow(match?.windowID)
+    }
+
+    private func setHighlightedWindow(_ windowID: CGWindowID?) {
+        guard windowID != highlightedWindowID else { return }
+        highlightedWindowID = windowID
+        let match = windowID.flatMap { id in candidates.first { $0.windowID == id } }
 
         for view in views {
-            view.updateHighlight(globalFrame: match?.frameAppKit, label: match?.label)
+            view.updateHighlight(
+                globalFrame: match?.frameAppKit,
+                appName: match?.appName,
+                windowTitle: match?.windowTitle,
+                appIcon: match?.appIcon
+            )
         }
     }
 
     private func selectWindowAtMouse() {
         let mouseLocation = NSEvent.mouseLocation
         let match = candidates.first { $0.frameAppKit.contains(mouseLocation) }
-        if let selectedID = match?.windowID {
+        if let selectedID = match?.windowID ?? highlightedWindowID {
             finish(with: selectedID)
         }
     }
@@ -145,7 +193,8 @@ final class RecordingWindowPickerController {
         panels.removeAll()
         views.removeAll()
         candidates.removeAll()
-        hoveredWindowID = nil
+        highlightedWindowID = nil
+        lastMouseLocation = nil
 
         if didPushCursor {
             NSCursor.pop()
@@ -169,7 +218,8 @@ private final class WindowPickerView: NSView {
     private let onCancel: () -> Void
 
     private var highlightedLocalRect: CGRect?
-    private var highlightedLabel: String?
+    private var badgeHost: NSHostingView<RecordingWindowPickerBadgeView>?
+    private var hintHost: NSHostingView<RecordingWindowPickerHintView>?
 
     init(
         screen: NSScreen,
@@ -184,6 +234,19 @@ private final class WindowPickerView: NSView {
         self.onSelect = onSelect
         self.onCancel = onCancel
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
+
+        if showsHint {
+            let hint = NSHostingView(rootView: RecordingWindowPickerHintView())
+            hint.sizingOptions = [.intrinsicContentSize]
+            hint.translatesAutoresizingMaskIntoConstraints = true
+            hint.autoresizingMask = []
+            let size = hint.intrinsicContentSize.width > 0 ? hint.intrinsicContentSize : hint.fittingSize
+            let x = (Double(bounds.midX) - Double(size.width) * 0.5).rounded()
+            let y = 32.0
+            hint.frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
+            addSubview(hint)
+            hintHost = hint
+        }
     }
 
     @available(*, unavailable)
@@ -198,13 +261,12 @@ private final class WindowPickerView: NSView {
         for area in trackingAreas {
             removeTrackingArea(area)
         }
-        let area = NSTrackingArea(
+        addTrackingArea(NSTrackingArea(
             rect: bounds,
             options: [.mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
-        )
-        addTrackingArea(area)
+        ))
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -227,7 +289,12 @@ private final class WindowPickerView: NSView {
         }
     }
 
-    func updateHighlight(globalFrame: CGRect?, label: String?) {
+    func updateHighlight(
+        globalFrame: CGRect?,
+        appName: String?,
+        windowTitle: String?,
+        appIcon: NSImage?
+    ) {
         if let globalFrame {
             let local = CGRect(
                 x: globalFrame.origin.x - screen.frame.origin.x,
@@ -236,76 +303,67 @@ private final class WindowPickerView: NSView {
                 height: globalFrame.height
             ).intersection(bounds)
             highlightedLocalRect = local.isEmpty ? nil : local
-            highlightedLabel = local.isEmpty ? nil : label
         } else {
             highlightedLocalRect = nil
-            highlightedLabel = nil
         }
+
+        if let highlight = highlightedLocalRect, let appName {
+            let badgeView = RecordingWindowPickerBadgeView(
+                appName: appName,
+                windowTitle: windowTitle,
+                appIcon: appIcon
+            )
+            let host = badgeHost ?? {
+                let created = NSHostingView(rootView: badgeView)
+                created.sizingOptions = [.intrinsicContentSize]
+                created.translatesAutoresizingMaskIntoConstraints = true
+                created.autoresizingMask = []
+                addSubview(created)
+                badgeHost = created
+                return created
+            }()
+            host.rootView = badgeView
+            let size = host.intrinsicContentSize.width > 0 ? host.intrinsicContentSize : host.fittingSize
+            let originX = min(
+                max(Double(highlight.midX) - Double(size.width) * 0.5, 16.0),
+                max(16.0, Double(bounds.width) - Double(size.width) - 16.0)
+            )
+            let minBottomY = showsHint ? 84.0 : 16.0
+            let originY = min(
+                max(Double(highlight.midY) - Double(size.height) * 0.5, minBottomY),
+                max(minBottomY, Double(bounds.height) - Double(size.height) - 16.0)
+            )
+            host.frame = CGRect(origin: CGPoint(x: originX.rounded(), y: originY.rounded()), size: size)
+            host.isHidden = false
+        } else {
+            badgeHost?.isHidden = true
+        }
+
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+
         let backdrop = NSBezierPath(rect: bounds)
         if let highlight = highlightedLocalRect {
-            backdrop.appendRect(highlight)
+            backdrop.append(NSBezierPath(roundedRect: highlight, xRadius: 10, yRadius: 10))
             backdrop.windingRule = .evenOdd
         }
-        NSColor.black.withAlphaComponent(0.24).setFill()
+        NSColor.black.withAlphaComponent(reduceTransparency ? 0.56 : 0.45).setFill()
         backdrop.fill()
 
         if let highlight = highlightedLocalRect {
-            let rounded = NSBezierPath(roundedRect: highlight.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8)
-            NSColor.controlAccentColor.withAlphaComponent(0.14).setFill()
-            rounded.fill()
-
-            NSColor.controlAccentColor.withAlphaComponent(0.95).setStroke()
-            rounded.lineWidth = 2.5
-            rounded.stroke()
-
-            if let label = highlightedLabel {
-                drawBadge(label, centeredAt: CGPoint(x: highlight.midX, y: highlight.midY))
-            }
-        } else if showsHint {
-            drawBadge(
-                "Click a window to record · Esc to cancel",
-                centeredAt: CGPoint(x: bounds.midX, y: bounds.maxY - 64)
+            let borderWidth: CGFloat = increaseContrast ? 3.5 : 2.5
+            let rounded = NSBezierPath(
+                roundedRect: highlight.insetBy(dx: borderWidth * 0.5, dy: borderWidth * 0.5),
+                xRadius: 10,
+                yRadius: 10
             )
+            NSColor.controlAccentColor.withAlphaComponent(0.95).setStroke()
+            rounded.lineWidth = borderWidth
+            rounded.stroke()
         }
-    }
-
-    private func drawBadge(_ text: String, centeredAt center: CGPoint) {
-        let truncated = text.count > 48 ? "\(text.prefix(47))…" : text
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            .foregroundColor: NSColor.white,
-        ]
-        let textSize = (truncated as NSString).size(withAttributes: attributes)
-        let horizontalPadding = 14.0
-        let verticalPadding = 8.0
-        let size = CGSize(
-            width: textSize.width + horizontalPadding * 2,
-            height: textSize.height + verticalPadding * 2
-        )
-        let originX = min(
-            max(Double(center.x) - Double(size.width) / 2.0, 12.0),
-            Double(bounds.width) - Double(size.width) - 12.0
-        )
-        let originY = min(
-            max(Double(center.y) - Double(size.height) / 2.0, 12.0),
-            Double(bounds.height) - Double(size.height) - 12.0
-        )
-
-        let rect = CGRect(origin: CGPoint(x: originX, y: originY), size: size)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
-        NSColor.black.withAlphaComponent(0.78).setFill()
-        path.fill()
-        NSColor.white.withAlphaComponent(0.2).setStroke()
-        path.lineWidth = 1
-        path.stroke()
-
-        (truncated as NSString).draw(
-            at: CGPoint(x: rect.origin.x + horizontalPadding, y: rect.origin.y + verticalPadding),
-            withAttributes: attributes
-        )
     }
 }

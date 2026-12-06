@@ -8,7 +8,10 @@ enum AppPreferences {
     static let saveFolderPathKey = "saveFolderPath"
     static let recordSystemAudioKey = "recordSystemAudio"
     static let recordMicrophoneKey = "recordMicrophone"
+    static let recordMicrophoneDeviceIDKey = "recordMicrophoneDeviceID"
     static let recordingCountdownKey = "recordingCountdownEnabled"
+    static let recordingCountdownSecondsKey = "recordingCountdownSeconds"
+    static let recordingToolbarModeKey = "recordingToolbarMode"
     static let recordingFrameRateKey = "recordingFrameRate"
     static let recordingZoomLevelKey = "recordingZoomLevel"
     static let recordingZoomStyleKey = "recordingZoomStyle"
@@ -28,6 +31,8 @@ enum AppPreferences {
     static let defaultRecordSystemAudio = true
     static let defaultRecordMicrophone = false
     static let defaultRecordingCountdown = true
+    static let defaultRecordingCountdownDuration = RecordingCountdownDuration.three
+    static let defaultRecordingToolbarMode = RecordingSourceMode.area
     static let defaultRecordingFrameRate = RecordingFrameRate.fps60
     static let defaultRecordingZoomLevel = ZoomPlannerConfig.defaultZoomLevel
     static let defaultRecordingZoomStyle = ZoomStyle.follow
@@ -61,8 +66,55 @@ enum AppPreferences {
         bool(forKey: recordMicrophoneKey, default: defaultRecordMicrophone)
     }
 
+    static var recordMicrophoneDeviceID: String? {
+        let raw = UserDefaults.standard.string(forKey: recordMicrophoneDeviceIDKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return if let raw, !raw.isEmpty {
+            raw
+        } else {
+            nil
+        }
+    }
+
+    static func setRecordMicrophoneDeviceID(_ deviceID: String?, in defaults: UserDefaults = .standard) {
+        let trimmed = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            defaults.set(trimmed, forKey: recordMicrophoneDeviceIDKey)
+        } else {
+            defaults.removeObject(forKey: recordMicrophoneDeviceIDKey)
+        }
+    }
+
+    static var recordingCountdownDuration: RecordingCountdownDuration {
+        countdownDuration(from: .standard)
+    }
+
+    static func countdownDuration(from defaults: UserDefaults = .standard) -> RecordingCountdownDuration {
+        let storedSeconds = (defaults.object(forKey: recordingCountdownSecondsKey) as? NSNumber)?.intValue
+        let legacyEnabled = defaults.object(forKey: recordingCountdownKey) as? Bool
+        return RecordingCountdownDuration.resolve(storedSeconds: storedSeconds, legacyEnabled: legacyEnabled)
+    }
+
+    static func setCountdownDuration(_ duration: RecordingCountdownDuration, in defaults: UserDefaults = .standard) {
+        defaults.set(duration.rawValue, forKey: recordingCountdownSecondsKey)
+        defaults.set(duration.isEnabled, forKey: recordingCountdownKey)
+    }
+
+    static func syncCountdownPreferenceIfNeeded(in defaults: UserDefaults = .standard) {
+        if defaults.object(forKey: recordingCountdownSecondsKey) == nil,
+           defaults.object(forKey: recordingCountdownKey) != nil {
+            let resolved = countdownDuration(from: defaults)
+            defaults.set(resolved.rawValue, forKey: recordingCountdownSecondsKey)
+        }
+    }
+
     static var recordingCountdownEnabled: Bool {
-        bool(forKey: recordingCountdownKey, default: defaultRecordingCountdown)
+        recordingCountdownDuration.isEnabled
+    }
+
+    static var recordingToolbarMode: RecordingSourceMode {
+        let raw = UserDefaults.standard.string(forKey: recordingToolbarModeKey) ?? ""
+        return RecordingSourceMode(rawValue: raw) ?? defaultRecordingToolbarMode
     }
 
     static var recordingFrameRate: RecordingFrameRate {

@@ -115,6 +115,7 @@ final class ScreenRecordingSession: RecordingSession {
         frameRate: RecordingFrameRate,
         captureSystemAudio: Bool,
         captureMicrophone: Bool,
+        microphoneDeviceID: String? = nil,
         startTimeout: Duration = ScreenRecordingSession.startTimeout,
         finishTimeout: Duration = ScreenRecordingSession.finishTimeout,
         onUnexpectedFailure: @escaping @Sendable (Error) -> Void
@@ -129,6 +130,9 @@ final class ScreenRecordingSession: RecordingSession {
         streamConfig.capturesAudio = captureSystemAudio
         streamConfig.excludesCurrentProcessAudio = true
         streamConfig.captureMicrophone = captureMicrophone
+        if captureMicrophone, let microphoneDeviceID, !microphoneDeviceID.isEmpty {
+            streamConfig.microphoneCaptureDeviceID = microphoneDeviceID
+        }
         streamConfig.queueDepth = 6
 
         if let sourceRect = target.streamSourceRect {

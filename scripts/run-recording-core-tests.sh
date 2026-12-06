@@ -16,6 +16,8 @@ swiftc \
   -sdk "$SDK_PATH" \
   -plugin-path "$PLUGIN_PATH" \
   -parse-as-library \
+  "$ROOT_DIR/MacSnap/DefaultShortcutSpec.swift" \
+  "$ROOT_DIR/MacSnap/DefaultShortcutCatalog.swift" \
   "$ROOT_DIR/MacSnap/AppPreferences.swift" \
   "$ROOT_DIR/MacSnap/Notifier.swift" \
   "$ROOT_DIR/MacSnap/Clipboard.swift" \
@@ -25,6 +27,12 @@ swiftc \
   "$ROOT_DIR/MacSnap/ScreenPermission.swift" \
   "$ROOT_DIR/MacSnap/BarcodeReader.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingSourceMode.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCountdownDuration.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaAspectPreset.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaResizeHandle.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaGeometry.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingAreaMemory.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingWindowPickerCycle.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameRate.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFileNaming.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLog.swift" \
@@ -83,12 +91,6 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/RecordingState.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingSourceTarget.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingSourceResolver.swift" \
-  "$ROOT_DIR/MacSnap/Recording/RecordingAreaOverlayController.swift" \
-  "$ROOT_DIR/MacSnap/Recording/RecordingWindowPickerController.swift" \
-  "$ROOT_DIR/MacSnap/Recording/RecordingCountdownController.swift" \
-  "$ROOT_DIR/MacSnap/Recording/RecordingEventMonitor.swift" \
-  "$ROOT_DIR/MacSnap/Recording/ScreenRecordingSession.swift" \
-  "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDPanel.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingSurfaceEnvironment.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDButtonStyle.swift" \
@@ -98,6 +100,35 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDView.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDHostView.swift" \
   "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingAudioInputDevice.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingMicLevelMeter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingMicrophoneAvailability.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingPrimaryActionButtonStyle.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarToggleButtonStyle.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingMicLevelBarsView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarModePicker.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarMicControl.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarHostView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarPanel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaOverlayModel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaSizePillView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaInlineBarView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaInitialPromptView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaCanvasView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/WindowPicker/RecordingWindowPickerBadgeView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/WindowPicker/RecordingWindowPickerHintView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Countdown/RecordingCountdownModel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Countdown/RecordingCountdownView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Countdown/RecordingCountdownHostView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingAreaOverlayController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingWindowPickerController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingCountdownController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingEventMonitor.swift" \
+  "$ROOT_DIR/MacSnap/Recording/ScreenRecordingSession.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Recording/MenuBarLabel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWindow.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorCoordinator.swift" \
@@ -123,6 +154,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Library/LibraryFileError.swift" \
   "$ROOT_DIR/MacSnap/Library/TrashedCapture.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryFileOperations.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryHoverActionBar.swift" \
   "$ROOT_DIR/MacSnap/Menu/MenuThumbnailRenderer.swift" \
   "$ROOT_DIR/scripts/test-recording-core.swift" \
   -o "$TEST_BIN"
