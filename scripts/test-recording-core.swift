@@ -1626,7 +1626,7 @@ private func testZoomPlanner() throws {
     let typingExtendSegs = ZoomPlanner.plan(log: typingExtendLog, config: config)
     check(typingExtendSegs.count == 1, "Typing burst after click should extend into 1 segment")
     if let seg = typingExtendSegs.first {
-        checkApprox(seg.endTime, 3.1 + config.idleZoomOutSeconds, tolerance: 1e-4, "Typing burst extends zoom until last key + idle")
+        checkApprox(seg.endTime, 3.1 + max(config.idleZoomOutSeconds, ZoomPlanner.typingIdleZoomOutSeconds), tolerance: 1e-4, "Typing burst extends zoom until last key + typing hold (#45)")
     }
 
     let standaloneTypingLog = makeTestLog(
@@ -3259,6 +3259,134 @@ private func evaluateShotCameraMetrics(log: RecordingEventLog, camera: ZoomCamer
     )
 }
 
+/// Moves (from `evaluateShotCameraMetrics`) that overlap [from, to].
+private func shotMoves(_ m: ShotCameraMetrics, overlapping from: Double, _ to: Double) -> [ShotCameraMove] {
+    m.moves.filter { $0.end > from && $0.start < to }
+}
+
+private func testRecordingGapsIssue45() throws {
+    print("Running testRecordingGapsIssue45...")
+    let width = 1920.0
+    let height = 1080.0
+
+    // 1. Typing with key timing: click into a text area, then 10 s of key-downs every 0.15–0.3 s with
+    //    the cursor still -> one still zoomed shot for the whole stretch, zoom-out >= 3 s after the last key.
+    do {
+        let clickT = 2.0
+        let caret = (x: 0.42 * width, y: 0.55 * height)
+        var keyTimes: [Double] = []
+        var t = 2.6
+        var step = 0
+        while t <= 12.6 {
+            keyTimes.append(t)
+            t += [0.15, 0.22, 0.3, 0.18, 0.26][step % 5]
+            step += 1
+        }
+        let lastKey = keyTimes.last ?? 12.6
+        let duration = 22.0
+        let samples = buildSmoothCursorPath(
+            duration: duration,
+            keyframes: [(0.0, 0.15 * width, 0.2 * height), (1.6, caret.x, caret.y), (duration, caret.x, caret.y)]
+        )
+        let events: [RecordingEventLog.InputEvent] =
+            [.mouseDown(t: clickT, x: caret.x, y: caret.y, button: .left, clickCount: 1, inside: true),
+             .mouseUp(t: clickT + 0.08, x: caret.x, y: caret.y, button: .left, inside: true)]
+            + keyTimes.map { .keyDown(t: $0) }
+        let log = makeTestLog(width: Int(width), height: Int(height), duration: duration, cursorSamples: samples, events: events)
+
+        for style in [ZoomStyle.follow, .clicks] {
+            let label = "#45 typing [\(style.rawValue)]"
+            let config = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: style)
+            verifyPlannerAndCameraInvariants(label: label, log: log, config: config)
+            let segments = ZoomPlanner.plan(log: log, config: config)
+            let (camera, baked) = evaluateBakedCameraMetrics(log: log, segments: segments)
+            let m = evaluateShotCameraMetrics(log: log, camera: camera)
+            let typingStart = keyTimes[0]
+            let holdEnd = lastKey + 3.0
+            let zoomedThrough = sampleFraction(from: typingStart, to: holdEnd, step: 1.0 / 60.0) { camera.cameraRect(at: $0).zoomLevel >= 1.2 }
+            let movesDuringTyping = shotMoves(m, overlapping: typingStart, holdEnd)
+            let caretInFrame = sampleFraction(from: typingStart, to: lastKey, step: 0.1) {
+                isPointInCameraRectWithMargin(caret.x / width, caret.y / height, camera.cameraRect(at: $0))
+            }
+            print("  \(label): moves=\(m.moves.map { String(format: "%.2f-%.2f %.2fx->%.2fx", $0.start, $0.end, $0.startZoom, $0.endZoom) }), zoomedThrough=\(zoomedThrough), caretInFrame=\(caretInFrame), zoomIns=\(baked.zoomIns)")
+            check(zoomedThrough >= 0.999, "\(label): zoomed >= 1.2x from the first key until 3 s after the last key (frac=\(zoomedThrough))")
+            check(movesDuringTyping.isEmpty, "\(label): camera still for the whole typing stretch (moves=\(movesDuringTyping.count))")
+            check(caretInFrame >= 0.999, "\(label): caret area in frame while typing (frac=\(caretInFrame))")
+            check(baked.zoomIns == 1 && baked.bakedPumps == 0, "\(label): one zoom-in, 0 pumps (zoomIns=\(baked.zoomIns), pumps=\(baked.bakedPumps))")
+            check(camera.cameraRect(at: duration - 0.3).zoomLevel < 1.05, "\(label): back to full frame before the end")
+            check(m.creepingPercent <= 2.0 && m.smallZoomChanges == 0, "\(label): no creeping or small zoom changes")
+        }
+    }
+
+    // 2. Fast back-and-forth between two areas that one overview shot can hold -> one wider still shot
+    //    instead of ping-pong pans.
+    do {
+        let a = (x: 0.14 * width, y: 0.18 * height)
+        let b = (x: 0.76 * width, y: 0.78 * height)
+        let clickTimes = [2.0, 3.6, 5.2, 6.8, 8.4, 10.0]
+        var keyframes: [(t: Double, x: Double, y: Double)] = [(0.0, a.x, a.y)]
+        var events: [RecordingEventLog.InputEvent] = []
+        for (i, ct) in clickTimes.enumerated() {
+            let p = i.isMultiple(of: 2) ? a : b
+            keyframes.append((ct - 0.55, p.x, p.y))
+            keyframes.append((ct + 0.25, p.x, p.y))
+            events.append(.mouseDown(t: ct, x: p.x, y: p.y, button: .left, clickCount: 1, inside: true))
+            events.append(.mouseUp(t: ct + 0.08, x: p.x, y: p.y, button: .left, inside: true))
+        }
+        let duration = 17.0
+        keyframes.append((duration, b.x, b.y))
+        let log = makeTestLog(
+            width: Int(width), height: Int(height), duration: duration,
+            cursorSamples: buildSmoothCursorPath(duration: duration, keyframes: keyframes),
+            events: events
+        )
+        for style in [ZoomStyle.follow, .clicks] {
+            let label = "#45 back-and-forth [\(style.rawValue)]"
+            let config = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: style)
+            verifyPlannerAndCameraInvariants(label: label, log: log, config: config)
+            let segments = ZoomPlanner.plan(log: log, config: config)
+            let (camera, baked) = evaluateBakedCameraMetrics(log: log, segments: segments)
+            let m = evaluateShotCameraMetrics(log: log, camera: camera)
+            let stretchMoves = shotMoves(m, overlapping: clickTimes[1] - 0.6, clickTimes.last! + 0.5)
+            print("  \(label): moves=\(m.moves.map { String(format: "%.2f-%.2f %.2fx->%.2fx", $0.start, $0.end, $0.startZoom, $0.endZoom) }), inFrame=\(m.clicksInFrame)/\(m.totalInsideClicks), zoomIns=\(baked.zoomIns)")
+            check(stretchMoves.count <= 1, "\(label): <= 1 move across the back-and-forth stretch (got \(stretchMoves.count))")
+            check(m.clicksInFrame == m.totalInsideClicks, "\(label): every click in a >= 1.2x frame with 5% margin (\(m.clicksInFrame)/\(m.totalInsideClicks))")
+            check(m.clicksStill == m.totalInsideClicks, "\(label): camera still at every click (\(m.clicksStill)/\(m.totalInsideClicks))")
+            check(m.smallZoomChanges == 0 && m.creepingPercent <= 2.0, "\(label): no zoom move < 0.3x, no creeping")
+        }
+    }
+
+    // 3. topbar-hover-nav-26s 12.4–18.5 s: clicks alternate y=0 (top bar) and y≈0.98 (Dock). No frame at
+    //    >= 1.2x (height <= 0.83) can hold both with the 5% margin, so the wide-shot rule must not fire
+    //    and the cuts stay. Lock the geometry and the minimum: top, bottom, (middle), top, bottom, bottom
+    //    needs 3 side switches, so <= 3 moves per mode inside the stretch.
+    do {
+        let data = try Data(contentsOf: recordingFixturesDirectory().appending(path: "topbar-hover-nav-26s.events.json"))
+        let log = try RecordingEventLog.decodeJSON(data)
+        let h = Double(log.video.height)
+        let ys: [Double] = log.events.compactMap {
+            guard case let .mouseDown(t, _, y, _, _, true) = $0, t >= 12.0, t <= 18.6 else { return nil }
+            return y / h
+        }
+        let minY = ys.min() ?? 0.0
+        let maxY = ys.max() ?? 0.0
+        let overviewHeight = 1.0 / 1.2
+        let margin = overviewHeight * 0.05
+        let edgeTolerance = 0.015
+        let neededHeight = min(1.0, maxY + margin) - max(0.0, minY - margin) - 2.0 * edgeTolerance
+        check(ys.count == 6 && neededHeight > overviewHeight,
+              "#45 topbar 12–18 s: clicks need height \(neededHeight) > \(overviewHeight), so no >= 1.2x wide shot fits")
+        for style in [ZoomStyle.follow, .clicks] {
+            let config = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: style)
+            let (camera, _) = evaluateBakedCameraMetrics(log: log, segments: ZoomPlanner.plan(log: log, config: config))
+            let m = evaluateShotCameraMetrics(log: log, camera: camera)
+            // The entry cut into the 12.4 s top-right shot starts before 12 s; count the pans after it.
+            let stretch = m.moves.filter { $0.start >= 12.0 && $0.start < 18.0 }
+            check(stretch.count <= 3, "#45 topbar 12–18 s [\(style.rawValue)]: <= 3 pans after the entry cut, the geometric minimum (got \(stretch.count))")
+        }
+    }
+}
+
 private func testShotCameraIssue43() throws {
     print("Running testShotCameraIssue43...")
     let fixturesDir = recordingFixturesDirectory()
@@ -3299,6 +3427,9 @@ private func testShotCameraIssue43() throws {
             moveCounts[style] = m.moves.count
             print("  \(label): moves=\(m.moves.count), intraZoom=\(m.intraSessionZoomChanges), smallZoom=\(m.smallZoomChanges), creep=\(String(format: "%.2f%%", m.creepingPercent)), moveDur=[\(String(format: "%.2f", m.minMoveDuration))..\(String(format: "%.2f", m.maxMoveDuration))], minStill=\(String(format: "%.2f", m.minStillnessBetweenMoves)), clicksStill=\(m.clicksStill)/\(m.totalInsideClicks), inFrame=\(m.clicksInFrame)/\(m.totalInsideClicks), cursorInView=\(String(format: "%.1f%%", baked.cursorInViewPercent)), zoomIns=\(baked.zoomIns), pumps=\(baked.bakedPumps)")
 
+            if exp.fixture == "topbar-hover-nav-26s" || ProcessInfo.processInfo.environment["MACSNAP_MOVES"] != nil {
+                print("    moves: " + m.moves.map { String(format: "%.2f-%.2f %.2fx->%.2fx", $0.start, $0.end, $0.startZoom, $0.endZoom) }.joined(separator: ", "))
+            }
             check(m.creepingPercent <= 2.0, "\(label): creeping <= 2% (got \(m.creepingPercent)%)")
             check(m.maxZoomReversalsInMove == 0, "\(label): 0 zoom reversals inside any move (got \(m.maxZoomReversalsInMove))")
             check(m.smallZoomChanges == 0, "\(label): no zoom change < 0.3x between shots (got \(m.smallZoomChanges))")
@@ -6342,6 +6473,11 @@ struct RecordingCoreTestRunner {
             try testSmartZoom2EvaluationAndInvariants()
             try testFollowCursorAndClicksOnlyIssue41()
             try testShotCameraIssue43()
+            try testRecordingGapsIssue45()
+            if args.contains("--planner-only") {
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
             testCursorTimeline()
             await testSessionBridgeA3AndA4()
             try await testCoordinatorA1A2A4StateMachine()
