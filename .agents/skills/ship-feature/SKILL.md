@@ -28,7 +28,7 @@ Delegate to the **implementer**: default Gemini 4 Neon (Antigravity provider, `t
 - Isolated worktree, feature branch, PR against the main branch. The implementer never merges.
 - Fill in [references/brief-implement.md](references/brief-implement.md). The brief is self-contained: the child knows only the brief.
 - Gemini children get skills as absolute `~/.claude/skills/<name>/SKILL.md` paths plus "don't substitute other skills" (they have no Skill tool and drift to similarly named skills). Claude children load skills by name.
-- Every brief carries the hard limits from the template unchanged.
+- Every brief carries the hard limits and the "keep the app light" warning from the template unchanged. Lightness is a soft gate: no benchmark per PR, but reviewers flag idle cost and memory growth.
 
 Done when the child replies with its last line `PR <url>, head <sha>, checks and reviews <state>`.
 
