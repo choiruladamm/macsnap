@@ -26,10 +26,12 @@ nonisolated enum ShelfEdge: String, CaseIterable, Sendable {
         }
     }
 
-    /// Calculates a screen-edge docked origin vertically centered inside `visibleFrame`.
+    /// Calculates a screen-edge docked origin; `centerYFraction` places the panel's centre
+    /// along the height of `visibleFrame` (0 = bottom, 0.5 = middle, 1 = top), clamped on screen.
     func panelOrigin(
         for size: CGSize,
         in visibleFrame: CGRect,
+        centerYFraction: Double = 0.5,
         inset: Double = ShelfLayout.screenEdgeInset
     ) -> CGPoint {
         let rawX: Double = switch self {
@@ -41,10 +43,15 @@ nonisolated enum ShelfEdge: String, CaseIterable, Sendable {
         let maxX = max(Double(visibleFrame.minX), Double(visibleFrame.maxX) - Double(size.width))
         let clampedX = min(max(rawX, Double(visibleFrame.minX)), maxX)
 
-        let rawY = Double(visibleFrame.midY) - Double(size.height) / 2.0
+        let rawY = Double(visibleFrame.minY) + Double(visibleFrame.height) * centerYFraction - Double(size.height) / 2.0
         let maxY = max(Double(visibleFrame.minY), Double(visibleFrame.maxY) - Double(size.height))
         let clampedY = min(max(rawY, Double(visibleFrame.minY)), maxY)
 
         return CGPoint(x: clampedX.rounded(), y: clampedY.rounded())
+    }
+
+    /// Edge nearest to a panel whose centre is at `midX`.
+    static func nearest(toMidX midX: Double, in visibleFrame: CGRect) -> ShelfEdge {
+        midX < Double(visibleFrame.midX) ? .leading : .trailing
     }
 }

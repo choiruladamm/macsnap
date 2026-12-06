@@ -6,6 +6,7 @@ struct ShelfHeaderView: View {
     let dockedEdge: ShelfEdge
     let onToggleEdge: () -> Void
     let onClose: () -> Void
+    var onDragEnded: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 8) {
@@ -46,5 +47,10 @@ struct ShelfHeaderView: View {
         }
         .padding(.horizontal, ShelfLayout.headerHorizontalPadding)
         .frame(height: ShelfLayout.headerHeight)
+        .contentShape(.rect)
+        // Drag the header to move the shelf; on release it docks to the nearest side edge.
+        .gesture(WindowDragGesture().onEnded { _ in onDragEnded() })
+        .allowsWindowActivationEvents()
+        .help("Drag to move the shelf")
     }
 }

@@ -37,7 +37,7 @@ final class ShelfPanel: NSPanel {
     private init(store: ShelfStore) {
         self.store = store
         let screen = Self.targetScreen()
-        let initialFrame = Self.targetFrame(forItemCount: store.count, edge: store.dockedEdge, on: screen)
+        let initialFrame = Self.targetFrame(forItemCount: store.count, edge: store.dockedEdge, verticalPosition: store.verticalPosition, on: screen)
 
         super.init(
             contentRect: initialFrame,
@@ -61,7 +61,8 @@ final class ShelfPanel: NSPanel {
             rootView: ShelfView(
                 store: store,
                 onClose: { [weak self] in self?.hide() },
-                onPanelLayoutNeeded: { [weak self] in self?.updateFrameForCurrentContent(animated: true) }
+                onPanelLayoutNeeded: { [weak self] in self?.updateFrameForCurrentContent(animated: true) },
+                onDragEnded: { [weak self] in self?.dockAfterDrag() }
             )
         )
         hostingView.frame = NSRect(origin: .zero, size: initialFrame.size)
@@ -108,7 +109,7 @@ final class ShelfPanel: NSPanel {
     func show() {
         store.refreshAvailability()
         let screen = Self.targetScreen()
-        let frame = Self.targetFrame(forItemCount: store.count, edge: store.dockedEdge, on: screen)
+        let frame = Self.targetFrame(forItemCount: store.count, edge: store.dockedEdge, verticalPosition: store.verticalPosition, on: screen)
         setFrame(frame, display: true)
         invalidateShadow()
         orderFrontRegardless()
@@ -123,7 +124,7 @@ final class ShelfPanel: NSPanel {
     private func updateFrameForCurrentContent(animated: Bool) {
         guard isVisible else { return }
         let targetScreen = screen ?? Self.targetScreen()
-        let nextFrame = Self.targetFrame(forItemCount: store.count, edge: store.dockedEdge, on: targetScreen)
+        let nextFrame = Self.targetFrame(forItemCount: store.count, edge: store.dockedEdge, verticalPosition: store.verticalPosition, on: targetScreen)
         guard nextFrame != frame else { return }
 
         if !animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -142,14 +143,23 @@ final class ShelfPanel: NSPanel {
         }
     }
 
-    private static func targetFrame(forItemCount count: Int, edge: ShelfEdge, on screen: NSScreen?) -> NSRect {
+    /// After the user drags the header: dock to the nearest side of the screen the shelf is on,
+    /// keeping the height they dropped it at.
+    private func dockAfterDrag() {
+        guard let visibleFrame = (screen ?? Self.targetScreen())?.visibleFrame, visibleFrame.height > 0 else { return }
+        store.dockedEdge = ShelfEdge.nearest(toMidX: Double(frame.midX), in: visibleFrame)
+        store.verticalPosition = min(max((Double(frame.midY) - Double(visibleFrame.minY)) / Double(visibleFrame.height), 0), 1)
+        updateFrameForCurrentContent(animated: true)
+    }
+
+    private static func targetFrame(forItemCount count: Int, edge: ShelfEdge, verticalPosition: Double = 0.5, on screen: NSScreen?) -> NSRect {
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let maxHeight = min(ShelfLayout.maxPanelHeight, max(ShelfLayout.emptyPanelHeight, Double(visibleFrame.height) - 48.0))
         let size = CGSize(
             width: ShelfLayout.panelWidth,
             height: ShelfLayout.panelHeight(forItemCount: count, maxHeight: maxHeight)
         )
-        let origin = edge.panelOrigin(for: size, in: visibleFrame)
+        let origin = edge.panelOrigin(for: size, in: visibleFrame, centerYFraction: verticalPosition)
         return NSRect(origin: origin, size: size)
     }
 
