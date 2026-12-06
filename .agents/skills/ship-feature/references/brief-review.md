@@ -16,6 +16,8 @@ Review PR #<P> "<title>" (head `<sha>`, branch `<branch>`) in `<repo>`, implemen
 - <e.g. privacy: can Z leak user content into stored files?>
 - <e.g. regression risk in the fix for …>
 
+**Floating windows check** (always, for any new or changed panel): offscreen screenshots don't show where a window lands. Check that placement survives SwiftUI resizing the window after `setFrame` (AppKit keeps the top-left corner, so a panel that grows ends up off the bottom of the screen), that the panel is clamped to `visibleFrame`, and that it can still be dragged if the spec says so. Put "real on-screen position" in the device-only list.
+
 **Lightness check** (soft: report as should-fix, not must-fix, unless it's a leak or runaway CPU): anything new running while idle (timers, polling, observers, capture sessions), heavy parts not loaded lazily or not released, new dependencies, unbounded caches or per-frame allocations.
 
 **Previous round** (re-review only): findings were <list>; the fix is in `<old sha>..<new sha>`. Confirm each is fixed and nothing regressed.
