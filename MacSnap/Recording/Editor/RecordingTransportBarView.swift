@@ -32,7 +32,7 @@ struct RecordingTransportBarView: View {
                     secondStepIcon(isForward: false)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("Back 1 s")
+                .accessibilityLabel("Back 1 second")
                 .help("Back 1 s (⇧←) · ← steps one frame")
 
                 Button(
@@ -54,7 +54,7 @@ struct RecordingTransportBarView: View {
                     secondStepIcon(isForward: true)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("Forward 1 s")
+                .accessibilityLabel("Forward 1 second")
                 .help("Forward 1 s (⇧→) · → steps one frame")
             }
 
@@ -70,8 +70,12 @@ struct RecordingTransportBarView: View {
             }
 
             HStack(spacing: 4) {
-                Text(displayedCurrentTimecode)
-                    .foregroundStyle(.primary)
+                // Reserve the wider paused width so "/ total" doesn't shift on play/pause.
+                ZStack(alignment: .trailing) {
+                    Text(verbatim: "00:00 f00").hidden()
+                    Text(displayedCurrentTimecode)
+                        .foregroundStyle(.primary)
+                }
                 Text("/")
                     .foregroundStyle(.tertiary)
                 Text(Self.formatTimecode(model.totalDuration))
@@ -155,17 +159,22 @@ struct RecordingTransportBarView: View {
         return "\(twoDigits(minutes)):\(twoDigits(secs)).\(tenths)"
     }
 
-    /// Formats `seconds` as `mm:ss:ff` using integer math so single-frame steps visibly change the readout.
+    /// Formats `seconds` as `mm:ss fFF` (frame within the second) using integer math so single-frame steps
+    /// visibly change the readout. Seconds come from real time and only the frame number from the rate, so
+    /// non-integer rates (29.97, VFR fallbacks) never drift from the `mm:ss.t` readout.
     static func formatFrameTimecode(_ seconds: Double, frameRate: Double) -> String {
         let clamped = max(0.0, seconds.isFinite ? seconds : 0.0)
         let safeFrameRate = max(1.0, frameRate.isFinite ? frameRate : 60.0)
         let fps = max(1, Int(safeFrameRate.rounded()))
-        let totalFrames = Int((clamped * safeFrameRate).rounded())
-        let frame = totalFrames % fps
-        let totalSeconds = totalFrames / fps
+        var totalSeconds = Int(clamped)
+        var frame = Int(((clamped - Double(totalSeconds)) * safeFrameRate).rounded())
+        if frame >= fps {
+            frame = 0
+            totalSeconds += 1
+        }
         let minutes = totalSeconds / 60
         let secs = totalSeconds % 60
-        return "\(twoDigits(minutes)):\(twoDigits(secs)):\(twoDigits(frame))"
+        return "\(twoDigits(minutes)):\(twoDigits(secs)) f\(twoDigits(frame))"
     }
 
     private static func twoDigits(_ value: Int) -> String {

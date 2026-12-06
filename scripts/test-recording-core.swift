@@ -12592,23 +12592,25 @@ private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
         check(RecordingTransportBarView.formatTimecode(.nan) == "00:00.0", "#78: NaN tenths clamps to zero")
         check(RecordingTransportBarView.formatTimecode(.infinity) == "00:00.0", "#78: infinity tenths clamps to zero")
 
-        check(RecordingTransportBarView.formatFrameTimecode(0.0, frameRate: 60.0) == "00:00:00", "#78: 0s 60fps frame timecode")
-        check(RecordingTransportBarView.formatFrameTimecode(5.0, frameRate: 60.0) == "00:05:00", "#78: 5s 60fps frame timecode")
+        check(RecordingTransportBarView.formatFrameTimecode(0.0, frameRate: 60.0) == "00:00 f00", "#78: 0s 60fps frame timecode")
+        check(RecordingTransportBarView.formatFrameTimecode(5.0, frameRate: 60.0) == "00:05 f00", "#78: 5s 60fps frame timecode")
         check(
-            RecordingTransportBarView.formatFrameTimecode(5.0 + 1.0 / 60.0, frameRate: 60.0) == "00:05:01",
+            RecordingTransportBarView.formatFrameTimecode(5.0 + 1.0 / 60.0, frameRate: 60.0) == "00:05 f01",
             "#78: +1 frame at 60fps visibly increments frame readout"
         )
         check(
-            RecordingTransportBarView.formatFrameTimecode(5.0 + 59.0 / 60.0, frameRate: 60.0) == "00:05:59",
+            RecordingTransportBarView.formatFrameTimecode(5.0 + 59.0 / 60.0, frameRate: 60.0) == "00:05 f59",
             "#78: frame 59 at 60fps"
         )
-        check(RecordingTransportBarView.formatFrameTimecode(6.0, frameRate: 60.0) == "00:06:00", "#78: frame wraps at 60fps")
+        check(RecordingTransportBarView.formatFrameTimecode(6.0, frameRate: 60.0) == "00:06 f00", "#78: frame wraps at 60fps")
         check(
-            RecordingTransportBarView.formatFrameTimecode(1.0 + 29.0 / 30.0, frameRate: 30.0) == "00:01:29",
+            RecordingTransportBarView.formatFrameTimecode(1.0 + 29.0 / 30.0, frameRate: 30.0) == "00:01 f29",
             "#78: frame 29 at 30fps"
         )
-        check(RecordingTransportBarView.formatFrameTimecode(-1.0, frameRate: 60.0) == "00:00:00", "#78: negative frame clamps to zero")
-        check(RecordingTransportBarView.formatFrameTimecode(.nan, frameRate: 60.0) == "00:00:00", "#78: NaN frame clamps to zero")
+        check(RecordingTransportBarView.formatFrameTimecode(60.0, frameRate: 29.97) == "01:00 f00", "#78: 29.97fps frame readout at 60s")
+        check(RecordingTransportBarView.formatFrameTimecode(600.0, frameRate: 29.97) == "10:00 f00", "#78: 29.97fps frame readout keeps real seconds (no drift)")
+        check(RecordingTransportBarView.formatFrameTimecode(-1.0, frameRate: 60.0) == "00:00 f00", "#78: negative frame clamps to zero")
+        check(RecordingTransportBarView.formatFrameTimecode(.nan, frameRate: 60.0) == "00:00 f00", "#78: NaN frame clamps to zero")
 
         // Every single frame step changes the paused frame timecode cleanly without duplicate or out-of-range frames.
         let masterURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue78-step-\(UUID().uuidString).mp4")
@@ -12617,7 +12619,7 @@ private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
         model.configureForTesting(duration: 10.0)
         model.seek(to: 2.0)
         var previous = RecordingTransportBarView.formatFrameTimecode(model.currentTime, frameRate: model.frameRate)
-        check(previous == "00:02:00", "#78: initial frame timecode at 2.0s")
+        check(previous == "00:02 f00", "#78: initial frame timecode at 2.0s")
         for stepIndex in 1...62 {
             model.step(byFrames: 1)
             let next = RecordingTransportBarView.formatFrameTimecode(model.currentTime, frameRate: model.frameRate)
@@ -12625,10 +12627,10 @@ private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
             check(!next.hasSuffix(":60"), "#78: frame index never reaches 60 (\(next))")
             previous = next
         }
-        check(previous == "00:03:02", "#78: 62 frame steps from 00:02:00 reach 00:03:02 (got \(previous))")
+        check(previous == "00:03 f02", "#78: 62 frame steps from 00:02:00 reach 00:03:02 (got \(previous))")
         model.step(byFrames: -1)
         check(
-            RecordingTransportBarView.formatFrameTimecode(model.currentTime, frameRate: model.frameRate) == "00:03:01",
+            RecordingTransportBarView.formatFrameTimecode(model.currentTime, frameRate: model.frameRate) == "00:03 f01",
             "#78: backward frame step decrements readout to 00:03:01"
         )
     }
