@@ -1,27 +1,45 @@
 import SwiftUI
 
-/// Popover shown from the HUD's trash button before a take is deleted.
+/// Alert-style popover shown from the HUD's trash button before a take is deleted.
+/// Keep Recording is the default (Return); Discard is the destructive choice.
 struct RecordingHUDDiscardConfirmation: View {
     let onKeep: () -> Void
     let onDiscard: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Discard recording?")
+        VStack(spacing: 14) {
+            Image(systemName: "trash.circle.fill")
+                .symbolRenderingMode(.hierarchical)
+                .font(.system(size: 34))
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 4) {
+                Text("Discard This Recording?")
                     .font(.headline)
-                Text("This take will be deleted.")
+                Text("Everything recorded so far will be deleted. This can’t be undone.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .multilineTextAlignment(.center)
+
             HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                Button("Keep Recording", action: onKeep)
-                    .keyboardShortcut(.defaultAction)
-                Button("Discard", role: .destructive, action: onDiscard)
+                Button(action: onKeep) {
+                    Text("Keep Recording")
+                        .frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut(.defaultAction)
+
+                Button(role: .destructive, action: onDiscard) {
+                    Text("Discard")
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity)
+                }
             }
+            .controlSize(.large)
         }
-        .padding(14)
-        .frame(width: 260)
+        .padding(16)
+        .frame(width: 280)
     }
 }

@@ -79,9 +79,13 @@ struct RecordingHUDView: View {
                 .help(Self.tooltip("Stop recording", shortcut: stopShortcut))
                 .disabled(!isLive)
 
-            Button("Hide Controls", systemImage: "chevron.compact.up", action: actions.hide)
+            Divider()
+                .frame(height: 18)
+                .padding(.horizontal, 4)
+
+            Button("Hide Controls", systemImage: "eye.slash", action: actions.hide)
                 .help(Self.tooltip("Hide controls (recording continues)", shortcut: hideShortcut))
-                .padding(.trailing, 4)
+                .padding(.trailing, 6)
         }
         .labelStyle(.iconOnly)
         .buttonStyle(RecordingHUDButtonStyle())
