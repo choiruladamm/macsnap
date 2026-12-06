@@ -2,15 +2,19 @@ import AppKit
 import KeyboardShortcuts
 
 enum Hotkeys {
-    private static let names: [KeyboardShortcuts.Name] = [
+    private static let alwaysEnabledNames: [KeyboardShortcuts.Name] = [
         .captureArea, .captureWindow, .captureScreen,
-        .recordArea, .recordWindow, .recordScreen, .stopRecording,
+        .recordArea, .recordWindow, .recordScreen,
         .grabText, .grabTextFromClipboard,
         .pinLastCapture, .closeAllPins,
         .toggleShelf,
     ]
 
+    private static let allNames: [KeyboardShortcuts.Name] = alwaysEnabledNames + [.stopRecording]
+
     private static var menuGeneration = 0
+    private static var isMenuOpen = false
+    private static var isStopRecordingEnabled = false
 
     static func register() {
         KeyboardShortcuts.onKeyUp(for: .captureArea) {
@@ -31,6 +35,8 @@ enum Hotkeys {
         KeyboardShortcuts.onKeyUp(for: .recordScreen) {
             Task { await RecordingCoordinator.shared.start(.screen) }
         }
+        // Keep Stop Recording unregistered globally while idle; enable it only during active recording.
+        KeyboardShortcuts.disable(.stopRecording)
         KeyboardShortcuts.onKeyUp(for: .stopRecording) {
             Task { await RecordingCoordinator.shared.stop() }
         }
@@ -49,7 +55,19 @@ enum Hotkeys {
         KeyboardShortcuts.onKeyUp(for: .toggleShelf) {
             ShelfPanel.toggle()
         }
+        RecordingCoordinator.shared.setStopRecordingHotkeyHandler { enabled in
+            setStopRecordingEnabled(enabled)
+        }
         pauseWhileMenusAreOpen()
+    }
+
+    static func setStopRecordingEnabled(_ enabled: Bool) {
+        isStopRecordingEnabled = enabled
+        if enabled, !isMenuOpen {
+            KeyboardShortcuts.enable(.stopRecording)
+        } else {
+            KeyboardShortcuts.disable(.stopRecording)
+        }
     }
 
     /// Menu items show these shortcuts as key equivalents, so while a menu is open the item fires.
@@ -58,7 +76,8 @@ enum Hotkeys {
         Task {
             for await _ in NotificationCenter.default.notifications(named: NSMenu.didBeginTrackingNotification) {
                 menuGeneration += 1
-                KeyboardShortcuts.disable(names)
+                isMenuOpen = true
+                KeyboardShortcuts.disable(allNames)
             }
         }
         Task {
@@ -68,7 +87,11 @@ enum Hotkeys {
                 try? await Task.sleep(for: .milliseconds(400))
                 // Skip if another menu opened meanwhile; its end will re-enable.
                 if generation == menuGeneration {
-                    KeyboardShortcuts.enable(names)
+                    isMenuOpen = false
+                    KeyboardShortcuts.enable(alwaysEnabledNames)
+                    if isStopRecordingEnabled {
+                        KeyboardShortcuts.enable(.stopRecording)
+                    }
                 }
             }
         }

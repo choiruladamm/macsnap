@@ -61,6 +61,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingVideoCompositionBuilder.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportError.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportResult.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportTempCleanup.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingExporter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingGIFExporter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPhase.swift" \
@@ -79,6 +80,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/RecordingEventMonitor.swift" \
   "$ROOT_DIR/MacSnap/Recording/ScreenRecordingSession.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \
+  "$ROOT_DIR/MacSnap/Recording/MenuBarLabel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWindow.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorCoordinator.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorExportPhase.swift" \

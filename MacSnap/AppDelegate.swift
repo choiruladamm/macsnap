@@ -12,6 +12,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         SaveFolderStore.shared.postPendingFallbackNotificationIfNeeded()
         Hotkeys.register()
         RecentCapturesStore.shared.startObserving()
+        let saveFolderURL = SaveFolderStore.shared.url
+        Task { @concurrent in
+            RecordingExportTempCleanup.removeStaleFiles(in: saveFolderURL)
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

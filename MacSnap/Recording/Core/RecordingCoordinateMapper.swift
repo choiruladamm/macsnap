@@ -87,13 +87,31 @@ nonisolated struct RecordingCoordinateMapper: Equatable, Sendable {
         return (evenWidth, evenHeight)
     }
 
+    /// Computes the centered aspect-fit destination rectangle (in video pixels) where `sourceFrameCG`
+    /// is rendered inside `(videoWidth, videoHeight)`.
+    ///
+    /// Matches ScreenCaptureKit's `scalesToFit = true` + `preservesAspectRatio = true` letterboxing
+    /// when a recorded window is resized to a different aspect ratio mid-recording.
+    var contentRectInVideo: CGRect {
+        let sourceWidth = Double(sourceFrameCG.width)
+        let sourceHeight = Double(sourceFrameCG.height)
+        guard sourceWidth > 0, sourceHeight > 0 else { return .zero }
+
+        let scale = min(Double(videoWidth) / sourceWidth, Double(videoHeight) / sourceHeight)
+        let contentWidth = sourceWidth * scale
+        let contentHeight = sourceHeight * scale
+        let offsetX = (Double(videoWidth) - contentWidth) * 0.5
+        let offsetY = (Double(videoHeight) - contentHeight) * 0.5
+        return CGRect(x: offsetX, y: offsetY, width: contentWidth, height: contentHeight)
+    }
+
     /// Maps an AppKit global mouse location (`NSEvent.mouseLocation`) into encoded video pixel coordinates.
     func mapAppKitPoint(_ appKitPoint: CGPoint) -> MappedPoint {
         let cg = Self.cgPoint(fromAppKitPoint: appKitPoint, primaryDisplayHeight: primaryDisplayHeight)
         return mapCGPoint(cg)
     }
 
-    /// Maps a CG global point directly into encoded video pixel coordinates.
+    /// Maps a CG global point directly into encoded video pixel coordinates using centered aspect-fit scaling.
     func mapCGPoint(_ cgPoint: CGPoint) -> MappedPoint {
         let sourceWidth = Double(sourceFrameCG.width)
         let sourceHeight = Double(sourceFrameCG.height)
@@ -103,15 +121,16 @@ nonisolated struct RecordingCoordinateMapper: Equatable, Sendable {
 
         let localX = Double(cgPoint.x - sourceFrameCG.origin.x)
         let localY = Double(cgPoint.y - sourceFrameCG.origin.y)
-        let scaleX = Double(videoWidth) / sourceWidth
-        let scaleY = Double(videoHeight) / sourceHeight
+        let scale = min(Double(videoWidth) / sourceWidth, Double(videoHeight) / sourceHeight)
+        let offsetX = (Double(videoWidth) - sourceWidth * scale) * 0.5
+        let offsetY = (Double(videoHeight) - sourceHeight * scale) * 0.5
 
-        let pixelX = localX * scaleX
-        let pixelY = localY * scaleY
-        let inside = pixelX >= 0
-            && pixelX <= Double(videoWidth)
-            && pixelY >= 0
-            && pixelY <= Double(videoHeight)
+        let pixelX = offsetX + localX * scale
+        let pixelY = offsetY + localY * scale
+        let inside = localX >= 0
+            && localX <= sourceWidth
+            && localY >= 0
+            && localY <= sourceHeight
 
         return MappedPoint(x: pixelX, y: pixelY, insideFrame: inside)
     }

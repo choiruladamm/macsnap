@@ -63,6 +63,8 @@ nonisolated enum RecordingVideoCompositionBuilder {
         composition.customVideoCompositorClass = RecordingVideoCompositor.self
         composition.renderSize = renderPlan.outputSize
         composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        // Render at constant 1/fps intervals even when the VFR ScreenCaptureKit master holds static frames.
+        composition.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
         composition.instructions = [instruction]
         return composition
     }

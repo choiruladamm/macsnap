@@ -203,7 +203,10 @@ final class RecordingEditorModel {
             self.totalDuration = loaded.duration.seconds
             self.assetDuration = loaded.duration
             self.sourceSize = loaded.naturalSize
-            self.frameRate = loaded.frameRate
+            self.frameRate = RecordingRenderPlan.resolveFrameRate(
+                eventLog: self.eventLog,
+                trackFrameRate: loaded.frameRate
+            )
             self.videoTrackID = loaded.videoTrackID
             self.hasAudioTrack = loaded.hasAudioTrack
 
