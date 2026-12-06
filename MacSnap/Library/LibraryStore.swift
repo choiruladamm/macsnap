@@ -405,6 +405,14 @@ final class LibraryStore {
                     self.items[index] = renamed
                 }
                 PinStore.shared.updateImageURL(from: item.url, to: renamed.url)
+                NotificationCenter.default.post(
+                    name: LibraryFileOperations.didRenameCaptureNotification,
+                    object: nil,
+                    userInfo: [
+                        LibraryFileOperations.oldURLUserInfoKey: item.url,
+                        LibraryFileOperations.newURLUserInfoKey: renamed.url,
+                    ]
+                )
 
                 var nextSelection = self.selectedItemIDs
                 if nextSelection.remove(item.id) != nil {
@@ -503,6 +511,13 @@ final class LibraryStore {
                 let trashedStandardizedURLs = Set(trashed.map(\.item.standardizedURL))
 
                 PinStore.shared.closePanels(for: trashedStandardizedURLs)
+                NotificationCenter.default.post(
+                    name: LibraryFileOperations.didTrashCapturesNotification,
+                    object: nil,
+                    userInfo: [
+                        LibraryFileOperations.trashedURLsUserInfoKey: Array(trashedStandardizedURLs),
+                    ]
+                )
                 self.items.removeAll { trashedIDs.contains($0.id) }
                 self.updateCounts()
                 self.updateFilteredItems()

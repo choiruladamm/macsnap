@@ -5,6 +5,7 @@ struct LibraryItemContextMenu: View {
     let items: [CaptureItem]
     let customTagNames: [String]
     let onOpen: ([CaptureItem]) -> Void
+    let onEditRecording: (CaptureItem) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
     let onRename: (CaptureItem) -> Void
@@ -31,6 +32,11 @@ struct LibraryItemContextMenu: View {
                 systemImage: "arrow.up.forward.square"
             ) {
                 onOpen(items)
+            }
+            if !isBulk, let single = items.first, single.isVideo {
+                Button("Edit Recording", systemImage: "slider.horizontal.3") {
+                    onEditRecording(single)
+                }
             }
             Button(
                 copyTitle,

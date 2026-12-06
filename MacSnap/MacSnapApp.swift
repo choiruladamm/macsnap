@@ -20,6 +20,9 @@ struct MacSnapApp: App {
                 onOpenLibrary: openLibrary
             )
             .labelStyle(.titleAndIcon)
+            .onAppear {
+                RecordingEditorCoordinator.shared.registerWindowOpener(openRecordingEditor)
+            }
         } label: {
             MenuBarLabel(recordingStore: RecordingCoordinator.shared)
         }
@@ -32,6 +35,17 @@ struct MacSnapApp: App {
         .restorationBehavior(.disabled)
         .handlesExternalEvents(matching: [LibraryWindow.id])
 
+        Window("Recording Editor", id: RecordingEditorWindow.id) {
+            RecordingEditorView(coordinator: RecordingEditorCoordinator.shared)
+        }
+        .defaultSize(
+            width: RecordingEditorWindow.defaultWindowWidth,
+            height: RecordingEditorWindow.defaultWindowHeight
+        )
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .handlesExternalEvents(matching: [RecordingEditorWindow.id, RecordingEditorWindow.editLastHost])
+
         Settings {
             SettingsView(saveFolder: SaveFolderStore.shared)
         }
@@ -39,6 +53,11 @@ struct MacSnapApp: App {
 
     private func openLibrary() {
         openWindow(id: LibraryWindow.id)
+        NSApplication.shared.activate()
+    }
+
+    private func openRecordingEditor() {
+        openWindow(id: RecordingEditorWindow.id)
         NSApplication.shared.activate()
     }
 }

@@ -56,6 +56,7 @@ nonisolated enum RecordingExporter {
     ///   - masterVideoURL: The F8a raw master recording (read-only).
     ///   - eventLogURL: Optional path to `<name>.events.json` (defaults to `RecordingFileNaming.eventsSidecarURL(for:)`).
     ///   - overrideSegments: Optional pre-edited segments (used by F8c editor); when `nil`, `ZoomPlanner` runs automatically.
+    ///   - trimRange: Optional non-destructive start/end trim range on the master timeline.
     ///   - outputURL: Optional explicit output URL; when `nil`, creates a collision-free `<name> (zoomed).mp4` next to the master.
     ///   - config: Codec, resolution, planner, cursor, and frame style configuration.
     ///   - allowExportWithoutEventLog: When `false` (default), an unreadable or unsupported `.events.json`
@@ -67,6 +68,7 @@ nonisolated enum RecordingExporter {
         masterVideoURL: URL,
         eventLogURL: URL? = nil,
         overrideSegments: [ZoomSegment]? = nil,
+        trimRange: RecordingTrimRange? = nil,
         outputURL: URL? = nil,
         config: RecordingExportConfig = .default,
         allowExportWithoutEventLog: Bool = false,
@@ -128,6 +130,14 @@ nonisolated enum RecordingExporter {
         exportSession.videoComposition = videoComposition
         exportSession.shouldOptimizeForNetworkUse = true
 
+        let resolvedTrim = trimRange?.clamped(to: videoInfo.duration.seconds)
+        if let resolvedTrim, resolvedTrim.isTrimmed(totalDuration: videoInfo.duration.seconds) {
+            let start = CMTime(seconds: resolvedTrim.startTime, preferredTimescale: 600)
+            let duration = CMTime(seconds: resolvedTrim.duration, preferredTimescale: 600)
+            exportSession.timeRange = CMTimeRange(start: start, duration: duration)
+        }
+        let exportedDuration = resolvedTrim?.duration ?? renderPlan.duration
+
         onProgress?(0.0)
 
         let states = exportSession.states(updateInterval: 0.1)
@@ -163,9 +173,11 @@ nonisolated enum RecordingExporter {
 
         let finalURL = try finalizeExportFile(
             tempURL: tempURL,
-            masterVideoURL: masterVideoURL,
             explicitOutputURL: outputURL,
-            moveItem: fileMover.moveItem
+            moveItem: fileMover.moveItem,
+            nextCandidateURL: { isTaken in
+                RecordingFileNaming.zoomedExportURL(for: masterVideoURL, fileExists: isTaken)
+            }
         )
 
         onProgress?(1.0)
@@ -173,17 +185,17 @@ nonisolated enum RecordingExporter {
         return RecordingExportResult(
             outputURL: finalURL,
             outputSize: renderPlan.outputSize,
-            duration: renderPlan.duration,
+            duration: exportedDuration,
             segmentCount: renderPlan.segments.count,
             warning: exportWarning
         )
     }
 
-    private static func finalizeExportFile(
+    static func finalizeExportFile(
         tempURL: URL,
-        masterVideoURL: URL,
         explicitOutputURL: URL?,
-        moveItem: @Sendable (URL, URL) throws -> Void
+        moveItem: @Sendable (URL, URL) throws -> Void,
+        nextCandidateURL: ((URL) -> Bool) -> URL
     ) throws -> URL {
         let fm = FileManager.default
 
@@ -210,7 +222,7 @@ nonisolated enum RecordingExporter {
         var lastError: Error?
 
         for _ in 0..<maxAttempts {
-            let candidate = RecordingFileNaming.zoomedExportURL(for: masterVideoURL) { url in
+            let candidate = nextCandidateURL { url in
                 let path = url.path(percentEncoded: false)
                 return attemptedPaths.contains(path) || fm.fileExists(atPath: path)
             }
@@ -229,7 +241,7 @@ nonisolated enum RecordingExporter {
 
         try? fm.removeItem(at: tempURL)
         throw RecordingExportError.exportFailed(
-            lastError?.localizedDescription ?? "Could not save exported video."
+            lastError?.localizedDescription ?? "Could not save exported file."
         )
     }
 

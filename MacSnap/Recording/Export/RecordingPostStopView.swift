@@ -93,18 +93,21 @@ struct RecordingPostStopView: View {
                         Button("Keep Original", action: model.keepOriginal)
                             .keyboardShortcut(.cancelAction)
 
+                        Button("Edit…", systemImage: "slider.horizontal.3", action: model.openInEditor)
+
                         Spacer()
 
                         Button {
                             model.startExport()
                         } label: {
                             Label(
-                                model.eventLogWarning == nil ? "Export with Auto-Zoom" : "Export Without Them",
+                                model.eventLogWarning == nil ? "Export" : "Export Without Them",
                                 systemImage: "sparkles"
                             )
                         }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
+                        .help(model.eventLogWarning == nil ? "Export with Auto-Zoom" : "Export without cursor or auto-zoom")
                     }
                 }
 

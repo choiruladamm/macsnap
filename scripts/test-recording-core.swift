@@ -1,12 +1,16 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Darwin
 import Foundation
+import ImageIO
 import ScreenCaptureKit
+import SwiftUI
 import Synchronization
+import UniformTypeIdentifiers
 
 // Standalone verification harness for F8a recording core, F8b auto-zoom planner/camera/cursor/export,
 // and Library video integration.
@@ -2401,6 +2405,1196 @@ private func testSyntheticVideoAndLibraryIntegration() async throws {
     check(fm.fileExists(atPath: renamedSidecar.path(percentEncoded: false)), "Restored events.json sidecar exists")
 }
 
+// MARK: - F8c Recording Editor Unit, E2E & Offscreen Snapshot Tests
+
+private func testEditorTrimAndSegmentOperations() {
+    print("Running testEditorTrimAndSegmentOperations...")
+
+    // 1. Trim math & clamping
+    let full = RecordingTrimRange.full(duration: 10.0)
+    checkApprox(full.startTime, 0.0, "Full trim start")
+    checkApprox(full.endTime, 10.0, "Full trim end")
+    check(!full.isTrimmed(totalDuration: 10.0), "Full range is not trimmed")
+
+    let trimmedStart = full.movingStart(to: 2.0, totalDuration: 10.0)
+    checkApprox(trimmedStart.startTime, 2.0, "Trim start moves to 2.0")
+    checkApprox(trimmedStart.duration, 8.0, "Trimmed duration is 8.0")
+    check(trimmedStart.isTrimmed(totalDuration: 10.0), "Trimmed start reports isTrimmed == true")
+
+    let trimmedBoth = trimmedStart.movingEnd(to: 6.5, totalDuration: 10.0)
+    checkApprox(trimmedBoth.endTime, 6.5, "Trim end moves to 6.5")
+    checkApprox(trimmedBoth.duration, 4.5, "Trimmed duration is 4.5")
+
+    // Cannot collapse below minDurationSeconds
+    let overStart = trimmedBoth.movingStart(to: 9.0, totalDuration: 10.0)
+    checkApprox(overStart.startTime, 6.5 - RecordingTrimRange.minDurationSeconds, tolerance: 1e-4, "Trim start stops at end - minDuration")
+    let underEnd = trimmedBoth.movingEnd(to: 0.5, totalDuration: 10.0)
+    checkApprox(underEnd.endTime, 2.0 + RecordingTrimRange.minDurationSeconds, tolerance: 1e-4, "Trim end stops at start + minDuration")
+    checkApprox(trimmedBoth.clampPlayhead(0.2), 2.0, "clampPlayhead clamps below start")
+    checkApprox(trimmedBoth.clampPlayhead(9.9), 6.5, "clampPlayhead clamps above end")
+
+    // 2. Sanitization, move, resize, add, delete
+    let segA = ZoomSegment(id: UUID(), startTime: 1.0, endTime: 3.0, zoomLevel: 1.8, focus: ZoomFocusPoint(x: 0.25, y: 0.3), source: .click)
+    let segB = ZoomSegment(id: UUID(), startTime: 6.0, endTime: 8.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.75, y: 0.7), source: .typing)
+    var project = RecordingEditProject(
+        segments: [segB, segA],
+        trimRange: .full(duration: 10.0)
+    )
+    project = project.clamped(to: 10.0)
+    check(project.segments.count == 2, "Sanitize preserves two valid segments")
+    check(project.segments[0].id == segA.id && project.segments[1].id == segB.id, "Sanitize sorts segments chronologically")
+
+    // Move segA within gap; attempt to push into segB must clamp flush to segB.startTime
+    let movedA = RecordingTimelineEditor.moveSegment(id: segA.id, toStartTime: 5.5, in: project, totalDuration: 10.0)
+    checkApprox(movedA.segments[0].startTime, 4.0, tolerance: 1e-4, "Moving segment clamps against next segment")
+    checkApprox(movedA.segments[0].endTime, 6.0, tolerance: 1e-4, "Moving segment preserves duration")
+
+    // Move segA below 0 clamps to 0
+    let movedZero = RecordingTimelineEditor.moveSegment(id: segA.id, toStartTime: -3.0, in: project, totalDuration: 10.0)
+    checkApprox(movedZero.segments[0].startTime, 0.0, tolerance: 1e-4, "Move clamps to 0")
+    checkApprox(movedZero.segments[0].endTime, 2.0, tolerance: 1e-4, "Move to 0 preserves duration")
+
+    // Resize start/end edges
+    let resizedStart = RecordingTimelineEditor.resizeSegmentStart(id: segB.id, to: 1.0, in: project, totalDuration: 10.0)
+    checkApprox(resizedStart.segments[1].startTime, segA.endTime, tolerance: 1e-4, "Resize start cannot overlap previous segment")
+    let resizedStartTooShort = RecordingTimelineEditor.resizeSegmentStart(id: segB.id, to: 7.95, in: project, totalDuration: 10.0)
+    checkApprox(
+        resizedStartTooShort.segments[1].endTime - resizedStartTooShort.segments[1].startTime,
+        RecordingTimelineEditor.minSegmentDuration,
+        tolerance: 1e-4,
+        "Resize start enforces minSegmentDuration"
+    )
+    let resizedEnd = RecordingTimelineEditor.resizeSegmentEnd(id: segA.id, to: 9.0, in: project, totalDuration: 10.0)
+    checkApprox(resizedEnd.segments[0].endTime, segB.startTime, tolerance: 1e-4, "Resize end cannot overlap next segment")
+
+    // Add segment in gap between 3.0 and 6.0
+    let (withAdded, inserted) = RecordingTimelineEditor.addSegment(
+        at: 3.5,
+        zoomLevel: 2.2,
+        focus: ZoomFocusPoint(x: 0.4, y: 0.6),
+        in: project,
+        totalDuration: 10.0
+    )
+    check(inserted != nil, "Add segment inserts into free gap")
+    check(withAdded.segments.count == 3, "Timeline now has 3 non-overlapping segments")
+    if let inserted {
+        check(inserted.source == .manual, "Inserted segment has .manual source")
+        checkApprox(inserted.startTime, 3.5, tolerance: 1e-4, "Inserted segment starts at playhead")
+        checkApprox(inserted.endTime, 5.5, tolerance: 1e-4, "Inserted segment uses default 2s duration")
+        check(withAdded.segments[0].endTime <= withAdded.segments[1].startTime, "Segments remain non-overlapping (0..1)")
+        check(withAdded.segments[1].endTime <= withAdded.segments[2].startTime, "Segments remain non-overlapping (1..2)")
+
+        // Delete inserted segment
+        let afterDelete = RecordingTimelineEditor.deleteSegment(id: inserted.id, in: withAdded)
+        check(afterDelete.segments.count == 2, "Delete removes target segment")
+    }
+
+    // Add segment when playhead is inside an existing segment falls back to nearest free gap
+    let (withFallbackAdd, fallbackInserted) = RecordingTimelineEditor.addSegment(
+        at: 1.5,
+        in: project,
+        totalDuration: 10.0
+    )
+    check(fallbackInserted != nil && withFallbackAdd.segments.count == 3, "Add at occupied playhead places in nearest available gap")
+
+    // Full timeline cannot insert another segment
+    let fullSegment = ZoomSegment(startTime: 0.0, endTime: 10.0, zoomLevel: 1.8, focus: .center, source: .manual)
+    let fullProject = RecordingEditProject(segments: [fullSegment], trimRange: .full(duration: 10.0))
+    let (_, noneInserted) = RecordingTimelineEditor.addSegment(at: 5.0, in: fullProject, totalDuration: 10.0)
+    check(noneInserted == nil, "Add returns nil when timeline has no free gap")
+
+    // Zoom level & focus clamping + preview coordinate round-trip
+    let updatedZoom = RecordingTimelineEditor.updateSegmentZoomLevel(id: segA.id, zoomLevel: 9.0, in: project)
+    checkApprox(updatedZoom.segments[0].zoomLevel, RecordingTimelineEditor.maxZoomLevel, "Zoom clamps to maxZoomLevel")
+    let updatedFocus = RecordingTimelineEditor.updateSegmentFocus(id: segA.id, focus: ZoomFocusPoint(x: -0.2, y: 1.5), in: project)
+    checkApprox(updatedFocus.segments[0].focus.x, 0.0, "Focus X clamps to [0, 1]")
+    checkApprox(updatedFocus.segments[0].focus.y, 1.0, "Focus Y clamps to [0, 1]")
+
+    let cam = CameraRect.clamped(centerX: 0.4, centerY: 0.35, zoom: 2.0)
+    let tap = ZoomFocusPoint(x: 0.75, y: 0.25)
+    let mappedVideo = RecordingTimelineEditor.focusPointFromPreviewTap(normalizedPoint: tap, cameraRect: cam)
+    let roundTrip = RecordingTimelineEditor.previewPoint(for: mappedVideo, cameraRect: cam)
+    checkApprox(roundTrip.x, tap.x, tolerance: 1e-6, "Preview tap inverse-mapping X round-trips")
+    checkApprox(roundTrip.y, tap.y, tolerance: 1e-6, "Preview tap inverse-mapping Y round-trips")
+
+    // GIF config & naming
+    let gifConfig = RecordingGIFExportConfig(maxWidth: 640, frameRate: 12, loopCount: 0)
+    let gifSize = gifConfig.resolvedOutputSize(for: CGSize(width: 1920, height: 1080))
+    check(Int(gifSize.width) == 640 && Int(gifSize.height) == 360, "GIF output size preserves 16:9 aspect (got \(gifSize))")
+    let smallGIFSize = gifConfig.resolvedOutputSize(for: CGSize(width: 320, height: 180))
+    check(Int(smallGIFSize.width) == 320 && Int(smallGIFSize.height) == 180, "GIF output does not upscale small video")
+    check(gifConfig.estimatedFrameCount(forDuration: 4.0) == 48, "GIF frame count estimate 4s @ 12fps == 48")
+    check(gifConfig.estimatedFrameCount(forDuration: 200.0) == RecordingGIFExportConfig.maxFrameCount, "GIF frame count respects cap")
+
+    let master = URL(filePath: "/tmp/Demo.mp4")
+    let gif1 = RecordingFileNaming.gifExportURL(for: master) { _ in false }
+    check(gif1.lastPathComponent == "Demo.gif", "First GIF export name is Demo.gif")
+    let gif2 = RecordingFileNaming.gifExportURL(for: master) { $0.lastPathComponent == "Demo.gif" }
+    check(gif2.lastPathComponent == "Demo 2.gif", "Second GIF export avoids collision -> Demo 2.gif")
+}
+
+private func testEditProjectFileAndVersionMigration() throws {
+    print("Running testEditProjectFileAndVersionMigration...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-f8c-proj-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let seg = ZoomSegment(
+        id: UUID(),
+        startTime: 1.2,
+        endTime: 4.0,
+        zoomLevel: 2.1,
+        focus: ZoomFocusPoint(x: 0.32, y: 0.64),
+        source: .manual
+    )
+    let original = RecordingEditProject(
+        schemaVersion: RecordingEditProject.currentSchemaVersion,
+        updatedAt: Date(timeIntervalSince1970: 1_796_500_000),
+        autoZoomEnabled: false,
+        segments: [seg],
+        trimRange: RecordingTrimRange(startTime: 0.8, endTime: 5.5),
+        cursorStyle: RecordingCursorStyle(
+            size: .extraLarge,
+            showClickHighlight: false,
+            hideWhenIdle: false,
+            idleHideDelaySeconds: 2.5,
+            smoothingEnabled: true
+        ),
+        frameStyle: RecordingFrameStyle(
+            isEnabled: true,
+            background: RecordingFrameBackgroundPreset.ocean.background,
+            paddingFraction: 0.08,
+            cornerRadius: 22.0,
+            shadowRadius: 28.0,
+            shadowOpacity: 0.4
+        ),
+        exportCodec: .hevc,
+        exportResolution: .p1080,
+        gifConfig: RecordingGIFExportConfig(maxWidth: 640, frameRate: 15, loopCount: 0)
+    )
+
+    let projectURL = tempDir.appending(path: "Clip.macsnap-edit.json")
+    try original.saveAtomically(to: projectURL)
+    let loaded = try RecordingEditProject.load(from: projectURL)
+    check(loaded == original, "v1 RecordingEditProject round-trips losslessly through JSON file")
+
+    // Legacy v0 migration (missing schemaVersion & optional fields)
+    let legacyJSON = """
+    {
+      "segments": [
+        {
+          "id": "\(seg.id.uuidString)",
+          "startTime": 1.0,
+          "endTime": 3.0,
+          "zoomLevel": 1.9,
+          "focus": { "x": 0.4, "y": 0.5 },
+          "source": "click"
+        }
+      ],
+      "trimRange": { "startTime": 0.5, "endTime": 6.0 }
+    }
+    """
+    let migrated = try RecordingEditProject.decodeJSON(Data(legacyJSON.utf8))
+    check(migrated.schemaVersion == RecordingEditProject.currentSchemaVersion, "Legacy v0 project migrates to current schema version")
+    check(migrated.segments.count == 1 && migrated.segments[0].id == seg.id, "Migrated project preserves segments")
+    checkApprox(migrated.trimRange.startTime, 0.5, "Migrated project preserves trim start")
+    checkApprox(migrated.trimRange.endTime, 6.0, "Migrated project preserves trim end")
+    check(migrated.autoZoomEnabled == true, "Migrated project defaults autoZoomEnabled to true")
+    check(migrated.cursorStyle == .default, "Migrated project fills default cursorStyle")
+    check(migrated.gifConfig == .default, "Migrated project fills default gifConfig")
+
+    // Future unsupported version throws explicit error
+    let futureJSON = """
+    { "schemaVersion": 99, "segments": [] }
+    """
+    var threwUnsupported = false
+    do {
+        _ = try RecordingEditProject.decodeJSON(Data(futureJSON.utf8))
+    } catch let error as RecordingEditProjectError {
+        threwUnsupported = (error == .unsupportedSchemaVersion(99))
+    }
+    check(threwUnsupported, "Unsupported future schemaVersion throws RecordingEditProjectError.unsupportedSchemaVersion")
+}
+
+private func testEditorModelUndoRedoAndPersistence() throws {
+    print("Running testEditorModelUndoRedoAndPersistence...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-f8c-undo-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "UndoDemo.mp4")
+    try Data("video".utf8).write(to: masterURL)
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+
+    let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: true)
+    defer { model.tearDown(undoManager: undoManager) }
+    model.configureForTesting(duration: 10.0)
+    check(model.project.segments.isEmpty, "Fresh testing model starts with 0 segments")
+
+    // 1. Add segment (synchronous undo)
+    undoManager.beginUndoGrouping()
+    model.seek(to: 2.0)
+    let added = model.addSegmentAtPlayhead(undoManager: undoManager)
+    undoManager.endUndoGrouping()
+    check(added != nil && model.project.segments.count == 1, "Add segment inserts 1 segment")
+    check(model.canUndo, "canUndo is true after adding segment")
+
+    guard let segmentID = added?.id else { return }
+
+    // 2. Interactive move coalesced into one undo group
+    undoManager.beginUndoGrouping()
+    model.beginInteractiveEdit()
+    model.previewMoveSegment(id: segmentID, toStartTime: 3.0)
+    model.previewMoveSegment(id: segmentID, toStartTime: 4.0)
+    model.commitInteractiveEdit(actionName: "Move Zoom Segment", undoManager: undoManager)
+    undoManager.endUndoGrouping()
+    checkApprox(model.project.segments[0].startTime, 4.0, tolerance: 1e-4, "Move updates segment start to 4.0")
+
+    // 3. Click preview to set focus
+    undoManager.beginUndoGrouping()
+    let didSetFocus = model.handlePreviewClick(normalizedPoint: ZoomFocusPoint(x: 0.25, y: 0.75), undoManager: undoManager)
+    undoManager.endUndoGrouping()
+    check(didSetFocus, "Preview click updates selected segment focus")
+    checkApprox(model.project.segments[0].focus.x, 0.25, tolerance: 1e-4, "Focus X updated from preview click")
+    checkApprox(model.project.segments[0].focus.y, 0.75, tolerance: 1e-4, "Focus Y updated from preview click")
+
+    // 4. Trim & style edit
+    undoManager.beginUndoGrouping()
+    model.beginInteractiveEdit()
+    model.previewTrimStart(1.5)
+    model.previewTrimEnd(8.5)
+    model.commitInteractiveEdit(actionName: "Trim", undoManager: undoManager)
+    undoManager.endUndoGrouping()
+    checkApprox(model.project.trimRange.startTime, 1.5, tolerance: 1e-4, "Trim start updated")
+    checkApprox(model.project.trimRange.endTime, 8.5, tolerance: 1e-4, "Trim end updated")
+
+    undoManager.beginUndoGrouping()
+    model.setFrameStyleEnabled(true, undoManager: undoManager)
+    undoManager.endUndoGrouping()
+    check(model.project.frameStyle.isEnabled, "Frame style enabled")
+
+    // 5. Undo step by step and verify exact restoration
+    model.performUndo(using: undoManager) // undo frame style
+    check(!model.project.frameStyle.isEnabled, "Undo restores frameStyle.isEnabled == false")
+    check(model.canRedo, "canRedo is true after undo")
+
+    model.performUndo(using: undoManager) // undo trim
+    checkApprox(model.project.trimRange.startTime, 0.0, tolerance: 1e-4, "Undo restores trim start")
+    checkApprox(model.project.trimRange.endTime, 10.0, tolerance: 1e-4, "Undo restores trim end")
+
+    model.performUndo(using: undoManager) // undo focus
+    checkApprox(model.project.segments[0].focus.x, 0.5, tolerance: 1e-4, "Undo restores original focus X")
+
+    model.performUndo(using: undoManager) // undo move
+    checkApprox(model.project.segments[0].startTime, 2.0, tolerance: 1e-4, "Undo restores original segment start")
+
+    model.performUndo(using: undoManager) // undo add
+    check(model.project.segments.isEmpty, "Undo removes added segment")
+
+    // 6. Redo everything back
+    for _ in 0..<5 {
+        model.performRedo(using: undoManager)
+    }
+    check(model.project.segments.count == 1, "Redo restores added segment")
+    checkApprox(model.project.segments[0].startTime, 4.0, tolerance: 1e-4, "Redo restores moved segment")
+    checkApprox(model.project.segments[0].focus.x, 0.25, tolerance: 1e-4, "Redo restores focus point")
+    checkApprox(model.project.trimRange.startTime, 1.5, tolerance: 1e-4, "Redo restores trim")
+    check(model.project.frameStyle.isEnabled, "Redo restores frame style")
+
+    // 7. Save & reload from disk
+    model.saveProjectNow()
+    check(fm.fileExists(atPath: model.projectFileURL.path(percentEncoded: false)), "saveProjectNow writes .macsnap-edit.json")
+    let reloaded = try RecordingEditProject.load(from: model.projectFileURL)
+    check(reloaded.segments == model.project.segments, "Reloaded project matches edited segments")
+    check(reloaded.trimRange == model.project.trimRange, "Reloaded project matches trimRange")
+    check(reloaded.frameStyle == model.project.frameStyle, "Reloaded project matches frameStyle")
+
+    // 8. J/K/L shuttle state transitions
+    model.shuttleForward()
+    checkApprox(Double(model.playbackRate), 1.0, "L once -> 1x")
+    model.shuttleForward()
+    checkApprox(Double(model.playbackRate), 2.0, "L twice -> 2x")
+    model.shuttleForward()
+    checkApprox(Double(model.playbackRate), 4.0, "L thrice -> 4x")
+    model.pause()
+    checkApprox(Double(model.playbackRate), 0.0, "K -> 0x")
+    model.seek(to: 5.0)
+    model.shuttleBackward()
+    checkApprox(Double(model.playbackRate), -1.0, "J once -> -1x")
+    model.shuttleBackward()
+    checkApprox(Double(model.playbackRate), -2.0, "J twice -> -2x")
+    model.pause()
+}
+
+private func testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: URL?) async throws {
+    print("Running testEndToEndEditorExportMP4AndGIF...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-f8c-e2e-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let width = 960
+    let height = 540
+    let fps = 30
+    let duration = 6.0
+    let frameCount = Int(duration) * fps
+
+    let masterURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 02.15.00.mp4")
+    try await generateSyntheticMP4(
+        at: masterURL,
+        width: width,
+        height: height,
+        fps: fps,
+        frameCount: frameCount,
+        includeAudioTone: true,
+        renderWorkspacePattern: true
+    )
+
+    // Initial auto-zoom event: single click at t = 0.7s on navy box (bottom-right)
+    let log = makeTestLog(
+        width: width,
+        height: height,
+        duration: duration,
+        fps: fps,
+        cursorSamples: [
+            .init(t: 0.0, x: 480, y: 270, inside: true),
+            .init(t: 0.7, x: 760, y: 405, inside: true),
+            .init(t: 3.0, x: 200, y: 135, inside: true),
+            .init(t: 5.5, x: 480, y: 270, inside: true),
+        ],
+        events: [
+            .mouseDown(t: 0.7, x: 760, y: 405, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 0.8, x: 760, y: 405, button: .left, inside: true),
+        ]
+    )
+    let eventsURL = RecordingFileNaming.eventsSidecarURL(for: masterURL)
+    try RecordingEventLogWriter.write(log, to: eventsURL)
+
+    let masterDataBefore = try Data(contentsOf: masterURL)
+    let eventsDataBefore = try Data(contentsOf: eventsURL)
+
+    // 1. Load into RecordingEditorModel (verifies AVPlayerItem preview + thumbnails + waveform)
+    let editor = RecordingEditorModel(masterVideoURL: masterURL)
+    await editor.load()
+    check(editor.isLoaded, "RecordingEditorModel loaded synthetic master cleanly")
+    check(editor.hasAudioTrack, "RecordingEditorModel detected audio track")
+    check(editor.project.segments.count == 1, "RecordingEditorModel auto-planned initial segment")
+
+    let thumbs = await RecordingTimelineThumbnails.generate(for: masterURL, duration: duration, count: 10)
+    check(thumbs.count == 10, "Thumbnail strip generated 10 frames (got \(thumbs.count))")
+    let waveform = await RecordingAudioWaveformGenerator.generate(for: masterURL, bucketCount: 80)
+    check(waveform.count == 80, "Waveform generated 80 buckets (got \(waveform.count))")
+    check((waveform.max() ?? 0) > 0.2, "Audio waveform detected 440 Hz tone energy")
+
+    // 2. Apply manual edits via model: delete auto segment, add manual 2.2x segment focused on crimson top-left box,
+    //    trim to [1.0, 4.5] (3.5s output), enable Ocean frame style, persist project file.
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+    if let firstID = editor.project.segments.first?.id {
+        editor.deleteSegment(id: firstID, undoManager: undoManager)
+    }
+    check(editor.project.segments.isEmpty, "Auto segment deleted")
+
+    editor.seek(to: 2.3)
+    let manual = editor.addSegmentAtPlayhead(undoManager: undoManager)
+    check(manual != nil, "Manual zoom segment added at playhead")
+    if let manual {
+        editor.setSegmentZoomLevel(2.2, for: manual.id, undoManager: undoManager)
+        editor.setSegmentFocus(ZoomFocusPoint(x: 0.20, y: 0.25), for: manual.id, undoManager: undoManager)
+    }
+    editor.beginInteractiveEdit()
+    editor.previewTrimStart(1.0)
+    editor.previewTrimEnd(4.5)
+    editor.commitInteractiveEdit(actionName: "Trim", undoManager: undoManager)
+    editor.setFrameBackground(RecordingFrameBackgroundPreset.ocean.background, undoManager: undoManager)
+    editor.saveProjectNow()
+
+    let projectURL = RecordingFileNaming.editProjectSidecarURL(for: masterURL)
+    check(fm.fileExists(atPath: projectURL.path(percentEncoded: false)), "Project file <name>.macsnap-edit.json saved next to master")
+
+    // Reopen fresh editor model and confirm edits restored non-destructively
+    let reopened = RecordingEditorModel(masterVideoURL: masterURL)
+    await reopened.load()
+    check(reopened.project.segments.count == 1, "Reopened editor restored 1 edited zoom segment")
+    checkApprox(reopened.project.segments[0].zoomLevel, 2.2, tolerance: 1e-4, "Reopened editor restored 2.2x zoom")
+    checkApprox(reopened.project.trimRange.startTime, 1.0, tolerance: 1e-4, "Reopened editor restored trim start 1.0s")
+    checkApprox(reopened.project.trimRange.endTime, 4.5, tolerance: 1e-4, "Reopened editor restored trim end 4.5s")
+    check(reopened.project.frameStyle.isEnabled, "Reopened editor restored frame style")
+    reopened.tearDown()
+
+    // 3. Export MP4 honoring edited segments + trim (without frame style first for clean crimson magnification measurement)
+    var mp4Config = editor.project.exportConfig()
+    mp4Config.frameStyle = .none
+    let mp4Result = try await RecordingExporter.export(
+        masterVideoURL: masterURL,
+        eventLogURL: eventsURL,
+        overrideSegments: editor.project.segments,
+        trimRange: editor.project.trimRange,
+        config: mp4Config
+    )
+    check(fm.fileExists(atPath: mp4Result.outputURL.path(percentEncoded: false)), "Edited trimmed MP4 export exists")
+    let mp4Asset = AVURLAsset(url: mp4Result.outputURL)
+    let mp4Duration = try await mp4Asset.load(.duration).seconds
+    checkApprox(mp4Duration, 3.5, tolerance: 0.30, "Exported MP4 duration reflects trim [1.0, 4.5] -> ~3.5s")
+    let mp4AudioTracks = try await mp4Asset.loadTracks(withMediaType: .audio)
+    check(!mp4AudioTracks.isEmpty, "Exported trimmed MP4 preserves audio track")
+
+    // Sample frames in trimmed MP4: t=0.25s (master 1.25s -> unzoomed) vs t=2.1s (master 3.1s -> 2.2x zoom on crimson)
+    let mp4Gen = AVAssetImageGenerator(asset: mp4Asset)
+    mp4Gen.appliesPreferredTrackTransform = true
+    mp4Gen.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 30)
+    mp4Gen.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 30)
+    let unzoomedFrame = try await mp4Gen.image(at: CMTime(seconds: 0.25, preferredTimescale: 600)).image
+    let editedZoomFrame = try await mp4Gen.image(at: CMTime(seconds: 2.1, preferredTimescale: 600)).image
+    let unzoomedCrimson = crimsonPixelFraction(in: unzoomedFrame)
+    let editedZoomCrimson = crimsonPixelFraction(in: editedZoomFrame)
+    print("  F8c trimmed MP4 metrics: unzoomedCrimson=\(String(format: "%.4f", unzoomedCrimson)), editedZoomCrimson=\(String(format: "%.4f", editedZoomCrimson))")
+    check(
+        editedZoomCrimson > unzoomedCrimson * 2.5,
+        "Edited 2.2x manual segment magnifies crimson box in trimmed MP4 (\(editedZoomCrimson) vs \(unzoomedCrimson))"
+    )
+
+    // 4. Export Animated GIF honoring edited segments + trim + frame style + max width & fps
+    let gifConfig = RecordingGIFExportConfig(maxWidth: 480, frameRate: 10, loopCount: 0)
+    let gifProgress = Mutex<[Double]>([])
+    let gifResult = try await RecordingGIFExporter.export(
+        masterVideoURL: masterURL,
+        eventLogURL: eventsURL,
+        overrideSegments: editor.project.segments,
+        trimRange: editor.project.trimRange,
+        renderConfig: editor.project.exportConfig(),
+        gifConfig: gifConfig
+    ) { p in
+        gifProgress.withLock { $0.append(p) }
+    }
+    check(fm.fileExists(atPath: gifResult.outputURL.path(percentEncoded: false)), "Exported GIF exists")
+    check(gifResult.outputURL.pathExtension.lowercased() == "gif", "GIF has .gif extension")
+    check(Int(gifResult.outputSize.width) == 480 && Int(gifResult.outputSize.height) == 270, "GIF dimensions match 480x270")
+    let gifSource = CGImageSourceCreateWithURL(gifResult.outputURL as CFURL, nil)
+    check(gifSource != nil, "ImageIO can open exported GIF")
+    if let gifSource {
+        let gifType = CGImageSourceGetType(gifSource) as String?
+        check(gifType == UTType.gif.identifier, "Exported file UTI is com.compuserve.gif (got \(gifType ?? "nil"))")
+        let count = CGImageSourceGetCount(gifSource)
+        check(count >= 25 && count <= 42, "Trimmed 3.5s @ 10fps GIF frame count in range 25...42 (got \(count))")
+        if let firstFrame = CGImageSourceCreateImageAtIndex(gifSource, 0, nil) {
+            check(firstFrame.width == 480 && firstFrame.height == 270, "GIF frame pixel dimensions match 480x270")
+        }
+        if let fileProps = CGImageSourceCopyProperties(gifSource, nil) as? [CFString: Any],
+           let gifDict = fileProps[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+            let loops = gifDict[kCGImagePropertyGIFLoopCount] as? Int ?? -1
+            check(loops == 0, "GIF loop count == 0 (infinite)")
+        }
+    }
+    let gifProgValues = gifProgress.withLock { $0 }
+    check((gifProgValues.last ?? 0.0) >= 0.99, "GIF export reports completion progress")
+
+    // 5. GIF export cancellation cleanup
+    let cancelGIFURL = tempDir.appending(path: "Cancelled.gif")
+    let cancelTask = Task { @concurrent in
+        try await RecordingGIFExporter.export(
+            masterVideoURL: masterURL,
+            eventLogURL: eventsURL,
+            overrideSegments: editor.project.segments,
+            trimRange: .full(duration: duration),
+            outputURL: cancelGIFURL,
+            renderConfig: editor.project.exportConfig(),
+            gifConfig: RecordingGIFExportConfig(maxWidth: 800, frameRate: 20, loopCount: 0)
+        )
+    }
+    try await Task.sleep(for: .milliseconds(40))
+    cancelTask.cancel()
+    var gifCancelled = false
+    do {
+        _ = try await cancelTask.value
+    } catch RecordingExportError.cancelled {
+        gifCancelled = true
+    } catch is CancellationError {
+        gifCancelled = true
+    }
+    check(gifCancelled || fm.fileExists(atPath: cancelGIFURL.path(percentEncoded: false)), "GIF cancellation either cancels cleanly or completes fast without throwing unexpected error")
+    let leftoverGIFTemps = (try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil))?
+        .filter { $0.lastPathComponent.hasPrefix(".macsnap-gif-") } ?? []
+    check(leftoverGIFTemps.isEmpty, "No leftover temp GIF files remain")
+
+    // 6. Master & event log remain byte-identical
+    let masterDataAfter = try Data(contentsOf: masterURL)
+    let eventsDataAfter = try Data(contentsOf: eventsURL)
+    check(masterDataBefore == masterDataAfter, "Raw master MP4 is byte-identical after F8c edits & exports")
+    check(eventsDataBefore == eventsDataAfter, "F8a .events.json is byte-identical after F8c edits & exports")
+
+    // 7. Offscreen PR screenshots in light & dark mode (if requested)
+    if let editorScreenshotDir {
+        try fm.createDirectory(at: editorScreenshotDir, withIntermediateDirectories: true)
+        let framedPreviewGen = AVAssetImageGenerator(asset: AVURLAsset(url: masterURL))
+        framedPreviewGen.appliesPreferredTrackTransform = true
+        let rawFrame = try await framedPreviewGen.image(at: CMTime(seconds: 3.1, preferredTimescale: 600)).image
+        let frameRenderer = RecordingFrameRenderer()
+        let previewPlan = RecordingRenderPlan.make(
+            eventLog: log,
+            overrideSegments: editor.project.segments,
+            overrideOutputSize: CGSize(width: 960, height: 540),
+            sourceSize: CGSize(width: 960, height: 540),
+            duration: duration,
+            frameRate: 30,
+            config: editor.project.exportConfig()
+        )
+        let ciRendered = frameRenderer.renderFrame(sourceImage: CIImage(cgImage: rawFrame), at: 3.1, plan: previewPlan)
+        let ciCtx = CIContext()
+        let previewCGImage = ciCtx.createCGImage(ciRendered, from: CGRect(x: 0, y: 0, width: 960, height: 540))
+
+        // Build clean visual snapshot model with real thumbnails, waveform, 2 segments, trim, and Ocean frame style
+        let snapModel = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        let seg1 = ZoomSegment(startTime: 1.4, endTime: 3.3, zoomLevel: 2.2, focus: ZoomFocusPoint(x: 0.20, y: 0.25), source: .manual)
+        let seg2 = ZoomSegment(startTime: 3.9, endTime: 5.1, zoomLevel: 1.8, focus: ZoomFocusPoint(x: 0.72, y: 0.68), source: .click)
+        var snapProject = RecordingEditProject(
+            autoZoomEnabled: true,
+            segments: [seg1, seg2],
+            trimRange: RecordingTrimRange(startTime: 0.8, endTime: 5.3),
+            cursorStyle: .default,
+            frameStyle: RecordingFrameStyle(
+                isEnabled: true,
+                background: RecordingFrameBackgroundPreset.ocean.background,
+                paddingFraction: 0.06,
+                cornerRadius: 18.0,
+                shadowRadius: 24.0,
+                shadowOpacity: 0.35
+            )
+        )
+        snapProject = snapProject.clamped(to: duration)
+        snapModel.configureForTesting(
+            duration: duration,
+            sourceSize: CGSize(width: 960, height: 540),
+            eventLog: log,
+            project: snapProject,
+            thumbnails: thumbs,
+            waveformSamples: waveform
+        )
+        snapModel.selectSegment(seg1.id)
+        snapModel.seek(to: 2.5)
+
+        let workspaceView = RecordingEditorWorkspaceView(model: snapModel, previewSnapshotImage: previewCGImage)
+        try renderOffscreenView(
+            workspaceView,
+            size: CGSize(width: 1120, height: 700),
+            appearance: .aqua,
+            to: editorScreenshotDir.appending(path: "01-editor-light.png")
+        )
+        try renderOffscreenView(
+            workspaceView,
+            size: CGSize(width: 1120, height: 700),
+            appearance: .darkAqua,
+            to: editorScreenshotDir.appending(path: "02-editor-dark.png")
+        )
+
+        snapModel.exportFormat = .gif
+        let exportSheetView = RecordingExportSheetView(model: snapModel)
+            .background(Color(nsColor: .windowBackgroundColor))
+        try renderOffscreenView(
+            exportSheetView,
+            size: CGSize(width: 460, height: 320),
+            appearance: .darkAqua,
+            to: editorScreenshotDir.appending(path: "03-export-sheet-gif-dark.png")
+        )
+        print("  Saved 3 F8c editor screenshots to \(editorScreenshotDir.path(percentEncoded: false))")
+    }
+
+    editor.tearDown()
+
+    // 8. Library sidecar sync with BOTH .events.json and .macsnap-edit.json
+    try? fm.removeItem(at: mp4Result.outputURL)
+    try? fm.removeItem(at: gifResult.outputURL)
+    try? fm.removeItem(at: cancelGIFURL)
+
+    let scanned = await LibraryScanner.scan(folder: tempDir)
+    check(scanned.count == 1, "LibraryScanner ignores .events.json and .macsnap-edit.json (got \(scanned.count))")
+    if let item = scanned.first {
+        let renamed = try await LibraryFileOperations.rename(item, to: "Edited Clip")
+        let renamedEvents = RecordingFileNaming.eventsSidecarURL(for: renamed.url)
+        let renamedProject = RecordingFileNaming.editProjectSidecarURL(for: renamed.url)
+        check(fm.fileExists(atPath: renamedEvents.path(percentEncoded: false)), "Rename moves .events.json sidecar")
+        check(fm.fileExists(atPath: renamedProject.path(percentEncoded: false)), "Rename moves .macsnap-edit.json sidecar")
+        check(!fm.fileExists(atPath: projectURL.path(percentEncoded: false)), "Old .macsnap-edit.json removed after rename")
+
+        let (trashed, trashErrors) = await LibraryFileOperations.trash([renamed])
+        check(trashErrors.isEmpty && trashed.count == 1, "Trash with both sidecars succeeds")
+        check(!fm.fileExists(atPath: renamedProject.path(percentEncoded: false)), ".macsnap-edit.json moved to Trash")
+
+        let (restored, restoreErrors) = await LibraryFileOperations.restore(trashed)
+        check(restoreErrors.isEmpty && restored.count == 1, "Restore with both sidecars succeeds")
+        check(fm.fileExists(atPath: renamedProject.path(percentEncoded: false)), ".macsnap-edit.json restored from Trash")
+    }
+}
+
+private func testEditorC1SliderUndoSessionsAndDiscreteEdits() throws {
+    print("Running testEditorC1SliderUndoSessionsAndDiscreteEdits...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-c1-sliders-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "SliderDemo.mp4")
+    try Data("video".utf8).write(to: masterURL)
+
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+    let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+    defer { model.tearDown(undoManager: undoManager) }
+    model.configureForTesting(duration: 10.0)
+
+    // Enable frame style so padding/corner/shadow values are exercised
+    model.setFrameStyleEnabled(true, undoManager: undoManager)
+    let initialPadding = model.project.frameStyle.paddingFraction
+    let initialCorner = model.project.frameStyle.cornerRadius
+    let initialShadow = model.project.frameStyle.shadowRadius
+
+    // 1. Unchanged preview/discrete values are strict no-ops and never open an interactive session
+    model.previewFramePadding(initialPadding)
+    model.previewFrameCornerRadius(initialCorner)
+    model.previewFrameShadowRadius(initialShadow)
+    check(!model.isInteractiveEditActive, "Unchanged previewFrame* does not open an interactive edit session")
+
+    model.setFramePadding(initialPadding, undoManager: undoManager)
+    model.setFrameCornerRadius(initialCorner, undoManager: undoManager)
+    model.setFrameShadowRadius(initialShadow, undoManager: undoManager)
+    model.performUndo(using: undoManager) // Should undo only setFrameStyleEnabled
+    check(!model.project.frameStyle.isEnabled, "Unchanged setFrame* created 0 undo steps")
+    model.performRedo(using: undoManager)
+    check(model.project.frameStyle.isEnabled, "Redo re-enables frame style")
+
+    // 2. Preview call without beginInteractiveEdit does NOT open a dangling session
+    model.previewFramePadding(0.10)
+    check(!model.isInteractiveEditActive, "previewFramePadding does not implicitly start an interactive edit session")
+    model.previewFramePadding(initialPadding) // restore
+
+    // 3. Discrete slider changes (keyboard / VoiceOver path) produce exactly ONE undo step each
+    model.setFramePadding(0.10, undoManager: undoManager)
+    model.setFrameCornerRadius(24.0, undoManager: undoManager)
+    model.setFrameShadowRadius(32.0, undoManager: undoManager)
+    check(!model.isInteractiveEditActive, "Discrete slider edits leave no open interactive session")
+    checkApprox(model.project.frameStyle.paddingFraction, 0.10, tolerance: 1e-6, "Discrete padding applied")
+    checkApprox(model.project.frameStyle.cornerRadius, 24.0, tolerance: 1e-6, "Discrete corner radius applied")
+    checkApprox(model.project.frameStyle.shadowRadius, 32.0, tolerance: 1e-6, "Discrete shadow radius applied")
+
+    model.performUndo(using: undoManager)
+    checkApprox(model.project.frameStyle.shadowRadius, initialShadow, tolerance: 1e-6, "First undo reverts only shadow radius")
+    checkApprox(model.project.frameStyle.cornerRadius, 24.0, tolerance: 1e-6, "First undo keeps corner radius")
+    checkApprox(model.project.frameStyle.paddingFraction, 0.10, tolerance: 1e-6, "First undo keeps padding")
+
+    model.performUndo(using: undoManager)
+    checkApprox(model.project.frameStyle.cornerRadius, initialCorner, tolerance: 1e-6, "Second undo reverts only corner radius")
+    checkApprox(model.project.frameStyle.paddingFraction, 0.10, tolerance: 1e-6, "Second undo keeps padding")
+
+    model.performUndo(using: undoManager)
+    checkApprox(model.project.frameStyle.paddingFraction, initialPadding, tolerance: 1e-6, "Third undo reverts only padding")
+
+    // 4. Drag slider (begin -> multiple previews -> commit) produces exactly ONE undo step
+    model.beginInteractiveEdit()
+    check(model.isInteractiveEditActive, "beginInteractiveEdit opens session")
+    model.previewFramePadding(0.08)
+    model.previewFramePadding(0.12)
+    model.previewFramePadding(0.15)
+    model.commitInteractiveEdit(actionName: "Adjust Padding", undoManager: undoManager)
+    check(!model.isInteractiveEditActive, "commitInteractiveEdit closes session")
+    checkApprox(model.project.frameStyle.paddingFraction, 0.15, tolerance: 1e-6, "Drag committed final padding 0.15")
+
+    // Second drag commits against 0.15, not an older snapshot
+    model.beginInteractiveEdit()
+    model.previewFramePadding(0.18)
+    model.commitInteractiveEdit(actionName: "Adjust Padding", undoManager: undoManager)
+    checkApprox(model.project.frameStyle.paddingFraction, 0.18, tolerance: 1e-6, "Second drag committed 0.18")
+
+    model.performUndo(using: undoManager)
+    checkApprox(model.project.frameStyle.paddingFraction, 0.15, tolerance: 1e-6, "One undo reverts only the second drag (back to 0.15)")
+    model.performUndo(using: undoManager)
+    checkApprox(model.project.frameStyle.paddingFraction, initialPadding, tolerance: 1e-6, "Next undo reverts first drag (back to initial)")
+}
+
+private func testEditorC2UndoClearingOnSwitchAndC6ExternalUndoObservation() async throws {
+    print("Running testEditorC2UndoClearingOnSwitchAndC6ExternalUndoObservation...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-c2-c6-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let clipA = tempDir.appending(path: "Clip A.mp4")
+    let clipB = tempDir.appending(path: "Clip B.mp4")
+    try Data("a".utf8).write(to: clipA)
+    try Data("b".utf8).write(to: clipB)
+
+    let windowUndoManager = UndoManager()
+    windowUndoManager.groupsByEvent = false
+
+    // Register an unrelated target action to verify removeAllActions(withTarget:) is scoped to old model
+    final class UnrelatedTarget: NSObject {
+        var count = 0
+    }
+    let unrelated = UnrelatedTarget()
+    windowUndoManager.beginUndoGrouping()
+    windowUndoManager.registerUndo(withTarget: unrelated) { $0.count += 1 }
+    windowUndoManager.endUndoGrouping()
+
+    let modelA = RecordingEditorModel(masterVideoURL: clipA, persistsToDisk: false)
+    modelA.configureForTesting(duration: 8.0)
+    modelA.observeUndoManager(windowUndoManager)
+
+    modelA.setFrameStyleEnabled(true, undoManager: windowUndoManager)
+    check(modelA.canUndo, "modelA canUndo after edit")
+
+    // C6: External undo (simulating Edit menu ⌘Z directly on UndoManager) updates modelA.canUndo / canRedo
+    windowUndoManager.undo()
+    try await Task.sleep(for: .milliseconds(25))
+    check(!modelA.project.frameStyle.isEnabled, "External Edit menu undo reverted modelA")
+    check(modelA.canRedo, "C6: External undo updates modelA.canRedo == true")
+
+    windowUndoManager.redo()
+    try await Task.sleep(for: .milliseconds(25))
+    check(modelA.project.frameStyle.isEnabled, "External Edit menu redo reapplied modelA edit")
+    check(!modelA.canRedo, "C6: External redo updates modelA.canRedo == false")
+
+    // C2: Switching to Clip B clears all undo actions targeting modelA while preserving unrelated target
+    windowUndoManager.removeAllActions(withTarget: modelA)
+    modelA.tearDown(undoManager: windowUndoManager)
+
+    let modelB = RecordingEditorModel(masterVideoURL: clipB, persistsToDisk: false)
+    defer { modelB.tearDown(undoManager: windowUndoManager) }
+    modelB.configureForTesting(duration: 8.0)
+    modelB.observeUndoManager(windowUndoManager)
+
+    // Executing undo now should only touch `unrelated`, never `modelA`
+    let stateBefore = modelA.project.frameStyle.isEnabled
+    windowUndoManager.undo()
+    try await Task.sleep(for: .milliseconds(25))
+    check(unrelated.count == 1, "Unrelated undo target remained intact")
+    check(modelA.project.frameStyle.isEnabled == stateBefore, "C2: Torn-down modelA received no undo action")
+    check(!windowUndoManager.canUndo, "C2: No leftover modelA actions remain on window undo stack")
+    check(!modelB.canUndo, "C2: modelB synced canUndo == false after switching")
+}
+
+private func testEditorC3UnreadableProjectProtectionAndB4Banner() async throws {
+    print("Running testEditorC3UnreadableProjectProtectionAndB4Banner...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-c3-b4-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "Quarterly Walkthrough.mp4")
+    try await generateSyntheticMP4(
+        at: masterURL,
+        width: 640,
+        height: 360,
+        fps: 30,
+        frameCount: 60,
+        includeAudioTone: false,
+        renderWorkspacePattern: false
+    )
+
+    let projectURL = RecordingFileNaming.editProjectSidecarURL(for: masterURL)
+    let eventsURL = RecordingFileNaming.eventsSidecarURL(for: masterURL)
+
+    // 1. Corrupt project file + corrupt event log -> editor surfaces both errors and does NOT overwrite project
+    let corruptProjectBytes = Data("{ not valid json !!!".utf8)
+    try corruptProjectBytes.write(to: projectURL)
+    try Data("{ invalid events".utf8).write(to: eventsURL)
+
+    let corruptModel = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: true)
+    await corruptModel.load()
+    check(corruptModel.isLoaded, "Editor still loads video when project & event log are corrupt")
+    check(corruptModel.projectFileErrorMessage != nil, "C3: Corrupt .macsnap-edit.json sets projectFileErrorMessage")
+    check(corruptModel.isSavingDisabled, "C3: Corrupt .macsnap-edit.json disables autosave")
+    check(corruptModel.eventLogErrorMessage != nil, "B4: Corrupt .events.json surfaces eventLogErrorMessage banner")
+
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+    corruptModel.setFrameStyleEnabled(true, undoManager: undoManager)
+    corruptModel.setExportCodec(.hevc)
+    // Wait past the 350ms autosave debounce and also call saveProjectNow()
+    try await Task.sleep(for: .milliseconds(450))
+    corruptModel.saveProjectNow()
+
+    let bytesAfterAutosave = try Data(contentsOf: projectURL)
+    check(bytesAfterAutosave == corruptProjectBytes, "C3: Corrupt .macsnap-edit.json bytes are unchanged after edits and autosave tick")
+    corruptModel.tearDown(undoManager: undoManager)
+    check((try Data(contentsOf: projectURL)) == corruptProjectBytes, "C3: tearDown does not overwrite corrupt project file")
+
+    // 2. Future schemaVersion project file + future schemaVersion event log
+    let futureProjectBytes = Data("{\"schemaVersion\": 99, \"segments\": []}".utf8)
+    try futureProjectBytes.write(to: projectURL)
+    try Data("{\"schemaVersion\": 99, \"createdAt\": \"2026-12-06T00:00:00Z\"}".utf8).write(to: eventsURL)
+
+    let futureModel = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: true)
+    await futureModel.load()
+    check(futureModel.projectFileErrorMessage != nil, "C3: Future schemaVersion project sets projectFileErrorMessage")
+    check(futureModel.isSavingDisabled, "C3: Future schemaVersion project disables saving")
+    check(futureModel.eventLogErrorMessage != nil, "B4: Future schemaVersion .events.json surfaces eventLogErrorMessage banner")
+
+    futureModel.setFrameStyleEnabled(true, undoManager: undoManager)
+    try await Task.sleep(for: .milliseconds(450))
+    check((try Data(contentsOf: projectURL)) == futureProjectBytes, "C3: Future schemaVersion project file bytes unchanged after autosave tick")
+
+    // 3. Start Fresh backs up to .bak and resumes saving cleanly
+    let backupURL = futureModel.startFreshProject()
+    check(backupURL != nil, "C3: startFreshProject returns backup URL")
+    if let backupURL {
+        check(backupURL.lastPathComponent == "\(projectURL.lastPathComponent).bak", "C3: Backup file named <name>.macsnap-edit.json.bak")
+        check((try Data(contentsOf: backupURL)) == futureProjectBytes, "C3: Backup preserves exact unreadable bytes")
+    }
+    check(!futureModel.isSavingDisabled, "C3: startFreshProject re-enables saving")
+    check(futureModel.projectFileErrorMessage == nil, "C3: startFreshProject clears error banner")
+    let freshLoaded = try RecordingEditProject.load(from: projectURL)
+    check(freshLoaded.frameStyle.isEnabled, "C3: Fresh project file saved with current edits")
+    futureModel.tearDown(undoManager: undoManager)
+}
+
+private func testEditorC4LibraryRenameTrashAndMinorPersistence() async throws {
+    print("Running testEditorC4LibraryRenameTrashAndMinorPersistence...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-c4-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let originalURL = tempDir.appending(path: "Product Overview.mp4")
+    let renamedURL = tempDir.appending(path: "Release Overview.mp4")
+    try Data("video".utf8).write(to: originalURL)
+
+    var closeRequested = false
+    let model = RecordingEditorModel(
+        masterVideoURL: originalURL,
+        persistsToDisk: true,
+        onRequestClose: { closeRequested = true }
+    )
+    model.configureForTesting(duration: 10.0)
+
+    // Minor: Export setters mark hasUnsavedChanges = true and tearDown flushes within 350ms
+    model.setExportCodec(.hevc)
+    check(model.hasUnsavedChanges, "Minor: setExportCodec marks hasUnsavedChanges = true")
+    model.saveProjectNow()
+    check(!model.hasUnsavedChanges, "saveProjectNow clears hasUnsavedChanges")
+
+    model.setExportResolution(.p1080)
+    check(model.hasUnsavedChanges, "Minor: setExportResolution marks hasUnsavedChanges = true")
+    model.saveProjectNow()
+
+    model.setGIFMaxWidth(640)
+    check(model.hasUnsavedChanges, "Minor: setGIFMaxWidth marks hasUnsavedChanges = true")
+    model.saveProjectNow()
+
+    model.setGIFFrameRate(15)
+    check(model.hasUnsavedChanges, "Minor: setGIFFrameRate marks hasUnsavedChanges = true")
+
+    // Simulate Library rename on disk + notification
+    try fm.moveItem(at: originalURL, to: renamedURL)
+    let oldProjectURL = RecordingFileNaming.editProjectSidecarURL(for: originalURL)
+    let newProjectURL = RecordingFileNaming.editProjectSidecarURL(for: renamedURL)
+    if fm.fileExists(atPath: oldProjectURL.path(percentEncoded: false)) {
+        try fm.moveItem(at: oldProjectURL, to: newProjectURL)
+    }
+
+    NotificationCenter.default.post(
+        name: LibraryFileOperations.didRenameCaptureNotification,
+        object: nil,
+        userInfo: [
+            LibraryFileOperations.oldURLUserInfoKey: originalURL,
+            LibraryFileOperations.newURLUserInfoKey: renamedURL,
+        ]
+    )
+    try await Task.sleep(for: .milliseconds(30))
+
+    check(model.masterVideoURL.standardizedFileURL == renamedURL.standardizedFileURL, "C4: Rename notification updates masterVideoURL")
+    check(model.projectFileURL.standardizedFileURL == newProjectURL.standardizedFileURL, "C4: Rename notification updates projectFileURL")
+    check(model.recordingTitle == "Release Overview", "C4: Rename notification updates recordingTitle")
+
+    // Saving after rename writes to NEW project URL and does NOT recreate orphan old project file
+    model.saveProjectNow()
+    check(!fm.fileExists(atPath: oldProjectURL.path(percentEncoded: false)), "C4: Save after rename does not recreate orphan old .macsnap-edit.json")
+    check(fm.fileExists(atPath: newProjectURL.path(percentEncoded: false)), "C4: Save after rename updates renamed .macsnap-edit.json")
+    let reloaded = try RecordingEditProject.load(from: newProjectURL)
+    check(reloaded.gifConfig.frameRate == 15 && reloaded.exportCodec == .hevc, "Minor + C4: Export settings persisted to renamed project file")
+
+    // Simulate Library trash on disk + notification
+    try fm.removeItem(at: renamedURL)
+    try? fm.removeItem(at: newProjectURL)
+    NotificationCenter.default.post(
+        name: LibraryFileOperations.didTrashCapturesNotification,
+        object: nil,
+        userInfo: [
+            LibraryFileOperations.trashedURLsUserInfoKey: [renamedURL.standardizedFileURL],
+        ]
+    )
+    try await Task.sleep(for: .milliseconds(30))
+
+    check(model.wasMasterTrashed, "C4: Trash notification marks wasMasterTrashed")
+    check(closeRequested, "C4: Trash notification requests closing editor")
+    model.saveProjectNow()
+    model.tearDown()
+    check(!fm.fileExists(atPath: newProjectURL.path(percentEncoded: false)), "C4: No orphan project file recreated after trash")
+
+    // Direct missing-master guard even without trash notification
+    let missingMaster = tempDir.appending(path: "Missing Master.mp4")
+    let orphanModel = RecordingEditorModel(masterVideoURL: missingMaster, persistsToDisk: true)
+    orphanModel.configureForTesting(duration: 5.0)
+    orphanModel.setExportCodec(.hevc)
+    orphanModel.saveProjectNow()
+    orphanModel.tearDown()
+    check(
+        !fm.fileExists(atPath: RecordingFileNaming.editProjectSidecarURL(for: missingMaster).path(percentEncoded: false)),
+        "C4: Autosave/saveProjectNow refuses to create project file when master video is missing"
+    )
+}
+
+private func testGIFC5DurationCapDelayAccumulationAndB3B4() async throws {
+    print("Running testGIFC5DurationCapDelayAccumulationAndB3B4...")
+
+    // 1. GIF frame delay accumulation across frame rates (GIF89a centisecond grid)
+    var acc12 = RecordingGIFExporter.FrameDelayAccumulator(frameRate: 12)
+    var sum12 = 0.0
+    for _ in 0..<12 {
+        let d = acc12.nextDelaySeconds()
+        check(d >= 0.08 - 1e-9 && d <= 0.09 + 1e-9, "12 fps frame delay is 0.08 or 0.09 (got \(d))")
+        sum12 += d
+    }
+    checkApprox(sum12, 1.00, tolerance: 1e-6, "12 fps accumulated 12 frames total == 1.00 s exact")
+    checkApprox(acc12.totalEmittedSeconds, 1.00, tolerance: 1e-6, "12 fps accumulator tracks totalEmittedSeconds == 1.00 s")
+
+    var acc12Long = RecordingGIFExporter.FrameDelayAccumulator(frameRate: 12)
+    for _ in 0..<720 { _ = acc12Long.nextDelaySeconds() }
+    checkApprox(acc12Long.totalEmittedSeconds, 60.00, tolerance: 1e-6, "12 fps 720 frames total == 60.00 s exact (no 2.4s drift)")
+
+    var acc15 = RecordingGIFExporter.FrameDelayAccumulator(frameRate: 15)
+    for _ in 0..<900 { _ = acc15.nextDelaySeconds() }
+    checkApprox(acc15.totalEmittedSeconds, 60.00, tolerance: 1e-6, "15 fps 900 frames total == 60.00 s exact (no 3.0s drift)")
+
+    // 2. Duration cap checks (both maxDurationSeconds = 60s and maxFrameCount/fps)
+    let config12 = RecordingGIFExportConfig(maxWidth: 640, frameRate: 12, loopCount: 0)
+    checkApprox(config12.effectiveMaxDurationSeconds, 60.0, tolerance: 1e-6, "12 fps effective max duration is 60s")
+    check(!config12.exceedsDurationCap(forDuration: 60.0), "60s at 12 fps is within cap")
+    check(config12.exceedsDurationCap(forDuration: 61.0), "61s at 12 fps exceeds cap")
+
+    let config20 = RecordingGIFExportConfig(maxWidth: 640, frameRate: 20, loopCount: 0)
+    checkApprox(config20.effectiveMaxDurationSeconds, 45.0, tolerance: 1e-6, "20 fps effective max duration is 45s (900 frames / 20 fps)")
+    check(config20.exceedsDurationCap(forDuration: 46.0), "46s at 20 fps exceeds cap")
+
+    // Editor model reflects export block state for UI
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-c5-gif-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let capModel = RecordingEditorModel(masterVideoURL: tempDir.appending(path: "LongClip.mp4"), persistsToDisk: false)
+    defer { capModel.tearDown() }
+    capModel.configureForTesting(duration: 70.0)
+    capModel.exportFormat = .gif
+    check(capModel.exceedsGIFDurationCap, "C5: Editor flags 70s trimmed clip as exceeding GIF cap")
+    check(capModel.isExportBlocked, "C5: Editor blocks GIF export when over cap")
+    capModel.exportFormat = .mp4
+    check(!capModel.isExportBlocked, "C5: MP4 export is not blocked by GIF cap")
+
+    // 3. Real exporter over-cap refusal on a 50s video @ 20fps (45s cap)
+    let longMasterURL = tempDir.appending(path: "LongRecording.mp4")
+    try await generateSyntheticMP4(
+        at: longMasterURL,
+        width: 320,
+        height: 180,
+        fps: 10,
+        frameCount: 470, // 47s
+        includeAudioTone: false,
+        renderWorkspacePattern: false
+    )
+    var threwDurationLimit = false
+    do {
+        _ = try await RecordingGIFExporter.export(
+            masterVideoURL: longMasterURL,
+            trimRange: RecordingTrimRange(startTime: 0.0, endTime: 47.0),
+            gifConfig: config20
+        )
+    } catch let error as RecordingExportError {
+        if case .gifDurationExceedsLimit = error {
+            threwDurationLimit = true
+        }
+    }
+    check(threwDurationLimit, "C5: RecordingGIFExporter refuses 47s clip at 20 fps with gifDurationExceedsLimit")
+
+    // 4. Exported GIF reported duration matches actual summed GIF frame delays
+    let shortMasterURL = tempDir.appending(path: "ShortClip.mp4")
+    try await generateSyntheticMP4(
+        at: shortMasterURL,
+        width: 320,
+        height: 180,
+        fps: 30,
+        frameCount: 60, // 2.0s
+        includeAudioTone: false,
+        renderWorkspacePattern: false
+    )
+    let shortGIF = try await RecordingGIFExporter.export(
+        masterVideoURL: shortMasterURL,
+        gifConfig: RecordingGIFExportConfig(maxWidth: 320, frameRate: 12, loopCount: 0)
+    )
+    check(shortGIF.warning == RecordingExporter.missingEventLogWarning, "B4: GIF export with missing event log sets missingEventLogWarning")
+    if let source = CGImageSourceCreateWithURL(shortGIF.outputURL as CFURL, nil) {
+        let count = CGImageSourceGetCount(source)
+        var actualGIFDuration = 0.0
+        for index in 0..<count {
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+               let gifDict = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                let delay = (gifDict[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+                    ?? (gifDict[kCGImagePropertyGIFDelayTime] as? Double)
+                    ?? 0.0
+                actualGIFDuration += delay
+            }
+        }
+        checkApprox(shortGIF.duration, actualGIFDuration, tolerance: 0.02, "C5: Reported GIF duration matches summed actual frame delays")
+        checkApprox(actualGIFDuration, 2.0, tolerance: 0.15, "C5 + Minor: 2.0s @ 12fps GIF total playback time stays accurate (~2.0s, got \(actualGIFDuration))")
+    }
+
+    // 5. B4: GIF exporter refuses corrupt & future event log unless allowExportWithoutEventLog == true
+    let shortEventsURL = RecordingFileNaming.eventsSidecarURL(for: shortMasterURL)
+    try Data("{ corrupt".utf8).write(to: shortEventsURL)
+    var threwGIFCorrupt = false
+    do {
+        _ = try await RecordingGIFExporter.export(
+            masterVideoURL: shortMasterURL,
+            gifConfig: RecordingGIFExportConfig(maxWidth: 320, frameRate: 10, loopCount: 0)
+        )
+    } catch let error as RecordingExportError {
+        if case .eventLogUnreadable = error { threwGIFCorrupt = true }
+    }
+    check(threwGIFCorrupt, "B4: GIF exporter throws eventLogUnreadable on corrupt .events.json")
+
+    let fallbackGIF = try await RecordingGIFExporter.export(
+        masterVideoURL: shortMasterURL,
+        gifConfig: RecordingGIFExportConfig(maxWidth: 320, frameRate: 10, loopCount: 0),
+        allowExportWithoutEventLog: true
+    )
+    check(fallbackGIF.warning == RecordingExporter.unreadableEventLogFallbackWarning, "B4: GIF opt-in fallback sets unreadableEventLogFallbackWarning")
+
+    // 6. B3: GIF exporter cleans up hidden temp files on move failure
+    let failingMover = RecordingExporter.FileMover { _, _ in
+        throw NSError(domain: "TestMove", code: 1, userInfo: [NSLocalizedDescriptionKey: "Simulated move failure"])
+    }
+    var threwMoveFailure = false
+    do {
+        _ = try await RecordingGIFExporter.export(
+            masterVideoURL: shortMasterURL,
+            gifConfig: RecordingGIFExportConfig(maxWidth: 320, frameRate: 10, loopCount: 0),
+            allowExportWithoutEventLog: true,
+            fileMover: failingMover
+        )
+    } catch is RecordingExportError {
+        threwMoveFailure = true
+    }
+    check(threwMoveFailure, "B3: GIF exporter throws on move failure")
+    let leftoverGIFTemps = (try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil))?
+        .filter { $0.lastPathComponent.hasPrefix(".macsnap-gif-") } ?? []
+    check(leftoverGIFTemps.isEmpty, "B3: No hidden .macsnap-gif-* temp files remain after move failure")
+}
+
+private func testWaveformNonContiguousBlockBuffer() throws {
+    print("Running testWaveformNonContiguousBlockBuffer...")
+
+    // Build a non-contiguous CMBlockBuffer out of 2 separate memory segments
+    let part1: [Float] = [0.25, -0.50, 0.75]
+    let part2: [Float] = [-1.0, 0.125, 0.5]
+
+    var composite: CMBlockBuffer?
+    let createStatus = CMBlockBufferCreateEmpty(
+        allocator: kCFAllocatorDefault,
+        capacity: 2,
+        flags: 0,
+        blockBufferOut: &composite
+    )
+    check(createStatus == kCMBlockBufferNoErr && composite != nil, "Created empty composite CMBlockBuffer")
+    guard let composite else { return }
+
+    for chunk in [part1, part2] {
+        let byteCount = chunk.count * MemoryLayout<Float>.stride
+        var subBlock: CMBlockBuffer?
+        let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &subBlock
+        )
+        check(allocStatus == kCMBlockBufferNoErr && subBlock != nil, "Allocated sub-block")
+        if let subBlock {
+            chunk.withUnsafeBytes { raw in
+                guard let baseAddress = raw.baseAddress else { return }
+                _ = CMBlockBufferReplaceDataBytes(
+                    with: baseAddress,
+                    blockBuffer: subBlock,
+                    offsetIntoDestination: 0,
+                    dataLength: byteCount
+                )
+            }
+            let appendStatus = CMBlockBufferAppendBufferReference(
+                composite,
+                targetBBuf: subBlock,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0
+            )
+            check(appendStatus == kCMBlockBufferNoErr, "Appended sub-block reference")
+        }
+    }
+
+    check(!CMBlockBufferIsRangeContiguous(composite, atOffset: 0, length: 0), "Composite CMBlockBuffer is non-contiguous")
+
+    var scratch: [Float] = []
+    let count = RecordingAudioWaveformGenerator.copyFloatSamples(from: composite, into: &scratch)
+    check(count == 6, "Copied all 6 Float32 samples from non-contiguous CMBlockBuffer (got \(count))")
+    let expected = part1 + part2
+    for i in 0..<min(count, expected.count) {
+        checkApprox(Double(scratch[i]), Double(expected[i]), tolerance: 1e-6, "Non-contiguous sample[\(i)] matches")
+    }
+}
+
+private func renderOffscreenView<V: View>(
+    _ view: V,
+    size: CGSize,
+    appearance: NSAppearance.Name,
+    to url: URL
+) throws {
+    let app = NSApplication.shared
+    _ = app
+    let nsAppearance = NSAppearance(named: appearance)
+    let colorScheme: ColorScheme = (appearance == .darkAqua) ? .dark : .light
+    let wrapped = view
+        .frame(width: size.width, height: size.height)
+        .environment(\.colorScheme, colorScheme)
+
+    let hostingView = NSHostingView(rootView: wrapped)
+    hostingView.frame = CGRect(origin: .zero, size: size)
+    hostingView.appearance = nsAppearance
+    hostingView.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date.now.addingTimeInterval(0.05))
+    hostingView.layoutSubtreeIfNeeded()
+
+    guard let rep = hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds) else {
+        throw NSError(domain: "OffscreenRender", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create bitmap rep"])
+    }
+    nsAppearance?.performAsCurrentDrawingAppearance {
+        hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+    }
+    guard let pngData = rep.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "OffscreenRender", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not encode PNG"])
+    }
+    try pngData.write(to: url, options: .atomic)
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -2409,6 +3603,10 @@ struct RecordingCoreTestRunner {
         var screenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-screenshots"), flagIndex + 1 < args.count {
             screenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        var editorScreenshotDir: URL?
+        if let flagIndex = args.firstIndex(of: "--save-editor-screenshots"), flagIndex + 1 < args.count {
+            editorScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -2428,6 +3626,16 @@ struct RecordingCoreTestRunner {
             try await testExporterEventLogErrorsAndWarnings()
             try await testEndToEndAutoZoomExport(screenshotDir: screenshotDir)
             try await testSyntheticVideoAndLibraryIntegration()
+            testEditorTrimAndSegmentOperations()
+            try testEditProjectFileAndVersionMigration()
+            try testEditorModelUndoRedoAndPersistence()
+            try testEditorC1SliderUndoSessionsAndDiscreteEdits()
+            try await testEditorC2UndoClearingOnSwitchAndC6ExternalUndoObservation()
+            try await testEditorC3UnreadableProjectProtectionAndB4Banner()
+            try await testEditorC4LibraryRenameTrashAndMinorPersistence()
+            try await testGIFC5DurationCapDelayAccumulationAndB3B4()
+            try testWaveformNonContiguousBlockBuffer()
+            try await testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: editorScreenshotDir)
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
             }

@@ -13,6 +13,7 @@ struct LibraryGridItem: View {
     let thumbnailCache: ThumbnailCache
     let onSelect: (NSEvent.ModifierFlags) -> Void
     let onOpen: ([CaptureItem]) -> Void
+    let onEditRecording: (CaptureItem) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
     let onRename: (CaptureItem) -> Void
@@ -141,6 +142,7 @@ struct LibraryGridItem: View {
                 items: actionTargets,
                 customTagNames: customTagNames,
                 onOpen: onOpen,
+                onEditRecording: onEditRecording,
                 onCopy: onCopy,
                 onPin: onPin,
                 onRename: onRename,
@@ -158,6 +160,9 @@ struct LibraryGridItem: View {
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default) { onOpen(actionTargets) }
         .accessibilityAction(named: "Open") { onOpen(actionTargets) }
+        .accessibilityAction(named: "Edit Recording") {
+            if item.isVideo { onEditRecording(item) }
+        }
         .accessibilityAction(named: "Copy") { onCopy(actionTargets) }
         .accessibilityAction(named: "Pin") { onPin(actionTargets) }
         .accessibilityAction(named: "Rename") { onRename(item) }

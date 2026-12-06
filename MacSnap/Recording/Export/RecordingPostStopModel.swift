@@ -43,6 +43,7 @@ final class RecordingPostStopModel {
     @ObservationIgnored private let exportRunner: ExportRunner
     @ObservationIgnored private let notify: (String, String) -> Void
     @ObservationIgnored private let shouldShowCompletionNotification: () -> Bool
+    @ObservationIgnored private let onOpenEditor: (URL) -> Void
     @ObservationIgnored private let onDismiss: () -> Void
     @ObservationIgnored private var onDetachedFinish: (() -> Void)?
 
@@ -64,6 +65,7 @@ final class RecordingPostStopModel {
             Notifier.post(title, body: body)
         },
         shouldShowCompletionNotification: @escaping () -> Bool = { AppPreferences.showCaptureNotification },
+        onOpenEditor: @escaping (URL) -> Void = { RecordingEditorCoordinator.shared.open(masterVideoURL: $0) },
         onDismiss: @escaping () -> Void
     ) {
         let initialConfig = defaultConfig ?? configProvider()
@@ -78,6 +80,7 @@ final class RecordingPostStopModel {
         self.exportRunner = exportRunner
         self.notify = notify
         self.shouldShowCompletionNotification = shouldShowCompletionNotification
+        self.onOpenEditor = onOpenEditor
         self.onDismiss = onDismiss
     }
 
@@ -280,6 +283,14 @@ final class RecordingPostStopModel {
         cancelExport()
         cancelNonExportTasks()
         onDismiss()
+    }
+
+    func openInEditor() {
+        let targetURL = masterVideoURL
+        cancelExport()
+        cancelNonExportTasks()
+        onDismiss()
+        onOpenEditor(targetURL)
     }
 
     func dismiss() {

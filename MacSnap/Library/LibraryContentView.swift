@@ -7,6 +7,7 @@ struct LibraryContentView: View {
     let thumbnailSize: Double
     let hasScreenPermission: Bool
     @Binding var quickLookURL: URL?
+    let onEditRecording: (CaptureItem) -> Void
 
     @State private var gridWidth = 0.0
     @FocusState private var isContentFocused: Bool
@@ -199,6 +200,7 @@ struct LibraryContentView: View {
                     thumbnailCache: store.thumbnailCache,
                     onSelect: { modifiers in selectItem(item, modifiers: modifiers) },
                     onOpen: { store.open($0) },
+                    onEditRecording: onEditRecording,
                     onCopy: { store.copy($0) },
                     onPin: { store.pin($0) },
                     onRename: { store.beginRenaming($0) },
@@ -226,6 +228,7 @@ struct LibraryContentView: View {
             customTagNames: store.customTagNames,
             thumbnailCache: store.thumbnailCache,
             onOpen: { store.open($0) },
+            onEditRecording: onEditRecording,
             onCopy: { store.copy($0) },
             onPin: { store.pin($0) },
             onRename: { store.beginRenaming($0) },

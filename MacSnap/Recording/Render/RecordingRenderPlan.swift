@@ -21,6 +21,7 @@ nonisolated struct RecordingRenderPlan: Sendable {
     static func make(
         eventLog: RecordingEventLog?,
         overrideSegments: [ZoomSegment]? = nil,
+        overrideOutputSize: CGSize? = nil,
         sourceSize: CGSize,
         duration: Double,
         frameRate: Double,
@@ -28,7 +29,7 @@ nonisolated struct RecordingRenderPlan: Sendable {
     ) -> RecordingRenderPlan {
         let safeDuration = max(duration, eventLog?.video.duration ?? 0.0)
         let safeFrameRate = frameRate > 1.0 ? frameRate : Double(eventLog?.video.targetFrameRate ?? 60)
-        let outputSize = config.resolvedOutputSize(for: sourceSize)
+        let outputSize = overrideOutputSize ?? config.resolvedOutputSize(for: sourceSize)
 
         let plannedSegments: [ZoomSegment]
         if let overrideSegments {
