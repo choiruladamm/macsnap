@@ -25,6 +25,9 @@ final class RecordingHUDController {
     private var displayID: CGDirectDisplayID?
     private var isPositioning = false
     private var moveObservation: (any NSObjectProtocol)?
+    private var resizeObservation: (any NSObjectProtocol)?
+    /// Horizontal centre to keep when the HUD's width changes (e.g. the timer gains a digit).
+    private var anchorMidX: CGFloat?
 
     func show(for target: RecordingSourceTarget) {
         let panel = panel ?? makePanel()
@@ -42,6 +45,7 @@ final class RecordingHUDController {
                 visibleFrame: screen.visibleFrame,
                 savedOffset: saved
             ))
+            anchorMidX = panel.frame.midX
             isPositioning = false
         }
         if !panel.isVisible {
@@ -124,12 +128,30 @@ final class RecordingHUDController {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.saveCurrentPosition() }
         }
+        resizeObservation = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.keepHorizontalCentre() }
+        }
         return panel
+    }
+
+    private func keepHorizontalCentre() {
+        guard !isPositioning, let panel, let anchorMidX else { return }
+        let x = (anchorMidX - panel.frame.width / 2).rounded()
+        guard abs(panel.frame.minX - x) >= 0.5 else { return }
+        isPositioning = true
+        panel.setFrameOrigin(CGPoint(x: x, y: panel.frame.minY))
+        isPositioning = false
     }
 
     /// Remembers where the user dragged the HUD, per display, relative to that display's visible frame.
     private func saveCurrentPosition() {
-        guard !isPositioning, let panel, let displayID,
+        guard !isPositioning, let panel else { return }
+        anchorMidX = panel.frame.midX
+        guard let displayID,
               let screen = NSScreen.screens.first(where: { Self.displayID(for: $0) == displayID }) else { return }
         let offset = [
             Double(panel.frame.minX - screen.visibleFrame.minX),

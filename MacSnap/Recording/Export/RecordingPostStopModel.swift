@@ -106,6 +106,10 @@ final class RecordingPostStopModel {
     }
 
     var zoomSummaryText: String {
+        // An export can hit an unreadable log after planning succeeded, so the error wins over the count.
+        if phase.isEventLogError {
+            return "Cursor & zoom data unreadable"
+        }
         guard let detectedSegmentCount else {
             return "Analyzing zoom…"
         }
@@ -113,8 +117,6 @@ final class RecordingPostStopModel {
             return "1 zoom moment"
         } else if detectedSegmentCount > 1 {
             return "\(detectedSegmentCount) zoom moments"
-        } else if case .eventLogError = phase {
-            return "Cursor & zoom data unreadable"
         } else if eventLogWarning != nil {
             return "No cursor or zoom data"
         } else {
@@ -125,7 +127,7 @@ final class RecordingPostStopModel {
     /// One line under the title: "0:25 · 2 zoom moments · Follow".
     var metaText: String {
         var parts = [formattedDuration, zoomSummaryText]
-        if detectedSegmentCount.map({ $0 > 0 }) ?? false {
+        if detectedSegmentCount.map({ $0 > 0 }) ?? false, !phase.isEventLogError {
             parts.append(zoomStyle == .follow ? "Follow" : "Clicks")
         }
         return parts.joined(separator: " · ")

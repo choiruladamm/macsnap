@@ -24,7 +24,7 @@ nonisolated enum RecordingExportError: LocalizedError, Equatable, Sendable {
         case let .masterFileMissing(url):
             "Recording file not found: \(url.lastPathComponent)"
         case let .eventLogUnreadable(_, reason):
-            "Cursor and zoom data couldn’t be read (\(reason))."
+            "Cursor and zoom data couldn’t be read (\(reason.hasSuffix(".") ? String(reason.dropLast()) : reason))."
         case let .eventLogUnsupportedSchemaVersion(found, maxSupported):
             "Cursor and zoom data uses a newer format (v\(found); this version of MacSnap supports up to v\(maxSupported))."
         case let .gifDurationExceedsLimit(duration, maxDuration):

@@ -11,4 +11,8 @@ enum RecordingPostStopPhase: Equatable {
     var isExporting: Bool {
         if case .exporting = self { true } else { false }
     }
+
+    var isEventLogError: Bool {
+        if case .eventLogError = self { true } else { false }
+    }
 }

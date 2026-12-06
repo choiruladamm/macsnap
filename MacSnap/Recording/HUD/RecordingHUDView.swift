@@ -64,6 +64,12 @@ struct RecordingHUDView: View {
                 isConfirmingDiscard = true
             }
             .help("Discard recording")
+            .onChange(of: status) { _, newStatus in
+                // The take ended (stop hotkey, menu, restart): don't leave the question open for the next one.
+                if newStatus == .starting {
+                    isConfirmingDiscard = false
+                }
+            }
             .popover(isPresented: $isConfirmingDiscard, arrowEdge: .bottom) {
                 RecordingHUDDiscardConfirmation(
                     onKeep: { isConfirmingDiscard = false },
