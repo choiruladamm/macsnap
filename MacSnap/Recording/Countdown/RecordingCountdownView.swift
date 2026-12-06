@@ -20,6 +20,10 @@ struct RecordingCountdownView: View {
         }
     }
 
+    /// The disc is 148 pt; the progress ring hugs its edge (5 pt inset) so it reads as the disc's outline.
+    nonisolated static let discDiameter = 148.0
+    nonisolated static let ringDiameter = 138.0
+
     nonisolated static func accessibilityLabel(for remaining: Int) -> String {
         let clamped = max(0, remaining)
         let unit = clamped == 1 ? "second" : "seconds"
@@ -35,7 +39,7 @@ struct RecordingCountdownView: View {
                             .primary.opacity(colorSchemeContrast == .increased ? 0.22 : 0.1),
                             lineWidth: 3.5
                         )
-                        .frame(width: 122, height: 122)
+                        .frame(width: Self.ringDiameter, height: Self.ringDiameter)
 
                     Circle()
                         .trim(from: 0, to: displayedProgress)
@@ -44,7 +48,7 @@ struct RecordingCountdownView: View {
                             style: StrokeStyle(lineWidth: 3.5, lineCap: .round)
                         )
                         .rotationEffect(.degrees(-90))
-                        .frame(width: 122, height: 122)
+                        .frame(width: Self.ringDiameter, height: Self.ringDiameter)
 
                     Text(remaining, format: .number)
                         .font(.system(size: 56, weight: .medium, design: .rounded))
@@ -52,7 +56,7 @@ struct RecordingCountdownView: View {
                         .foregroundStyle(.primary)
                         .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
                 }
-                .frame(width: 148, height: 148)
+                .frame(width: Self.discDiameter, height: Self.discDiameter)
                 .background {
                     plateBackground
                 }
