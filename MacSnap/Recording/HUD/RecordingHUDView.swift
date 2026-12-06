@@ -23,6 +23,7 @@ struct RecordingHUDView: View {
         var discard: () -> Void = {}
         var stop: () -> Void = {}
         var hide: () -> Void = {}
+        var selectMicrophoneDevice: (String?) -> Void = { _ in }
     }
 
     let status: Status
@@ -30,6 +31,10 @@ struct RecordingHUDView: View {
     var isPauseTransitioning = false
     var stopShortcut: String?
     var hideShortcut: String?
+    var showsMicrophoneWarning = false
+    var availableMicrophones: [RecordingAudioInputDevice] = []
+    var selectedMicrophoneDeviceID: String?
+    var diskSpaceStatus: RecordingDiskSpaceStatus = .sufficient
     var actions = Actions()
 
     @State private var isConfirmingDiscard = false
@@ -39,6 +44,27 @@ struct RecordingHUDView: View {
     }
 
     var body: some View {
+        VStack(spacing: 6) {
+            controlBar
+
+            if showsMicrophoneWarning {
+                RecordingHUDMicWarningView(
+                    selectedDeviceID: selectedMicrophoneDeviceID,
+                    devices: availableMicrophones,
+                    onSelectDevice: actions.selectMicrophoneDevice
+                )
+            }
+
+            if diskSpaceStatus.showsWarning {
+                RecordingDiskSpaceWarningView(status: diskSpaceStatus)
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Recording controls")
+    }
+
+    private var controlBar: some View {
         HStack(spacing: 2) {
             RecordingHUDStatusView(status: status, elapsedTime: elapsedTime)
                 .padding(.leading, 12)
@@ -98,8 +124,6 @@ struct RecordingHUDView: View {
         .frame(height: 40)
         .fixedSize()
         .modifier(RecordingHUDBackground())
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Recording controls")
     }
 
     private static func tooltip(_ text: String, shortcut: String?) -> String {

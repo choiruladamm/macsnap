@@ -13,6 +13,7 @@ import Synchronization
 final class RecordingMicLevelMeter {
     private(set) var level = 0.0
 
+    @ObservationIgnored var onLevelSample: ((Double) -> Void)?
     @ObservationIgnored private let worker = MicLevelSessionWorker()
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var activeDeviceID: String?
@@ -59,6 +60,7 @@ final class RecordingMicLevelMeter {
                         ? self.level * 0.35 + sample * 0.65
                         : self.level * 0.72 + sample * 0.28
                     self.level = smoothed < 0.01 ? 0.0 : min(1.0, smoothed)
+                    self.onLevelSample?(sample)
                 }
                 do {
                     try await Task.sleep(for: .milliseconds(50))

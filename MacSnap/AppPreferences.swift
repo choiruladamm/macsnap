@@ -24,6 +24,8 @@ enum AppPreferences {
     static let recordingExportResolutionKey = "recordingExportResolution"
     static let recordingFrameStyleEnabledKey = "recordingFrameStyleEnabled"
     static let recordingShowControlsKey = "recordingShowControls"
+    static let recordingHideNotificationsKey = "recordingHideNotifications"
+    static let recordingHideDesktopIconsKey = "recordingHideDesktopIcons"
 
     static let defaultCopyToClipboard = true
     static let defaultPlayCaptureSound = true
@@ -45,6 +47,8 @@ enum AppPreferences {
     static let defaultRecordingExportResolution = RecordingExportResolution.source
     static let defaultRecordingFrameStyleEnabled = false
     static let defaultRecordingShowControls = true
+    static let defaultRecordingHideNotifications = true
+    static let defaultRecordingHideDesktopIcons = false
 
     static var copyToClipboard: Bool {
         bool(forKey: copyToClipboardKey, default: defaultCopyToClipboard)
@@ -170,6 +174,21 @@ enum AppPreferences {
 
     static var recordingShowControls: Bool {
         bool(forKey: recordingShowControlsKey, default: defaultRecordingShowControls)
+    }
+
+    static var recordingHideNotifications: Bool {
+        bool(forKey: recordingHideNotificationsKey, default: defaultRecordingHideNotifications)
+    }
+
+    static var recordingHideDesktopIcons: Bool {
+        bool(forKey: recordingHideDesktopIconsKey, default: defaultRecordingHideDesktopIcons)
+    }
+
+    static var recordingCaptureFilterOptions: RecordingCaptureFilterOptions {
+        RecordingCaptureFilterOptions(
+            hideNotifications: recordingHideNotifications,
+            hideDesktopIcons: recordingHideDesktopIcons
+        )
     }
 
     static var recordingExportConfig: RecordingExportConfig {

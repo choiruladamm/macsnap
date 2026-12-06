@@ -140,10 +140,17 @@ final class RecordingHUDController {
 
     private func keepHorizontalCentre() {
         guard !isPositioning, let panel, let anchorMidX else { return }
-        let x = (anchorMidX - panel.frame.width / 2).rounded()
-        guard abs(panel.frame.minX - x) >= 0.5 else { return }
+        var x = (anchorMidX - panel.frame.width / 2).rounded()
+        var y = panel.frame.minY
+        if let screen = displayID.flatMap({ id in NSScreen.screens.first { Self.displayID(for: $0) == id } })
+            ?? Self.screen(containing: panel.frame) {
+            let visible = screen.visibleFrame
+            x = min(max(x, visible.minX + Self.edgeInset), visible.maxX - Self.edgeInset - panel.frame.width)
+            y = min(max(y, visible.minY + Self.edgeInset), visible.maxY - Self.edgeInset - panel.frame.height)
+        }
+        guard abs(panel.frame.minX - x) >= 0.5 || abs(panel.frame.minY - y) >= 0.5 else { return }
         isPositioning = true
-        panel.setFrameOrigin(CGPoint(x: x, y: panel.frame.minY))
+        panel.setFrameOrigin(CGPoint(x: x, y: y))
         isPositioning = false
     }
 

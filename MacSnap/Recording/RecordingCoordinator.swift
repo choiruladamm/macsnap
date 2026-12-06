@@ -54,6 +54,17 @@ final class RecordingCoordinator {
         var isToolbarVisible: () -> Bool = { false }
         var showToolbar: (@escaping (RecordingSourceMode) -> Void) -> Void = { _ in }
         var hideToolbar: () -> Void = {}
+        var captureFilterOptions: () -> RecordingCaptureFilterOptions = { AppPreferences.recordingCaptureFilterOptions }
+        var showAreaBorder: (RecordingSourceTarget) -> Void = { _ in }
+        var beginAreaBorderDimming: () -> Void = {}
+        var hideAreaBorder: () -> Void = {}
+        var availableDiskSpaceBytes: @Sendable (URL) -> Int64? = { _ in nil }
+        var diskSpacePollInterval: Duration = RecordingDiskSpacePolicy.recordingPollInterval
+        var availableMicrophones: () -> [RecordingAudioInputDevice] = { [] }
+        var selectedMicrophoneDeviceID: () -> String? = { nil }
+        var setSelectedMicrophoneDeviceID: (String?) -> Void = { _ in }
+        var isMicrophoneMuted: (String?) -> Bool = { _ in false }
+        var startMicrophoneLevelMonitoring: (_ deviceID: String?, _ onLevel: @escaping (Double) -> Void) -> (() -> Void) = { _, _ in {} }
 
         static var live: Dependencies {
             Dependencies(
@@ -119,6 +130,41 @@ final class RecordingCoordinator {
                 },
                 hideToolbar: {
                     RecordingToolbarController.shared.hideImmediately()
+                },
+                captureFilterOptions: { AppPreferences.recordingCaptureFilterOptions },
+                showAreaBorder: { target in
+                    RecordingAreaBorderController.shared.show(for: target)
+                },
+                beginAreaBorderDimming: {
+                    RecordingAreaBorderController.shared.beginDimmingCountdown()
+                },
+                hideAreaBorder: {
+                    RecordingAreaBorderController.shared.hide()
+                },
+                availableDiskSpaceBytes: { folderURL in
+                    RecordingDiskSpacePolicy.availableCapacityBytes(for: folderURL)
+                },
+                diskSpacePollInterval: RecordingDiskSpacePolicy.recordingPollInterval,
+                availableMicrophones: {
+                    RecordingAudioInputDevice.availableDevices()
+                },
+                selectedMicrophoneDeviceID: {
+                    AppPreferences.recordMicrophoneDeviceID
+                },
+                setSelectedMicrophoneDeviceID: { deviceID in
+                    AppPreferences.setRecordMicrophoneDeviceID(deviceID)
+                },
+                isMicrophoneMuted: { deviceID in
+                    RecordingAudioInputDevice.isDeviceMuted(uniqueID: deviceID)
+                },
+                startMicrophoneLevelMonitoring: { deviceID, onLevel in
+                    let meter = RecordingMicLevelMeter()
+                    meter.onLevelSample = onLevel
+                    meter.update(isEnabled: true, deviceID: deviceID, isAuthorized: true)
+                    return {
+                        meter.onLevelSample = nil
+                        meter.stop()
+                    }
                 }
             )
         }
@@ -131,9 +177,11 @@ final class RecordingCoordinator {
             }
             if !(state.isStarting || state.isCapturing) {
                 dismissControlsIfPresented()
+                dismissAreaBorderIfPresented()
             }
             if state.isIdle {
                 currentTarget = nil
+                diskSpaceStatus = .sufficient
             }
         }
     }
@@ -144,6 +192,14 @@ final class RecordingCoordinator {
     private(set) var isPauseTransitioning = false
     /// URL of the `.mp4` currently being recorded or finalized, excluded from Library scans until complete.
     private(set) var activeRecordingURL: URL?
+    /// Live save-volume disk space status shown on the HUD while recording.
+    private(set) var diskSpaceStatus: RecordingDiskSpaceStatus = .sufficient
+    /// True when the active microphone has been silent for 5 s, muted, or disconnected mid-recording.
+    private(set) var showsMicrophoneWarning = false
+    /// Connected audio input devices exposed to the HUD's microphone switcher.
+    private(set) var availableMicrophones: [RecordingAudioInputDevice] = []
+    /// Currently selected microphone device ID (`nil` means System Default).
+    private(set) var selectedMicrophoneDeviceID: String?
 
     @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored private var stopRecordingHotkeyHandler: ((Bool) -> Void)?
@@ -153,6 +209,11 @@ final class RecordingCoordinator {
     @ObservationIgnored private var activeSession: (any RecordingSession)?
     @ObservationIgnored private var activeContext: ActiveRecordingContext?
     @ObservationIgnored private var elapsedTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var diskSpaceMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var micDeviceObserverTask: Task<Void, Never>?
+    @ObservationIgnored private var stopMicLevelMonitoring: (() -> Void)?
+    @ObservationIgnored private var micWarningState = RecordingMicWarningState()
+    @ObservationIgnored private var lastMuteCheckTimestamp = -Double.infinity
     @ObservationIgnored private var nextAttemptID: UInt64 = 0
     @ObservationIgnored private var activeAttemptID: UInt64?
     @ObservationIgnored private var activeStartSessionTask: Task<Void, Error>?
@@ -164,6 +225,7 @@ final class RecordingCoordinator {
     /// Source of the take being started or recorded; reused by Restart.
     @ObservationIgnored private var currentTarget: RecordingSourceTarget?
     @ObservationIgnored private var areControlsPresented = false
+    @ObservationIgnored private var isAreaBorderPresented = false
     @ObservationIgnored private var pauseStartedHostTime: Double?
     /// Recorded time before the current run of the elapsed timer (paused time excluded).
     @ObservationIgnored private var elapsedBase: Duration = .zero
@@ -363,6 +425,8 @@ final class RecordingCoordinator {
         defer { isPauseTransitioning = false }
         pauseStartedHostTime = RecordingTimelineClock.currentHostTimeSeconds()
         freezeElapsedTimer()
+        micWarningState.pause()
+        syncMicrophoneWarningVisibility()
         state = .paused(startedAt: startedAt, mode: mode)
         do {
             try await session.pause()
@@ -396,6 +460,8 @@ final class RecordingCoordinator {
         }
         pauseStartedHostTime = nil
         state = .recording(startedAt: startedAt, mode: mode)
+        micWarningState.resume()
+        syncMicrophoneWarningVisibility()
         startElapsedTimer()
     }
 
@@ -459,6 +525,84 @@ final class RecordingCoordinator {
         dependencies.hideControls()
     }
 
+    private func presentAreaBorderIfNeeded() {
+        guard !isAreaBorderPresented,
+              let target = currentTarget,
+              target.mode == .area,
+              target.excludesOwnApplication else {
+            return
+        }
+        isAreaBorderPresented = true
+        dependencies.showAreaBorder(target)
+    }
+
+    private func dismissAreaBorderIfPresented() {
+        guard isAreaBorderPresented else { return }
+        isAreaBorderPresented = false
+        dependencies.hideAreaBorder()
+    }
+
+    /// Switches the active microphone mid-recording from the HUD warning without stopping the take.
+    func selectMicrophoneDevice(_ deviceID: String?) async {
+        dependencies.setSelectedMicrophoneDeviceID(deviceID)
+        availableMicrophones = dependencies.availableMicrophones()
+        selectedMicrophoneDeviceID = RecordingAudioInputDevice.resolvedDeviceID(
+            savedID: deviceID,
+            availableIDs: availableMicrophones.map(\.id)
+        )
+        let effectiveID = RecordingAudioInputDevice.effectiveDeviceID(
+            savedID: selectedMicrophoneDeviceID,
+            devices: availableMicrophones
+        )
+        micWarningState.selectDevice(effectiveID)
+        lastMuteCheckTimestamp = -Double.infinity
+        syncMicrophoneWarningVisibility()
+
+        guard state.isCapturing, activeContext?.audioMetadata.microphoneCaptured == true else { return }
+        restartMicrophoneLevelMonitor(deviceID: selectedMicrophoneDeviceID)
+        if let session = activeSession {
+            do {
+                try await session.switchMicrophone(deviceID: selectedMicrophoneDeviceID)
+            } catch {
+                Self.logger.error("Switching recording microphone failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    /// Feeds one live microphone amplitude sample into the silence/mute warning tracker.
+    func handleMicrophoneLevelSample(
+        _ level: Double,
+        at timestamp: Double = RecordingTimelineClock.currentHostTimeSeconds()
+    ) {
+        guard state.isRecording, micWarningState.isMonitoring else { return }
+        micWarningState.ingestLevel(level, at: timestamp)
+        if timestamp - lastMuteCheckTimestamp >= 1.0 {
+            lastMuteCheckTimestamp = timestamp
+            let muted = dependencies.isMicrophoneMuted(micWarningState.activeDeviceID)
+            micWarningState.handleMuteChanged(isMuted: muted)
+        }
+        syncMicrophoneWarningVisibility()
+    }
+
+    /// Processes live audio device connect/disconnect events during recording without stopping the take.
+    func handleMicrophoneDeviceListChanged(disconnectedDeviceID: String? = nil) {
+        availableMicrophones = dependencies.availableMicrophones()
+        selectedMicrophoneDeviceID = RecordingAudioInputDevice.resolvedDeviceID(
+            savedID: dependencies.selectedMicrophoneDeviceID(),
+            availableIDs: availableMicrophones.map(\.id)
+        )
+        guard micWarningState.isMonitoring else { return }
+        micWarningState.handleDeviceListChanged(
+            availableDeviceIDs: availableMicrophones.map(\.id),
+            disconnectedDeviceID: disconnectedDeviceID
+        )
+        if !micWarningState.isDisconnected {
+            let muted = dependencies.isMicrophoneMuted(micWarningState.activeDeviceID)
+            micWarningState.handleMuteChanged(isMuted: muted)
+        }
+        syncMicrophoneWarningVisibility()
+    }
+
     /// Gracefully finishes an active recording (or tears down an in-progress start) before app exit,
     /// bounded by `timeout` so termination never hangs if capture finalization stalls.
     func finishForTermination(timeout: Duration = .seconds(5)) async {
@@ -503,6 +647,8 @@ final class RecordingCoordinator {
         activeStartSessionTask = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
+        stopDiskSpaceMonitor()
+        stopMicrophoneMonitoring()
         activeContext?.eventMonitor.stop()
         activeContext = nil
         activeSession = nil
@@ -563,9 +709,10 @@ final class RecordingCoordinator {
     }
 
     private func selectTarget(for mode: RecordingSourceMode) async throws -> RecordingSourceTarget? {
+        let filterOptions = dependencies.captureFilterOptions()
         switch mode {
         case .screen:
-            return try await RecordingSourceResolver.resolveScreenTarget()
+            return try await RecordingSourceResolver.resolveScreenTarget(options: filterOptions)
         case .area:
             let overlay = RecordingAreaOverlayController()
             areaOverlay = overlay
@@ -576,7 +723,8 @@ final class RecordingCoordinator {
             guard let selection else { return nil }
             return try await RecordingSourceResolver.resolveAreaTarget(
                 areaAppKit: selection.rectAppKit,
-                on: selection.screen
+                on: selection.screen,
+                options: filterOptions
             )
         case .window:
             let windows = try await RecordingSourceResolver.selectableWindows()
@@ -617,9 +765,14 @@ final class RecordingCoordinator {
         guard isAttemptActive(attemptID) else { return }
         state = .starting(target.mode)
         currentTarget = target
-        presentControlsIfNeeded()
 
         let folderURL = dependencies.prepareSaveFolder()
+        diskSpaceStatus = RecordingDiskSpacePolicy.evaluate(
+            availableBytes: dependencies.availableDiskSpaceBytes(folderURL)
+        )
+        presentControlsIfNeeded()
+        presentAreaBorderIfNeeded()
+
         let videoURL = RecordingFileNaming.uniqueVideoURL(in: folderURL, for: .now)
         let frameRate = dependencies.recordingFrameRate()
         let audioMetadata = RecordingEventLog.AudioMetadata(
@@ -697,6 +850,13 @@ final class RecordingCoordinator {
             pauseStartedHostTime = nil
             state = .recording(startedAt: .now, mode: target.mode)
             startElapsedTimer()
+            if isAreaBorderPresented {
+                dependencies.beginAreaBorderDimming()
+            }
+            startDiskSpaceMonitor(for: folderURL, attemptID: attemptID)
+            if captureMicrophone {
+                startMicrophoneMonitoring()
+            }
 
             if let pendingError = pendingUnexpectedFailure {
                 pendingUnexpectedFailure = nil
@@ -738,7 +898,16 @@ final class RecordingCoordinator {
         await finishActiveRecording(failureMessage: error.localizedDescription)
     }
 
-    private func finishActiveRecording(failureMessage: String?, discardTake: Bool = false) async {
+    private struct StopNotice {
+        let title: String
+        let bodyPrefix: String
+    }
+
+    private func finishActiveRecording(
+        failureMessage: String?,
+        discardTake: Bool = false,
+        stopNotice: StopNotice? = nil
+    ) async {
         if let existingFinishTask = activeFinishTask {
             await existingFinishTask.value
             return
@@ -756,7 +925,12 @@ final class RecordingCoordinator {
             if discardTake {
                 await performDiscard(session: session, context: context)
             } else {
-                await performFinish(session: session, context: context, failureMessage: failureMessage)
+                await performFinish(
+                    session: session,
+                    context: context,
+                    failureMessage: failureMessage,
+                    stopNotice: stopNotice
+                )
             }
         }
         activeFinishTask = finishTask
@@ -776,6 +950,8 @@ final class RecordingCoordinator {
         elapsedTimerTask = nil
         elapsedRunStartedAt = nil
         elapsedBase = .zero
+        stopDiskSpaceMonitor()
+        stopMicrophoneMonitoring()
         context.eventMonitor.stop()
     }
 
@@ -795,7 +971,8 @@ final class RecordingCoordinator {
     private func performFinish(
         session: any RecordingSession,
         context: ActiveRecordingContext,
-        failureMessage: String?
+        failureMessage: String?,
+        stopNotice: StopNotice? = nil
     ) async {
         beginEndingTake(context)
 
@@ -859,7 +1036,12 @@ final class RecordingCoordinator {
             clearActiveRecordingURLIfMatching(context.videoURL)
             NotificationCenter.default.post(name: Self.didFinishRecordingNotification, object: context.videoURL)
 
-            if let stopErrorMessage {
+            if let stopNotice {
+                dependencies.postNotification(
+                    stopNotice.title,
+                    "\(stopNotice.bodyPrefix) Saved \(context.videoURL.lastPathComponent)."
+                )
+            } else if let stopErrorMessage {
                 dependencies.postNotification("Recording stopped early", "\(stopErrorMessage) · Saved \(context.videoURL.lastPathComponent)")
             } else if dependencies.showCaptureNotification() {
                 let folderDisplayPath = SaveFolder.displayPath(for: context.videoURL.deletingLastPathComponent())
@@ -875,7 +1057,9 @@ final class RecordingCoordinator {
             }
         } else {
             clearActiveRecordingURLIfMatching(context.videoURL)
-            if let stopErrorMessage {
+            if let stopNotice {
+                dependencies.postNotification(stopNotice.title, stopNotice.bodyPrefix)
+            } else if let stopErrorMessage {
                 dependencies.postNotification("Recording failed", stopErrorMessage)
             }
         }
@@ -914,6 +1098,126 @@ final class RecordingCoordinator {
         elapsedRunStartedAt = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
+    }
+
+    private func startDiskSpaceMonitor(for folderURL: URL, attemptID: UInt64) {
+        diskSpaceMonitorTask?.cancel()
+        let pollInterval = dependencies.diskSpacePollInterval
+        let probe = dependencies.availableDiskSpaceBytes
+        diskSpaceMonitorTask = Task { @concurrent [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: pollInterval)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
+                let available = probe(folderURL)
+                let status = RecordingDiskSpacePolicy.evaluate(availableBytes: available)
+                let shouldContinue = await MainActor.run { [weak self] () -> Bool in
+                    guard let self,
+                          self.isAttemptActive(attemptID),
+                          self.state.isCapturing else {
+                        return false
+                    }
+                    self.diskSpaceStatus = status
+                    if status.shouldStopRecording {
+                        Task { await self.handleCriticalDiskSpace(status: status, attemptID: attemptID) }
+                        return false
+                    }
+                    return true
+                }
+                if !shouldContinue { break }
+            }
+        }
+    }
+
+    private func stopDiskSpaceMonitor() {
+        diskSpaceMonitorTask?.cancel()
+        diskSpaceMonitorTask = nil
+    }
+
+    private func handleCriticalDiskSpace(status: RecordingDiskSpaceStatus, attemptID: UInt64) async {
+        guard isAttemptActive(attemptID), state.isCapturing else { return }
+        let bodyPrefix: String = if let formatted = status.formattedAvailableSpace {
+            "Free space dropped below 500 MB (\(formatted) available)."
+        } else {
+            "Free space dropped below 500 MB."
+        }
+        Self.logger.error("Stopping recording safely due to low disk space: \(bodyPrefix, privacy: .public)")
+        await finishActiveRecording(
+            failureMessage: nil,
+            stopNotice: StopNotice(title: "Recording stopped — low disk space", bodyPrefix: bodyPrefix)
+        )
+    }
+
+    private func startMicrophoneMonitoring() {
+        stopMicrophoneMonitoring()
+        availableMicrophones = dependencies.availableMicrophones()
+        let savedID = dependencies.selectedMicrophoneDeviceID()
+        selectedMicrophoneDeviceID = RecordingAudioInputDevice.resolvedDeviceID(
+            savedID: savedID,
+            availableIDs: availableMicrophones.map(\.id)
+        )
+        let effectiveID = RecordingAudioInputDevice.effectiveDeviceID(
+            savedID: selectedMicrophoneDeviceID,
+            devices: availableMicrophones
+        )
+        micWarningState.start(activeDeviceID: effectiveID)
+        lastMuteCheckTimestamp = -Double.infinity
+        if availableMicrophones.isEmpty {
+            micWarningState.handleDeviceListChanged(availableDeviceIDs: [])
+        } else {
+            let muted = dependencies.isMicrophoneMuted(effectiveID)
+            micWarningState.handleMuteChanged(isMuted: muted)
+        }
+        syncMicrophoneWarningVisibility()
+
+        restartMicrophoneLevelMonitor(deviceID: selectedMicrophoneDeviceID)
+        micDeviceObserverTask = Task { [weak self] in
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await notification in NotificationCenter.default.notifications(named: AVCaptureDevice.wasDisconnectedNotification) {
+                        let device = notification.object as? AVCaptureDevice
+                        guard device == nil || device?.hasMediaType(.audio) == true else { continue }
+                        let disconnectedID = device?.uniqueID
+                        await MainActor.run { [weak self] in
+                            self?.handleMicrophoneDeviceListChanged(disconnectedDeviceID: disconnectedID)
+                        }
+                    }
+                }
+                group.addTask {
+                    for await notification in NotificationCenter.default.notifications(named: AVCaptureDevice.wasConnectedNotification) {
+                        let device = notification.object as? AVCaptureDevice
+                        guard device == nil || device?.hasMediaType(.audio) == true else { continue }
+                        await MainActor.run { [weak self] in
+                            self?.handleMicrophoneDeviceListChanged(disconnectedDeviceID: nil)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func restartMicrophoneLevelMonitor(deviceID: String?) {
+        stopMicLevelMonitoring?()
+        stopMicLevelMonitoring = dependencies.startMicrophoneLevelMonitoring(deviceID) { [weak self] level in
+            self?.handleMicrophoneLevelSample(level)
+        }
+    }
+
+    private func stopMicrophoneMonitoring() {
+        micDeviceObserverTask?.cancel()
+        micDeviceObserverTask = nil
+        stopMicLevelMonitoring?()
+        stopMicLevelMonitoring = nil
+        micWarningState.stop()
+        lastMuteCheckTimestamp = -Double.infinity
+        syncMicrophoneWarningVisibility()
+    }
+
+    private func syncMicrophoneWarningVisibility() {
+        showsMicrophoneWarning = micWarningState.isWarningActive
     }
 
     @concurrent

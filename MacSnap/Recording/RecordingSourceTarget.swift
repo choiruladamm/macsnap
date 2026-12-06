@@ -24,4 +24,6 @@ struct RecordingSourceTarget {
     /// True when `filter` keeps MacSnap's own windows (recording controls, cards) out of the video.
     /// Window recordings capture one window only, so they always qualify.
     var excludesOwnApplication = true
+    /// Exclusion preferences active when building the display capture filter (used for mid-recording refresh).
+    var captureFilterOptions = RecordingCaptureFilterOptions()
 }

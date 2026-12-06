@@ -30,6 +30,12 @@ struct RecordingToolbarHostView: View {
     @AppStorage(AppPreferences.recordingShowControlsKey)
     private var showRecordingControls = AppPreferences.defaultRecordingShowControls
 
+    @AppStorage(AppPreferences.recordingHideNotificationsKey)
+    private var hideNotifications = AppPreferences.defaultRecordingHideNotifications
+
+    @AppStorage(AppPreferences.recordingHideDesktopIconsKey)
+    private var hideDesktopIcons = AppPreferences.defaultRecordingHideDesktopIcons
+
     private var selectedMode: RecordingSourceMode {
         RecordingSourceMode(rawValue: modeRawValue) ?? AppPreferences.defaultRecordingToolbarMode
     }
@@ -57,7 +63,10 @@ struct RecordingToolbarHostView: View {
                 isSystemAudioEnabled: recordSystemAudio,
                 countdownDuration: countdownDuration,
                 zoomStyle: zoomStyle,
-                showRecordingControls: showRecordingControls
+                showRecordingControls: showRecordingControls,
+                hideNotifications: hideNotifications,
+                hideDesktopIcons: hideDesktopIcons,
+                diskSpaceStatus: sessionModel.diskSpaceStatus
             ),
             actions: RecordingToolbarView.Actions(
                 onSelectMode: selectMode,
@@ -68,6 +77,8 @@ struct RecordingToolbarHostView: View {
                 onSelectCountdown: selectCountdown,
                 onSelectZoomStyle: selectZoomStyle,
                 onToggleShowRecordingControls: toggleShowRecordingControls,
+                onToggleHideNotifications: toggleHideNotifications,
+                onToggleHideDesktopIcons: toggleHideDesktopIcons,
                 onRecord: startRecording,
                 onClose: onClose
             )
@@ -123,6 +134,14 @@ struct RecordingToolbarHostView: View {
         showRecordingControls.toggle()
     }
 
+    private func toggleHideNotifications() {
+        hideNotifications.toggle()
+    }
+
+    private func toggleHideDesktopIcons() {
+        hideDesktopIcons.toggle()
+    }
+
     private func startRecording() {
         onRecord(selectedMode)
     }
@@ -147,6 +166,7 @@ struct RecordingToolbarHostView: View {
     }
 
     private func observeEnvironmentChanges() async {
+        let saveFolderDidChange = SaveFolder.didChangeNotification
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
@@ -161,6 +181,11 @@ struct RecordingToolbarHostView: View {
             group.addTask {
                 for await _ in NotificationCenter.default.notifications(named: AVCaptureDevice.wasDisconnectedNotification) {
                     await MainActor.run { refreshMicrophoneState() }
+                }
+            }
+            group.addTask {
+                for await _ in NotificationCenter.default.notifications(named: saveFolderDidChange) {
+                    await MainActor.run { sessionModel.refreshDiskSpace() }
                 }
             }
         }

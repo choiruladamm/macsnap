@@ -8530,6 +8530,584 @@ private func renderOffscreenAreaSelection(
     try pngData.write(to: url, options: .atomic)
 }
 
+private final class CleanRecordingsStubSession: RecordingSession {
+    let outputURL: URL
+    var stopCount = 0
+    var switchedMicrophoneDeviceIDs: [String?] = []
+    var startHostTime: Double?
+
+    init(outputURL: URL) {
+        self.outputURL = outputURL
+    }
+
+    func start() async throws {
+        try Data("clean-recording-frames".utf8).write(to: outputURL)
+        startHostTime = RecordingTimelineClock.currentHostTimeSeconds()
+    }
+
+    func stop() async -> RecordingSessionStopResult {
+        stopCount += 1
+        return RecordingSessionStopResult(timing: .init(
+            firstVideoFramePTS: nil,
+            fallbackStartHostTime: startHostTime,
+            lastVideoFramePTS: nil,
+            recordedDuration: 1.5
+        ))
+    }
+
+    func switchMicrophone(deviceID: String?) async throws {
+        switchedMicrophoneDeviceIDs.append(deviceID)
+    }
+}
+
+private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
+    print("Running testCleanRecordingsIssue49...")
+
+    // 1. Default preferences
+    check(AppPreferences.defaultRecordingHideNotifications == true, "#49: hide notifications defaults to on")
+    check(AppPreferences.defaultRecordingHideDesktopIcons == false, "#49: hide desktop icons defaults to off")
+
+    // 2. Capture-filter construction (screen & area display filters)
+    do {
+        let ownPID: pid_t = 1001
+        let ncPID: pid_t = 2002
+        let finderPID: pid_t = 3003
+        let safariPID: pid_t = 4004
+
+        let apps: [RecordingCaptureAppDescriptor] = [
+            .init(processID: ownPID, bundleIdentifier: "com.choiruladamm.macsnap"),
+            .init(processID: ncPID, bundleIdentifier: RecordingCaptureFilterPlanner.notificationCenterBundleID),
+            .init(processID: finderPID, bundleIdentifier: RecordingCaptureFilterPlanner.finderBundleID),
+            .init(processID: safariPID, bundleIdentifier: "com.apple.Safari"),
+        ]
+        let windows: [RecordingCaptureWindowDescriptor] = [
+            .init(
+                windowID: 10,
+                ownerProcessID: ncPID,
+                ownerBundleIdentifier: RecordingCaptureFilterPlanner.notificationCenterBundleID,
+                windowLayer: 23,
+                title: "Notification Center"
+            ),
+            .init(
+                windowID: 20,
+                ownerProcessID: finderPID,
+                ownerBundleIdentifier: RecordingCaptureFilterPlanner.finderBundleID,
+                windowLayer: RecordingCaptureFilterPlanner.desktopIconWindowLevel,
+                title: ""
+            ),
+            .init(
+                windowID: 21,
+                ownerProcessID: finderPID,
+                ownerBundleIdentifier: RecordingCaptureFilterPlanner.finderBundleID,
+                windowLayer: RecordingCaptureFilterPlanner.normalWindowLevel,
+                title: "Downloads"
+            ),
+            .init(
+                windowID: 30,
+                ownerProcessID: safariPID,
+                ownerBundleIdentifier: "com.apple.Safari",
+                windowLayer: RecordingCaptureFilterPlanner.normalWindowLevel,
+                title: "Apple"
+            ),
+        ]
+
+        // Both screen and area modes share RecordingCaptureFilterPlanner.select; verify every toggle combination.
+        for mode in [RecordingSourceMode.screen, .area] {
+            let defaultSel = RecordingCaptureFilterPlanner.select(
+                applications: apps,
+                windows: windows,
+                ownProcessID: ownPID,
+                options: RecordingCaptureFilterOptions(hideNotifications: true, hideDesktopIcons: false)
+            )
+            check(defaultSel.excludesOwnApplication, "#49 (\(mode.rawValue)): excludesOwnApplication is true")
+            check(defaultSel.excludedApplicationProcessIDs == [ownPID, ncPID], "#49 (\(mode.rawValue)): default excludes MacSnap and Notification Center")
+            check(defaultSel.exceptedWindowIDs.isEmpty, "#49 (\(mode.rawValue)): desktop icons not excluded when disabled")
+
+            let bothEnabled = RecordingCaptureFilterPlanner.select(
+                applications: apps,
+                windows: windows,
+                ownProcessID: ownPID,
+                options: RecordingCaptureFilterOptions(hideNotifications: true, hideDesktopIcons: true)
+            )
+            check(bothEnabled.excludesOwnApplication, "#49 (\(mode.rawValue)): MacSnap remains excluded with both enabled")
+            check(bothEnabled.excludedApplicationProcessIDs == [ownPID, ncPID], "#49 (\(mode.rawValue)): Finder is NOT excluded as an app when hiding desktop icons")
+            check(bothEnabled.exceptedWindowIDs == [20], "#49 (\(mode.rawValue)): only Finder desktop icon window is excluded; normal Finder window (21) stays visible")
+
+            let desktopOnly = RecordingCaptureFilterPlanner.select(
+                applications: apps,
+                windows: windows,
+                ownProcessID: ownPID,
+                options: RecordingCaptureFilterOptions(hideNotifications: false, hideDesktopIcons: true)
+            )
+            check(desktopOnly.excludedApplicationProcessIDs == [ownPID], "#49 (\(mode.rawValue)): Notification Center not excluded when disabled")
+            check(desktopOnly.exceptedWindowIDs == [20], "#49 (\(mode.rawValue)): desktop icons excluded independently of notifications")
+
+            let neither = RecordingCaptureFilterPlanner.select(
+                applications: apps,
+                windows: windows,
+                ownProcessID: ownPID,
+                options: RecordingCaptureFilterOptions(hideNotifications: false, hideDesktopIcons: false)
+            )
+            check(neither.excludesOwnApplication, "#49 (\(mode.rawValue)): MacSnap stays excluded when both toggles are off")
+            check(neither.excludedApplicationProcessIDs == [ownPID], "#49 (\(mode.rawValue)): only MacSnap excluded when both toggles are off")
+            check(neither.exceptedWindowIDs.isEmpty, "#49 (\(mode.rawValue)): no window exceptions when both toggles are off")
+        }
+
+        let missingSelf = RecordingCaptureFilterPlanner.select(
+            applications: apps.filter { $0.processID != ownPID },
+            windows: windows,
+            ownProcessID: ownPID,
+            options: RecordingCaptureFilterOptions(hideNotifications: true, hideDesktopIcons: true)
+        )
+        check(!missingSelf.excludesOwnApplication, "#49: excludesOwnApplication is false when own app is absent")
+        check(missingSelf.excludedApplicationProcessIDs == [ncPID], "#49: Notification Center still excluded even if own app missing")
+    }
+
+    // 3. Area border geometry (outset, edge clamping, AppKit & SwiftUI cutout coordinates)
+    do {
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let centeredArea = CGRect(x: 200, y: 150, width: 640, height: 360)
+        let panel = RecordingAreaBorderGeometry.panelFrame(forAreaAppKit: centeredArea, inDisplayFrame: display, outset: 14)
+        check(panel == CGRect(x: 186, y: 136, width: 668, height: 388), "#49: centered area border panel expands by outset on all sides")
+        let appKitCutout = RecordingAreaBorderGeometry.cutoutRect(forAreaAppKit: centeredArea, inPanelFrame: panel)
+        check(appKitCutout == CGRect(x: 14, y: 14, width: 640, height: 360), "#49: centered AppKit cutout has equal insets")
+        let swiftUICutout = RecordingAreaBorderGeometry.swiftUICutoutRect(forAreaAppKit: centeredArea, inPanelFrame: panel)
+        check(swiftUICutout == CGRect(x: 14, y: 14, width: 640, height: 360), "#49: centered SwiftUI cutout matches AppKit")
+
+        // Area touching top-left display edges clamps panel to display and keeps SwiftUI top inset at 0.
+        let topLeftArea = CGRect(x: 0, y: 700, width: 400, height: 200)
+        let clampedPanel = RecordingAreaBorderGeometry.panelFrame(forAreaAppKit: topLeftArea, inDisplayFrame: display, outset: 14)
+        check(clampedPanel == CGRect(x: 0, y: 686, width: 414, height: 214), "#49: area border panel clamps to display edges")
+        let clampedSwiftUI = RecordingAreaBorderGeometry.swiftUICutoutRect(forAreaAppKit: topLeftArea, inPanelFrame: clampedPanel)
+        check(clampedSwiftUI == CGRect(x: 0, y: 0, width: 400, height: 200), "#49: top-clamped SwiftUI cutout starts at y=0 with bottom outset below")
+
+        // Pixel verification: bright RecordingAreaBorderView must paint outside cutout and leave interior transparent.
+        let renderSize = CGSize(width: 240, height: 160)
+        let cutout = CGRect(x: 20, y: 20, width: 200, height: 120)
+        let hostingView = NSHostingView(rootView: RecordingAreaBorderView(cutoutRect: cutout, isDimmed: false)
+            .frame(width: renderSize.width, height: renderSize.height))
+        hostingView.frame = CGRect(origin: .zero, size: renderSize)
+        hostingView.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        hostingView.layoutSubtreeIfNeeded()
+        if let rep = hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds) {
+            hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+            let scaleX = Double(rep.pixelsWide) / Double(renderSize.width)
+            let scaleY = Double(rep.pixelsHigh) / Double(renderSize.height)
+            let centerColor = rep.colorAt(
+                x: Int((120.0 * scaleX).rounded()),
+                y: Int((80.0 * scaleY).rounded())
+            )
+            let innerEdgeColor = rep.colorAt(
+                x: Int((21.5 * scaleX).rounded()),
+                y: Int((21.5 * scaleY).rounded())
+            )
+            let outerEdgeColor = rep.colorAt(
+                x: Int((19.0 * scaleX).rounded()),
+                y: Int((80.0 * scaleY).rounded())
+            )
+            check((centerColor?.alphaComponent ?? 1) < 0.01, "#49: area border interior center has zero alpha")
+            check((innerEdgeColor?.alphaComponent ?? 1) < 0.01, "#49: area border interior near edge has zero alpha")
+            check((outerEdgeColor?.alphaComponent ?? 0) > 0.2, "#49: area border paints visible stroke outside cutout")
+        }
+    }
+
+    // 4. Pure disk-space thresholds and probe URL resolution
+    do {
+        check(RecordingDiskSpacePolicy.evaluate(availableBytes: nil) == .sufficient, "#49: nil disk capacity is sufficient")
+        check(RecordingDiskSpacePolicy.evaluate(availableBytes: 5_000_000_000) == .sufficient, "#49: 5 GB is sufficient")
+        check(RecordingDiskSpacePolicy.evaluate(availableBytes: 2_000_000_000) == .sufficient, "#49: exact 2 GB boundary is sufficient")
+        let justUnder2GB = RecordingDiskSpacePolicy.evaluate(availableBytes: 1_999_999_999)
+        check(justUnder2GB == .low(availableBytes: 1_999_999_999), "#49: just under 2 GB triggers low warning")
+        check(justUnder2GB.showsWarning && !justUnder2GB.shouldStopRecording, "#49: low status warns without stopping")
+
+        let exact500MB = RecordingDiskSpacePolicy.evaluate(availableBytes: 500_000_000)
+        check(exact500MB == .low(availableBytes: 500_000_000), "#49: exact 500 MB boundary stays in low warning")
+        check(exact500MB.showsWarning && !exact500MB.shouldStopRecording, "#49: exact 500 MB does not force stop")
+
+        let under500MB = RecordingDiskSpacePolicy.evaluate(availableBytes: 499_999_999)
+        check(under500MB == .critical(availableBytes: 499_999_999), "#49: under 500 MB triggers critical stop")
+        check(under500MB.showsWarning && under500MB.shouldStopRecording, "#49: critical status both warns and stops recording")
+
+        let zeroBytes = RecordingDiskSpacePolicy.evaluate(availableBytes: 0)
+        check(zeroBytes == .critical(availableBytes: 0), "#49: 0 bytes is critical")
+        let negativeBytes = RecordingDiskSpacePolicy.evaluate(availableBytes: -1024)
+        check(negativeBytes == .critical(availableBytes: 0), "#49: negative byte values clamp to 0 critical")
+
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appending(path: "macsnap-disk-probe-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+        let nonexistentChild = tempRoot.appending(path: "nested/missing", directoryHint: .isDirectory)
+        let probed = RecordingDiskSpacePolicy.existingProbeURL(for: nonexistentChild)
+        check(probed.resolvingSymlinksInPath() == tempRoot.resolvingSymlinksInPath(), "#49: existingProbeURL walks up to existing ancestor")
+        check(!fm.fileExists(atPath: nonexistentChild.path(percentEncoded: false)), "#49: disk probe never creates nonexistent save folder")
+
+        // Toolbar session model surfaces pre-start low-disk warning.
+        var simulatedFreeBytes: Int64? = 1_250_000_000
+        let toolbarModel = RecordingToolbarSessionModel(
+            authorizationStatusProvider: { .authorized },
+            devicesProvider: { [] },
+            diskSpaceProvider: { simulatedFreeBytes },
+            meterUpdater: { _, _, _ in },
+            meterStopper: {}
+        )
+        check(toolbarModel.diskSpaceStatus == .low(availableBytes: 1_250_000_000), "#49: toolbar warns when free space < 2 GB")
+        simulatedFreeBytes = 4_000_000_000
+        toolbarModel.refreshDiskSpace()
+        check(toolbarModel.diskSpaceStatus == .sufficient, "#49: toolbar clears low-disk warning when space recovers")
+    }
+
+    // 5. Pure silence detector & mic warning state machine
+    do {
+        var detector = RecordingMicSilenceDetector()
+        check(!detector.ingest(level: 0.0, at: 10.0), "#49: silence starts at t=10")
+        check(!detector.ingest(level: 0.01, at: 14.99), "#49: below threshold for 4.99s does not warn yet")
+        check(detector.ingest(level: 0.019, at: 15.0), "#49: below threshold for 5.0s triggers warning")
+        check(!detector.ingest(level: 0.02, at: 15.1), "#49: sample at threshold clears warning immediately")
+        check(!detector.ingest(level: 0.0, at: 15.2), "#49: new silence starts fresh")
+        check(!detector.ingest(level: 0.0, at: 20.1), "#49: new silence at 4.9s still not silent")
+        check(detector.ingest(level: 0.0, at: 20.2), "#49: new silence at 5.0s triggers again")
+        check(detector.ingest(level: .nan, at: 20.5), "#49: NaN sample treated as silent")
+        detector.reset()
+        check(!detector.isSilent && detector.silenceStartedAt == nil, "#49: reset clears silence state")
+
+        var warning = RecordingMicWarningState()
+        warning.start(activeDeviceID: "mic-a")
+        check(!warning.isWarningActive, "#49: mic warning starts clear")
+
+        // Silence for 5 s triggers warning; pause resets accumulation.
+        warning.ingestLevel(0.0, at: 0.0)
+        warning.ingestLevel(0.0, at: 3.0)
+        warning.pause()
+        warning.ingestLevel(0.0, at: 20.0)
+        check(!warning.isWarningActive, "#49: paused recording does not accumulate silence")
+        warning.resume()
+        warning.ingestLevel(0.0, at: 21.0)
+        warning.ingestLevel(0.0, at: 25.9)
+        check(!warning.isWarningActive, "#49: resumed recording needs fresh 5s of silence")
+        warning.ingestLevel(0.0, at: 26.0)
+        check(warning.isWarningActive, "#49: 5s of silence after resume triggers warning")
+        warning.ingestLevel(0.25, at: 26.2)
+        check(!warning.isWarningActive, "#49: speech clears silence warning")
+
+        // Disconnecting unrelated mic does not trigger warning; disconnecting active mic does immediately.
+        warning.handleDeviceListChanged(availableDeviceIDs: ["mic-a"], disconnectedDeviceID: "mic-other")
+        check(!warning.isWarningActive, "#49: unrelated mic disconnect does not warn")
+        warning.handleDeviceListChanged(availableDeviceIDs: ["mic-b"], disconnectedDeviceID: "mic-a")
+        check(warning.isWarningActive && warning.isDisconnected, "#49: active mic disconnect triggers warning immediately")
+
+        // Switching to another mic clears disconnect warning immediately.
+        warning.selectDevice("mic-b")
+        check(!warning.isWarningActive && !warning.isDisconnected, "#49: selecting replacement mic clears warning")
+
+        // Muting active mic triggers warning immediately.
+        warning.handleMuteChanged(isMuted: true)
+        check(warning.isWarningActive, "#49: muted mic triggers warning immediately")
+        warning.handleMuteChanged(isMuted: false)
+        check(!warning.isWarningActive, "#49: unmuting clears mute warning")
+    }
+
+    // 6. Coordinator integration: area border lifecycle, mic silence/disconnect/switch, and low-disk pre-start + safe stop
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue49-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        var sessions: [CleanRecordingsStubSession] = []
+        var notifications: [(String, String)] = []
+        var presentedPostStop: [URL] = []
+        var areaBorderShows = 0
+        var areaBorderDims = 0
+        var areaBorderHides = 0
+        var monitorStartedDeviceIDs: [String?] = []
+        var monitorStopCount = 0
+        var savedMicID: String? = "mic-1"
+        var connectedMics = [
+            RecordingAudioInputDevice(id: "mic-1", name: "USB Microphone", isDefault: true),
+            RecordingAudioInputDevice(id: "mic-2", name: "MacBook Pro Microphone", isDefault: false),
+        ]
+        let freeSpaceLock = Mutex<Int64?>(1_500_000_000) // Start at 1.5 GB (< 2 GB pre-start warning)
+
+        var deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in
+                makeStubTarget(mode: mode)
+            },
+            recordSystemAudio: { false },
+            recordMicrophone: { true },
+            requestMicrophoneAccess: { true },
+            countdownDuration: { .off },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                let session = CleanRecordingsStubSession(outputURL: outputURL)
+                sessions.append(session)
+                return session
+            },
+            startEventMonitor: { _, _, _ in
+                .init(stop: {}, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in
+                notifications.append((title, body))
+            }
+        )
+        deps.presentPostStop = { url, _, _ in presentedPostStop.append(url) }
+        deps.showAreaBorder = { _ in areaBorderShows += 1 }
+        deps.beginAreaBorderDimming = { areaBorderDims += 1 }
+        deps.hideAreaBorder = { areaBorderHides += 1 }
+        deps.availableDiskSpaceBytes = { _ in freeSpaceLock.withLock { $0 } }
+        deps.diskSpacePollInterval = .milliseconds(30)
+        deps.availableMicrophones = { connectedMics }
+        deps.selectedMicrophoneDeviceID = { savedMicID }
+        deps.setSelectedMicrophoneDeviceID = { savedMicID = $0 }
+        deps.startMicrophoneLevelMonitoring = { deviceID, _ in
+            monitorStartedDeviceIDs.append(deviceID)
+            return { monitorStopCount += 1 }
+        }
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        await coordinator.start(.area)
+
+        check(coordinator.state.isRecording, "#49: area recording starts")
+        check(areaBorderShows == 1 && areaBorderDims == 1 && areaBorderHides == 0, "#49: area border shown and dimming scheduled for area recording")
+        check(coordinator.diskSpaceStatus == .low(availableBytes: 1_500_000_000), "#49: HUD receives pre-start low disk warning under 2 GB")
+        check(!coordinator.showsMicrophoneWarning, "#49: mic warning starts inactive with connected mic")
+
+        // Simulate 5 s of silence -> warning appears, then speech clears it.
+        coordinator.handleMicrophoneLevelSample(0.0, at: 100.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 104.9)
+        check(!coordinator.showsMicrophoneWarning, "#49: coordinator does not warn before 5s silence")
+        coordinator.handleMicrophoneLevelSample(0.0, at: 105.0)
+        check(coordinator.showsMicrophoneWarning, "#49: coordinator warns after 5s silence")
+        coordinator.handleMicrophoneLevelSample(0.3, at: 105.2)
+        check(!coordinator.showsMicrophoneWarning, "#49: coordinator clears silence warning on input")
+
+        // Simulate active mic disconnect mid-recording -> warning appears, recording continues!
+        connectedMics = [RecordingAudioInputDevice(id: "mic-2", name: "MacBook Pro Microphone", isDefault: true)]
+        coordinator.handleMicrophoneDeviceListChanged(disconnectedDeviceID: "mic-1")
+        check(coordinator.showsMicrophoneWarning, "#49: mic disconnect mid-recording triggers HUD warning")
+        check(coordinator.state.isRecording, "#49: recording continues after mic disconnect")
+
+        // Switch microphone mid-recording -> clears warning, updates stream & saved preference.
+        await coordinator.selectMicrophoneDevice("mic-2")
+        check(!coordinator.showsMicrophoneWarning, "#49: switching mic clears HUD warning")
+        check(savedMicID == "mic-2", "#49: switching mic persists chosen device ID")
+        check(sessions.first?.switchedMicrophoneDeviceIDs == ["mic-2"], "#49: live session switches microphone device")
+        check(monitorStartedDeviceIDs.last == "mic-2", "#49: level monitor restarts on newly chosen mic")
+        check(coordinator.state.isRecording, "#49: recording still running after mic switch")
+
+        // Drop free space below 500 MB during recording -> safe stop, file kept, notification posted!
+        freeSpaceLock.withLock { $0 = 420_000_000 }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !coordinator.state.isIdle && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        check(coordinator.state.isIdle, "#49: dropping below 500 MB stops recording safely")
+        check(areaBorderHides == 1, "#49: area border hides when recording stops")
+        check(monitorStopCount >= 2, "#49: microphone monitoring cleans up on stop")
+        check(sessions.first?.stopCount == 1, "#49: session finalized cleanly on low-disk stop")
+        if let savedURL = sessions.first?.outputURL {
+            check(fm.fileExists(atPath: savedURL.path(percentEncoded: false)), "#49: low-disk stop keeps recorded video file")
+            let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: savedURL)
+            check(fm.fileExists(atPath: sidecarURL.path(percentEncoded: false)), "#49: low-disk stop writes events sidecar")
+            check(presentedPostStop == [savedURL], "#49: low-disk stop presents post-stop card for saved file")
+            let lowDiskNote = notifications.first { $0.0 == "Recording stopped — low disk space" }
+            check(lowDiskNote != nil, "#49: low-disk stop posts explanatory notification")
+            check(lowDiskNote?.1.contains("500 MB") == true && lowDiskNote?.1.contains(savedURL.lastPathComponent) == true, "#49: low-disk notification names 500 MB threshold and saved file")
+        }
+
+        // Screen mode must NOT show the area border.
+        freeSpaceLock.withLock { $0 = 10_000_000_000 }
+        await coordinator.start(.screen)
+        check(areaBorderShows == 1, "#49: screen recording does not show area border")
+        await coordinator.stop()
+    }
+
+    // 7. Offscreen screenshots (Light & Dark) for PR #49
+    if let dir = screenshotDir {
+        try saveCleanRecordingsScreenshots(to: dir)
+    }
+}
+
+private func saveCleanRecordingsScreenshots(to dir: URL) throws {
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let appearances: [(suffix: String, appearance: NSAppearance.Name)] = [
+        ("light", .aqua),
+        ("dark", .darkAqua),
+    ]
+    let sampleDevices = [
+        RecordingAudioInputDevice(id: "built-in", name: "MacBook Pro Microphone", isDefault: true),
+        RecordingAudioInputDevice(id: "usb-mic", name: "Studio USB Mic", isDefault: false),
+    ]
+
+    for entry in appearances {
+        let isDark = entry.appearance == .darkAqua
+        let backdrop = LinearGradient(
+            colors: isDark
+                ? [Color(white: 0.14), Color(white: 0.21)]
+                : [Color(white: 0.87), Color(white: 0.94)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+
+        // Simulated desktop document window so the area border's outer-only glow is unmistakable.
+        let areaScene: (Bool) -> AnyView = { isDimmed in
+            let sceneSize = CGSize(width: 640, height: 380)
+            let cutout = CGRect(x: 76, y: 86, width: 488, height: 244)
+            return AnyView(
+                ZStack(alignment: .topLeading) {
+                    backdrop
+                    // Mock app window straddling the recorded area
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(isDark ? Color(white: 0.17) : Color(white: 0.98))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(.separator, lineWidth: 1)
+                        }
+                        .overlay(alignment: .topLeading) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                HStack(spacing: 7) {
+                                    Circle().fill(.red.opacity(0.85)).frame(width: 10, height: 10)
+                                    Circle().fill(.yellow.opacity(0.85)).frame(width: 10, height: 10)
+                                    Circle().fill(.green.opacity(0.85)).frame(width: 10, height: 10)
+                                    Spacer()
+                                    Text("Design Review Notes")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                                Divider()
+                                VStack(alignment: .leading, spacing: 10) {
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(.primary.opacity(0.14))
+                                        .frame(width: 240, height: 14)
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(.primary.opacity(0.09))
+                                        .frame(width: 390, height: 11)
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(.primary.opacity(0.09))
+                                        .frame(width: 340, height: 11)
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(.tint.opacity(0.14))
+                                        .frame(width: 410, height: 110)
+                                        .overlay(alignment: .leading) {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                Text("Recorded Area")
+                                                    .font(.headline)
+                                                    .foregroundStyle(.primary)
+                                                Text("Glow stays strictly outside the capture frame")
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .padding(16)
+                                        }
+                                }
+                            }
+                            .padding(16)
+                        }
+                        .frame(width: 520, height: 308)
+                        .offset(x: 60, y: 36)
+                        .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+
+                    RecordingAreaBorderView(cutoutRect: cutout, isDimmed: isDimmed)
+                        .frame(width: sceneSize.width, height: sceneSize.height)
+                }
+            )
+        }
+
+        // 1. Area border (bright)
+        try renderOffscreenView(
+            areaScene(false),
+            size: CGSize(width: 640, height: 380),
+            appearance: entry.appearance,
+            to: dir.appending(path: "area-border-bright-\(entry.suffix).png")
+        )
+
+        // 2. Area border (dimmed hairline after 3 s)
+        try renderOffscreenView(
+            areaScene(true),
+            size: CGSize(width: 640, height: 380),
+            appearance: entry.appearance,
+            to: dir.appending(path: "area-border-dimmed-\(entry.suffix).png")
+        )
+
+        // 3. HUD with microphone warning ("No microphone input" + Switch Mic)
+        let hudMicWarning = ZStack {
+            backdrop
+            RecordingHUDView(
+                status: .recording,
+                elapsedTime: "0:18",
+                stopShortcut: "⌥⇧X",
+                hideShortcut: "⌥⇧H",
+                showsMicrophoneWarning: true,
+                availableMicrophones: sampleDevices,
+                selectedMicrophoneDeviceID: "usb-mic"
+            )
+            .environment(\.recordingSurfaceUsesMaterial, true)
+            .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        }
+        try renderOffscreenView(
+            hudMicWarning,
+            size: CGSize(width: 440, height: 132),
+            appearance: entry.appearance,
+            to: dir.appending(path: "hud-mic-warning-\(entry.suffix).png")
+        )
+
+        // 4. Toolbar with low disk space warning (< 2 GB)
+        let toolbarLowDiskState = RecordingToolbarState(
+            mode: .area,
+            isMicrophoneEnabled: true,
+            microphoneAvailability: .available,
+            microphoneLevel: 0.45,
+            selectedMicrophoneDeviceID: "built-in",
+            availableMicrophones: sampleDevices,
+            isSystemAudioEnabled: true,
+            countdownDuration: .three,
+            zoomStyle: .follow,
+            showRecordingControls: true,
+            hideNotifications: true,
+            hideDesktopIcons: false,
+            diskSpaceStatus: .low(availableBytes: 1_400_000_000)
+        )
+        let toolbarLowDisk = ZStack {
+            backdrop
+            RecordingToolbarView(state: toolbarLowDiskState)
+                .environment(\.recordingSurfaceUsesMaterial, true)
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        }
+        try renderOffscreenView(
+            toolbarLowDisk,
+            size: CGSize(width: 740, height: 136),
+            appearance: entry.appearance,
+            to: dir.appending(path: "toolbar-low-disk-\(entry.suffix).png")
+        )
+
+        // 5. HUD with low disk space warning (< 2 GB)
+        let hudLowDisk = ZStack {
+            backdrop
+            RecordingHUDView(
+                status: .recording,
+                elapsedTime: "1:04",
+                stopShortcut: "⌥⇧X",
+                hideShortcut: "⌥⇧H",
+                diskSpaceStatus: .low(availableBytes: 1_400_000_000)
+            )
+            .environment(\.recordingSurfaceUsesMaterial, true)
+            .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        }
+        try renderOffscreenView(
+            hudLowDisk,
+            size: CGSize(width: 440, height: 132),
+            appearance: entry.appearance,
+            to: dir.appending(path: "hud-low-disk-\(entry.suffix).png")
+        )
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -8542,6 +9120,7 @@ struct RecordingCoreTestRunner {
         var editorScreenshotDir: URL?
         var polishScreenshotDir: URL?
         var recordingStartScreenshotDir: URL?
+        var cleanRecordingsScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -8550,6 +9129,9 @@ struct RecordingCoreTestRunner {
         }
         if let flagIndex = args.firstIndex(of: "--save-recording-start-screenshots"), flagIndex + 1 < args.count {
             recordingStartScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
+        if let flagIndex = args.firstIndex(of: "--save-clean-recordings-screenshots"), flagIndex + 1 < args.count {
+            cleanRecordingsScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
 
         do {
@@ -8577,6 +9159,7 @@ struct RecordingCoreTestRunner {
             try await testPausedSegmentTimelineIssue47Review()
             try await testPausedSegmentSecondReviewIssue47()
             try await testRecordingStartIssue48(screenshotDir: recordingStartScreenshotDir)
+            try await testCleanRecordingsIssue49(screenshotDir: cleanRecordingsScreenshotDir)
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
             try await testExporterMoveFailureCleanupAndRetry()
