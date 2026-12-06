@@ -18,6 +18,9 @@ struct RecordingSettingsView: View {
     @AppStorage(AppPreferences.recordingZoomLevelKey)
     private var zoomLevel = AppPreferences.defaultRecordingZoomLevel
 
+    @AppStorage(AppPreferences.recordingZoomStyleKey)
+    private var zoomStyle = AppPreferences.defaultRecordingZoomStyle
+
     @AppStorage(AppPreferences.recordingZoomSensitivityKey)
     private var zoomSensitivityRawValue = AppPreferences.defaultRecordingZoomSensitivity.rawValue
 
@@ -89,6 +92,20 @@ struct RecordingSettingsView: View {
 
             Section("Auto-Zoom & Export") {
                 LabeledContent {
+                    Picker("Zoom style", selection: $zoomStyle) {
+                        ForEach(ZoomStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 210)
+                } label: {
+                    Text("Zoom style")
+                    Text(zoomStyle.subtitle)
+                }
+
+                LabeledContent {
                     HStack(spacing: 10) {
                         Slider(
                             value: $zoomLevel,
@@ -107,15 +124,17 @@ struct RecordingSettingsView: View {
                     }
                 } label: {
                     Text("Zoom level")
-                    Text("Default magnification when clicking or typing")
+                    Text("Maximum magnification while zoomed in")
                 }
 
-                Picker("Sensitivity", selection: $zoomSensitivityRawValue) {
-                    ForEach(ZoomSensitivity.allCases) { sensitivity in
-                        Text(sensitivity.title).tag(sensitivity.rawValue)
+                if zoomStyle == .clicks {
+                    Picker("Sensitivity", selection: $zoomSensitivityRawValue) {
+                        ForEach(ZoomSensitivity.allCases) { sensitivity in
+                            Text(sensitivity.title).tag(sensitivity.rawValue)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
                 Picker("Format", selection: $exportCodecRawValue) {
                     ForEach(RecordingExportCodec.allCases) { codec in
