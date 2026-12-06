@@ -330,6 +330,7 @@ struct RecordingExportSheetView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel", role: .cancel, action: model.cancelExport)
+                    .keyboardShortcut(.cancelAction)
             }
         }
     }
