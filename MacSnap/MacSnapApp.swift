@@ -57,12 +57,12 @@ struct MacSnapApp: App {
     }
 
     private func openLibrary() {
-        openWindow(id: LibraryWindow.id)
-        WindowActivation.bringToFront(windowID: LibraryWindow.id)
+        WindowActivation.openAndActivate(windowID: LibraryWindow.id) {
+            openWindow(id: LibraryWindow.id)
+        }
     }
 
     private func openRecordingEditor() {
         openWindow(id: RecordingEditorWindow.id)
-        WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
     }
 }
