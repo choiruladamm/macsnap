@@ -6,15 +6,27 @@ import SwiftUI
 struct RecordingEditorWorkspaceView: View {
     @Bindable var model: RecordingEditorModel
     let previewSnapshotImage: CGImage?
+    let pendingSwitchTitle: String?
+    let onConfirmPendingSwitch: () -> Void
+    let onCancelPendingSwitch: () -> Void
 
     @State private var isInspectorVisible = true
     @State private var isShortcutsPresented = false
     @FocusState private var isWorkspaceFocused: Bool
     @Environment(\.undoManager) private var undoManager
 
-    init(model: RecordingEditorModel, previewSnapshotImage: CGImage? = nil) {
+    init(
+        model: RecordingEditorModel,
+        previewSnapshotImage: CGImage? = nil,
+        pendingSwitchTitle: String? = nil,
+        onConfirmPendingSwitch: @escaping () -> Void = {},
+        onCancelPendingSwitch: @escaping () -> Void = {}
+    ) {
         self.model = model
         self.previewSnapshotImage = previewSnapshotImage
+        self.pendingSwitchTitle = pendingSwitchTitle
+        self.onConfirmPendingSwitch = onConfirmPendingSwitch
+        self.onCancelPendingSwitch = onCancelPendingSwitch
     }
 
     var body: some View {
@@ -69,7 +81,12 @@ struct RecordingEditorWorkspaceView: View {
             .navigationTitle(model.recordingTitle)
             .navigationSubtitle(subtitleText)
             .sheet(isPresented: $model.isExportSheetPresented) {
-                RecordingExportSheetView(model: model)
+                RecordingExportSheetView(
+                    model: model,
+                    pendingSwitchTitle: pendingSwitchTitle,
+                    onConfirmPendingSwitch: onConfirmPendingSwitch,
+                    onCancelPendingSwitch: onCancelPendingSwitch
+                )
             }
             .alert("Couldn’t Save Project", isPresented: $model.isSaveErrorPresented) {
                 Button("OK", role: .cancel) {

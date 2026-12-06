@@ -6,8 +6,9 @@ struct LibraryContentView: View {
     let layoutMode: LibraryLayoutMode
     let thumbnailSize: Double
     let hasScreenPermission: Bool
+    var captureAreaShortcutDescription: String? = nil
     @Binding var quickLookURL: URL?
-    let onEditRecording: (CaptureItem) -> Void
+    let onEditRecordingURL: (URL) -> Void
 
     @State private var gridWidth = 0.0
     @FocusState private var isContentFocused: Bool
@@ -44,9 +45,12 @@ struct LibraryContentView: View {
                     hasAnyCaptures: !store.items.isEmpty,
                     hasScreenPermission: hasScreenPermission,
                     isSearching: store.isSearching,
+                    searchText: store.searchText,
                     selectedFilter: store.selectedFilter,
+                    captureAreaShortcutDescription: captureAreaShortcutDescription,
                     onCaptureArea: captureArea,
-                    onOpenScreenPermission: ScreenPermission.openSettings
+                    onOpenScreenPermission: ScreenPermission.openSettings,
+                    onClearSearch: { store.searchText = "" }
                 )
                 .focusable()
                 .focused($isContentFocused)
@@ -199,8 +203,9 @@ struct LibraryContentView: View {
                     customTagNames: store.customTagNames,
                     thumbnailCache: store.thumbnailCache,
                     onSelect: { modifiers in selectItem(item, modifiers: modifiers) },
-                    onOpen: { store.open($0) },
-                    onEditRecording: onEditRecording,
+                    onOpen: { openItems($0) },
+                    onOpenInDefaultApp: { store.openInDefaultApp($0) },
+                    onEditRecording: { onEditRecordingURL($0.url) },
                     onCopy: { store.copy($0) },
                     onPin: { store.pin($0) },
                     onRename: { store.beginRenaming($0) },
@@ -227,8 +232,9 @@ struct LibraryContentView: View {
             showsFileSize: store.sortOrder == .size,
             customTagNames: store.customTagNames,
             thumbnailCache: store.thumbnailCache,
-            onOpen: { store.open($0) },
-            onEditRecording: onEditRecording,
+            onOpen: { openItems($0) },
+            onOpenInDefaultApp: { store.openInDefaultApp($0) },
+            onEditRecording: { onEditRecordingURL($0.url) },
             onCopy: { store.copy($0) },
             onPin: { store.pin($0) },
             onRename: { store.beginRenaming($0) },
@@ -269,8 +275,18 @@ struct LibraryContentView: View {
         guard !store.isRenaming else { return .ignored }
         let targets = store.selectedItems
         guard !targets.isEmpty else { return .ignored }
-        store.open(targets)
+        openItems(targets)
         return .handled
+    }
+
+    private func openItems(_ targets: [CaptureItem]) {
+        let plan = LibraryOpenPlan.resolve(for: targets)
+        if !plan.defaultAppURLs.isEmpty {
+            store.openInDefaultApp(plan.defaultAppURLs)
+        }
+        if let recordingURL = plan.editorRecordingURL {
+            onEditRecordingURL(recordingURL)
+        }
     }
 
     private func toggleQuickLook() -> KeyPress.Result {

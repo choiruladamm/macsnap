@@ -74,7 +74,7 @@ struct LibraryListRow: View {
                 .lineLimit(1)
                 .frame(width: 100, alignment: .leading)
 
-            Text(item.modificationDate, format: .dateTime.month(.abbreviated).day().hour().minute())
+            Text(item.displayDate, format: .dateTime.month(.abbreviated).day().hour().minute())
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()

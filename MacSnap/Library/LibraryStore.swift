@@ -326,13 +326,13 @@ final class LibraryStore {
         applyArrowNavigation(to: targetID, extending: extending)
     }
 
-    func open(_ item: CaptureItem) {
-        open([item])
+    func openInDefaultApp(_ targetItems: [CaptureItem]) {
+        openInDefaultApp(targetItems.map(\.url))
     }
 
-    func open(_ targetItems: [CaptureItem]) {
-        for item in targetItems {
-            NSWorkspace.shared.open(item.url)
+    func openInDefaultApp(_ urls: [URL]) {
+        for url in urls {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -582,8 +582,8 @@ final class LibraryStore {
                 let restoredItems = restored.map(\.item).filter { !existingIDs.contains($0.id) }
                 self.items.append(contentsOf: restoredItems)
                 self.items.sort { lhs, rhs in
-                    if lhs.modificationDate != rhs.modificationDate {
-                        lhs.modificationDate > rhs.modificationDate
+                    if lhs.displayDate != rhs.displayDate {
+                        lhs.displayDate > rhs.displayDate
                     } else {
                         lhs.fileName > rhs.fileName
                     }

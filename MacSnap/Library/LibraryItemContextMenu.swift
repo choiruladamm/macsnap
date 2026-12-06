@@ -4,7 +4,7 @@ import SwiftUI
 struct LibraryItemContextMenu: View {
     let items: [CaptureItem]
     let customTagNames: [String]
-    let onOpen: ([CaptureItem]) -> Void
+    let onOpenInDefaultApp: ([CaptureItem]) -> Void
     let onEditRecording: (CaptureItem) -> Void
     let onCopy: ([CaptureItem]) -> Void
     let onPin: ([CaptureItem]) -> Void
@@ -17,6 +17,9 @@ struct LibraryItemContextMenu: View {
     private var count: Int { items.count }
     private var isBulk: Bool { count > 1 }
     private var hasPinnableItems: Bool { items.contains { !$0.isVideo } }
+    private var bulkOpenTitle: String {
+        items.contains(where: \.canEditInRecordingEditor) ? "Open \(count) in Default App" : "Open \(count) Items"
+    }
     private var copyTitle: String {
         if isBulk {
             items.allSatisfy(\.isVideo) ? "Copy \(count) Files" : "Copy \(count) Items"
@@ -27,15 +30,19 @@ struct LibraryItemContextMenu: View {
 
     var body: some View {
         if !items.isEmpty {
-            Button(
-                isBulk ? "Open \(count) Items" : "Open",
-                systemImage: "arrow.up.forward.square"
-            ) {
-                onOpen(items)
-            }
-            if !isBulk, let single = items.first, single.isVideo {
+            if !isBulk, let single = items.first, single.canEditInRecordingEditor {
                 Button("Edit Recording", systemImage: "slider.horizontal.3") {
                     onEditRecording(single)
+                }
+                Button("Open in Default App", systemImage: "arrow.up.forward.square") {
+                    onOpenInDefaultApp([single])
+                }
+            } else {
+                Button(
+                    isBulk ? bulkOpenTitle : "Open",
+                    systemImage: "arrow.up.forward.square"
+                ) {
+                    onOpenInDefaultApp(items)
                 }
             }
             Button(

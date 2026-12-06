@@ -1,3 +1,4 @@
+import KeyboardShortcuts
 import QuickLook
 import SwiftUI
 
@@ -35,8 +36,9 @@ struct LibraryView: View {
                 layoutMode: layoutMode,
                 thumbnailSize: clampedThumbnailSize,
                 hasScreenPermission: hasScreenPermission,
+                captureAreaShortcutDescription: KeyboardShortcuts.getShortcut(for: .captureArea)?.description,
                 quickLookURL: $quickLookURL,
-                onEditRecording: editRecording
+                onEditRecordingURL: editRecording(at:)
             )
             .navigationTitle(store.selectedFilter.title)
             .navigationSubtitle(subtitleText)
@@ -86,13 +88,16 @@ struct LibraryView: View {
                     }
                     .padding(.horizontal, 6)
                     .help("Adjust thumbnail size")
-                    .disabled(layoutMode == .list)
-                    .opacity(layoutMode == .list ? 0.45 : 1)
+                    // Keep the toolbar slot's width in list mode so the View Mode picker doesn't shift under the cursor.
+                    .opacity(layoutMode == .grid ? 1 : 0)
+                    .disabled(layoutMode != .grid)
+                    .allowsHitTesting(layoutMode == .grid)
+                    .accessibilityHidden(layoutMode != .grid)
                 }
             }
         }
         .frame(minWidth: LibraryLayout.minWindowWidth, minHeight: LibraryLayout.minWindowHeight)
-        .searchable(text: $store.searchText, prompt: "Search captures and text")
+        .searchable(text: $store.searchText, prompt: "Search captures")
         .quickLookPreview($quickLookURL, in: store.filteredURLs)
         .task {
             RecordingEditorCoordinator.shared.registerWindowOpener {
@@ -176,10 +181,10 @@ struct LibraryView: View {
         }
     }
 
-    private func editRecording(_ item: CaptureItem) {
-        guard item.isVideo else { return }
-        RecordingEditorCoordinator.shared.prepare(masterVideoURL: item.url)
-        openWindow(id: RecordingEditorWindow.id)
-        WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
+    private func editRecording(at url: URL) {
+        RecordingEditorCoordinator.shared.registerWindowOpener {
+            openWindow(id: RecordingEditorWindow.id)
+        }
+        RecordingEditorCoordinator.shared.open(masterVideoURL: url)
     }
 }
