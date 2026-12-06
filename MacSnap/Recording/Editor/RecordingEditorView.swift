@@ -81,12 +81,10 @@ struct RecordingEditorView: View {
                 dismissWindow(id: RecordingEditorWindow.id)
             }
         ) { result, format in
-            if format == .mp4 {
-                NotificationCenter.default.post(
-                    name: RecordingCoordinator.didFinishRecordingNotification,
-                    object: result.outputURL
-                )
-            }
+            NotificationCenter.default.post(
+                name: RecordingCoordinator.didFinishRecordingNotification,
+                object: result.outputURL
+            )
             if AppPreferences.showCaptureNotification {
                 Notifier.post(
                     format == .mp4 ? "Recording exported" : "GIF exported",

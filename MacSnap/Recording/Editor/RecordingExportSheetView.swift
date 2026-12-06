@@ -2,13 +2,18 @@ import SwiftUI
 
 /// Modal export sheet for exporting the edited recording as MP4 (H.264/HEVC) or Animated GIF.
 struct RecordingExportSheetView: View {
+    static let sheetWidth = 460.0
+    private static let optionControlWidth = 292.0
+
     @Bindable var model: RecordingEditorModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
 
     @State private var codecDraft: RecordingExportCodec = .h264
     @State private var resolutionDraft: RecordingExportResolution = .source
     @State private var gifWidthDraft = RecordingGIFExportConfig.default.maxWidth
     @State private var gifFPSDraft = RecordingGIFExportConfig.default.frameRate
+    @State private var destinationURL: URL?
     @State private var isSyncing = false
 
     var body: some View {
@@ -17,15 +22,18 @@ struct RecordingExportSheetView: View {
                 Label("Export Recording", systemImage: "square.and.arrow.up")
                     .font(.headline)
                 Spacer()
-                Button("Close", systemImage: "xmark") {
-                    model.cancelExport()
-                    model.resetExportPhase()
-                    dismiss()
+                if !model.exportPhase.isExporting {
+                    Button("Close", systemImage: "xmark") {
+                        model.resetExportPhase()
+                        dismiss()
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Close")
                 }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
             }
+            .frame(minHeight: 20)
 
             Divider()
 
@@ -43,7 +51,8 @@ struct RecordingExportSheetView: View {
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: Self.sheetWidth)
+        .interactiveDismissDisabled(model.exportPhase.isExporting)
         .onAppear(perform: syncFromModel)
         .onChange(of: codecDraft) { _, next in
             guard !isSyncing else { return }
@@ -61,17 +70,87 @@ struct RecordingExportSheetView: View {
             guard !isSyncing else { return }
             model.setGIFFrameRate(next)
         }
+        .onChange(of: model.exportFormat) { _, _ in
+            refreshDestinationURL()
+        }
+        .onChange(of: model.masterVideoURL) { _, _ in
+            refreshDestinationURL()
+        }
+        .onChange(of: model.exportPhase) { _, next in
+            if case .idle = next {
+                refreshDestinationURL()
+            }
+        }
     }
 
     private var configurationContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("Format", selection: $model.exportFormat) {
-                ForEach(RecordingExportFormat.allCases) { format in
-                    Text(format.title).tag(format)
-                }
+            optionRow("Format") {
+                RecordingExportSegmentedControl(
+                    title: "Format",
+                    options: RecordingExportFormat.allCases,
+                    selection: $model.exportFormat,
+                    label: \.title
+                )
             }
-            .pickerStyle(.segmented)
 
+            optionsSection
+
+            Divider()
+
+            summaryRows
+
+            if let eventLogError = model.eventLogErrorMessage {
+                Label {
+                    Text("Cursor and zoom data couldn’t be read (\(eventLogError)).")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .foregroundStyle(.orange)
+            } else if model.isEventLogMissing {
+                Label {
+                    Text("Cursor and zoom data wasn’t found — export will omit cursor redraw and auto-zoom.")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 8) {
+                Text("Your original recording stays untouched.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("Cancel", role: .cancel) {
+                    dismiss()
+                }
+                Button {
+                    model.startExport()
+                } label: {
+                    ZStack {
+                        Text("Export MP4")
+                            .opacity(model.exportFormat == .mp4 ? 1 : 0)
+                            .accessibilityHidden(model.exportFormat != .mp4)
+                        Text("Export GIF")
+                            .opacity(model.exportFormat == .gif ? 1 : 0)
+                            .accessibilityHidden(model.exportFormat != .gif)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.isExportBlocked)
+                .accessibilityLabel("Export \(model.exportFormat.shortTitle)")
+            }
+        }
+    }
+
+    private var optionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             switch model.exportFormat {
             case .mp4:
                 mp4Options
@@ -79,158 +158,155 @@ struct RecordingExportSheetView: View {
                 gifOptions
             }
 
-            Divider()
-
-            summaryRows
-
-            if let eventLogError = model.eventLogErrorMessage {
-                Label(
-                    "Cursor and zoom data couldn’t be read (\(eventLogError)).",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-            } else if model.isEventLogMissing {
-                Label(
-                    "Cursor and zoom data wasn’t found — export will omit cursor redraw and auto-zoom.",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack {
-                Text("Original master and event log are never modified.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel", role: .cancel) {
-                    dismiss()
+            // Reserve the GIF notice slot in both formats so toggling MP4 <-> GIF
+            // never shifts the Format control or the Cancel/Export row.
+            if let notice = activeGIFNotice {
+                Label {
+                    Text(verbatim: notice.message)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: notice.systemImage)
                 }
-                Button("Export \(model.exportFormat.shortTitle)") {
-                    model.startExport()
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(model.isExportBlocked)
+                .foregroundStyle(notice.tint)
+                .opacity(model.exportFormat == .gif ? 1 : 0)
+                .accessibilityHidden(model.exportFormat != .gif)
             }
         }
     }
 
     private var mp4Options: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Codec")
-                    .font(.callout)
-                Spacer()
-                Picker("Codec", selection: $codecDraft) {
-                    ForEach(RecordingExportCodec.allCases) { codec in
-                        Text(codec.title).tag(codec)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 180)
+        Group {
+            optionRow("Codec") {
+                RecordingExportSegmentedControl(
+                    title: "Codec",
+                    options: RecordingExportCodec.allCases,
+                    selection: $codecDraft,
+                    label: \.title
+                )
             }
 
-            HStack {
-                Text("Resolution")
-                    .font(.callout)
-                Spacer()
-                Picker("Resolution", selection: $resolutionDraft) {
-                    ForEach(RecordingExportResolution.allCases) { res in
-                        Text(res.title).tag(res)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 180)
+            optionRow("Resolution") {
+                RecordingExportSegmentedControl(
+                    title: "Resolution",
+                    options: RecordingExportResolution.allCases,
+                    selection: $resolutionDraft,
+                    label: \.title
+                )
             }
         }
     }
 
     private var gifOptions: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Max Width")
-                    .font(.callout)
-                Spacer()
-                Picker("Max Width", selection: $gifWidthDraft) {
-                    ForEach(RecordingGIFExportConfig.widthPresets, id: \.self) { width in
-                        Text("\(width) px").tag(width)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 140)
+        Group {
+            optionRow("Max Width") {
+                RecordingExportSegmentedControl(
+                    title: "Max Width",
+                    options: RecordingGIFExportConfig.widthPresets,
+                    selection: $gifWidthDraft,
+                    label: RecordingExportFormatting.pixelWidth
+                )
             }
 
-            HStack {
-                Text("Frame Rate")
-                    .font(.callout)
-                Spacer()
-                Picker("Frame Rate", selection: $gifFPSDraft) {
-                    ForEach(RecordingGIFExportConfig.frameRatePresets, id: \.self) { fps in
-                        Text("\(fps) fps").tag(fps)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-
-            if model.exceedsGIFDurationCap {
-                Label(
-                    "Clip exceeds the \(Int(model.gifMaxDurationSeconds.rounded(.down))) s maximum for GIF export at \(model.project.gifConfig.clampedFrameRate) fps. Trim the clip shorter or lower the frame rate.",
-                    systemImage: "exclamationmark.octagon.fill"
+            optionRow("Frame Rate") {
+                RecordingExportSegmentedControl(
+                    title: "Frame Rate",
+                    options: RecordingGIFExportConfig.frameRatePresets,
+                    selection: $gifFPSDraft,
+                    label: RecordingExportFormatting.frameRate
                 )
-                .font(.caption)
-                .foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
-            } else if model.isGIFClipLong {
-                Label(
-                    "Long clips produce large GIFs. Trim under 15 s for best file size.",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
+    private func optionRow<Control: View>(
+        _ title: String,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.callout)
+            Spacer()
+            control()
+                .frame(width: Self.optionControlWidth)
+        }
+    }
+
+    private var activeGIFNotice: (message: String, systemImage: String, tint: Color)? {
+        if model.exceedsGIFDurationCap {
+            (
+                message: RecordingExportFormatting.gifDurationLimitMessage(
+                    maxSeconds: model.gifMaxDurationSeconds,
+                    fps: model.project.gifConfig.clampedFrameRate
+                ),
+                systemImage: "exclamationmark.octagon.fill",
+                tint: .red
+            )
+        } else if model.isGIFClipLong {
+            (
+                message: "Long clips produce large GIFs. Trim under 15 s for best file size.",
+                systemImage: "exclamationmark.triangle.fill",
+                tint: .orange
+            )
+        } else {
+            nil
+        }
+    }
+
+    private var resolvedDestinationURL: URL {
+        destinationURL ?? model.predictedExportURL(for: model.exportFormat)
+    }
+
     private var summaryRows: some View {
-        let size = model.exportFormat == .mp4
-            ? model.project.exportResolution.outputSize(for: model.sourceSize)
-            : model.gifOutputSize
+        let outputURL = resolvedDestinationURL
+        let folderURL = outputURL.deletingLastPathComponent()
+        let folderDisplayPath = SaveFolder.displayPath(for: folderURL)
+        let fileName = outputURL.lastPathComponent
 
         return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Output Dimensions")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(Int(size.width))×\(Int(size.height))")
-                    .monospacedDigit()
-            }
-            HStack {
-                Text("Duration")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(RecordingTransportBarView.formatTimecode(model.trimmedDuration))
-                    .monospacedDigit()
-            }
-            if model.exportFormat == .gif {
-                HStack {
-                    Text("Estimated Frames")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(model.estimatedGIFFrameCount, format: .number)
-                        .monospacedDigit()
-                }
-            }
+            summaryRow(
+                title: "Output Dimensions",
+                value: RecordingExportFormatting.dimensions(for: model.activeExportOutputSize)
+            )
+            .monospacedDigit()
+            summaryRow(
+                title: "Duration",
+                value: RecordingTransportBarView.formatTimecode(model.trimmedDuration)
+            )
+            .monospacedDigit()
+            summaryRow(
+                title: "Estimated Size",
+                value: RecordingExportFormatting.estimatedFileSize(
+                    bytes: model.estimatedExportBytes,
+                    locale: locale
+                )
+            )
+            .monospacedDigit()
+            summaryRow(
+                title: "File Name",
+                value: fileName
+            )
+            .help(fileName)
+            summaryRow(
+                title: "Save To",
+                value: folderDisplayPath
+            )
+            .help(folderURL.path(percentEncoded: false))
         }
         .font(.caption)
+    }
+
+    private func summaryRow(title: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .foregroundStyle(.secondary)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            Text(verbatim: value)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func exportingContent(progress: Double, format: RecordingExportFormat) -> some View {
@@ -246,9 +322,10 @@ struct RecordingExportSheetView: View {
             }
 
             ProgressView(value: progress, total: 1.0)
+                .accessibilityLabel("Export progress")
 
             HStack {
-                Text("Rendering edited zoom, cursor, and trim range")
+                Text("Saving a new copy with your edits")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -263,7 +340,7 @@ struct RecordingExportSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(format.shortTitle) Export Complete")
                         .font(.callout.weight(.medium))
-                    Text(result.outputURL.lastPathComponent)
+                    Text(verbatim: result.outputURL.lastPathComponent)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -275,10 +352,14 @@ struct RecordingExportSheetView: View {
             }
 
             if let warning = result.warning {
-                Label(warning, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                Label {
+                    Text(verbatim: warning)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .foregroundStyle(.orange)
             }
 
             HStack(spacing: 8) {
@@ -302,7 +383,7 @@ struct RecordingExportSheetView: View {
                     Text("Cursor and zoom data couldn’t be read — export without them?")
                         .font(.callout.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(message)
+                    Text(verbatim: message)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -332,10 +413,15 @@ struct RecordingExportSheetView: View {
 
     private func failedContent(message: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(message, systemImage: "exclamationmark.triangle.fill")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Label {
+                Text(verbatim: message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
 
             HStack {
                 Button("Back") {
@@ -346,6 +432,7 @@ struct RecordingExportSheetView: View {
                     model.startExport()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
     }
@@ -357,5 +444,10 @@ struct RecordingExportSheetView: View {
         resolutionDraft = model.project.exportResolution
         gifWidthDraft = model.project.gifConfig.maxWidth
         gifFPSDraft = model.project.gifConfig.frameRate
+        refreshDestinationURL()
+    }
+
+    private func refreshDestinationURL() {
+        destinationURL = model.predictedExportURL(for: model.exportFormat)
     }
 }

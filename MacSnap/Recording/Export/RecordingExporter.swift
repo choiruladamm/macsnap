@@ -356,29 +356,23 @@ nonisolated enum RecordingExporter {
         let height = max(2, Int(size.height.rounded()) & ~1)
         let fps = max(1, min(120, Int(frameRate.rounded())))
 
-        let bitsPerPixelPerFrame: Double
-        let minBitRate: Double
-        let maxBitRate: Double
         let codecType: AVVideoCodecType
         let profileLevel: String
 
         switch codec {
         case .h264:
-            bitsPerPixelPerFrame = 0.12
-            minBitRate = 2_000_000
-            maxBitRate = 120_000_000
             codecType = .h264
             profileLevel = AVVideoProfileLevelH264HighAutoLevel
         case .hevc:
-            bitsPerPixelPerFrame = 0.08
-            minBitRate = 1_500_000
-            maxBitRate = 80_000_000
             codecType = .hevc
             profileLevel = kVTProfileLevel_HEVC_Main_AutoLevel as String
         }
 
-        let rawBitRate = Double(width) * Double(height) * Double(fps) * bitsPerPixelPerFrame
-        let averageBitRate = Int(min(max(rawBitRate, minBitRate), maxBitRate).rounded())
+        let averageBitRate = RecordingExportSizeEstimator.targetVideoBitRate(
+            codec: codec,
+            size: size,
+            frameRate: frameRate
+        )
 
         let compressionProperties: [String: Any] = [
             AVVideoAverageBitRateKey: averageBitRate,
