@@ -207,7 +207,8 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
     ) -> ZoomPlannerConfig {
         let clampedZoom = min(max(zoomLevel, minZoomLevel), maxZoomLevel)
         let adaptiveFloor = min(defaultMinAdaptiveZoomLevel, clampedZoom)
-        switch sensitivity {
+        // Sensitivity is a Clicks only setting (the picker is hidden for Follow), so Follow always uses medium.
+        switch style == .follow ? .medium : sensitivity {
         case .low:
             return ZoomPlannerConfig(
                 style: style,
