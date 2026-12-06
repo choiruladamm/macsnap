@@ -9,7 +9,15 @@ final class RecordingToolbarController {
     private nonisolated static let edgeInset = 12.0
 
     private var panel: RecordingToolbarPanel?
-    private var meter = RecordingMicLevelMeter()
+    private let meter = RecordingMicLevelMeter()
+    private lazy var sessionModel = RecordingToolbarSessionModel(
+        meterUpdater: { [weak meter] isEnabled, deviceID, isAuthorized in
+            meter?.update(isEnabled: isEnabled, deviceID: deviceID, isAuthorized: isAuthorized)
+        },
+        meterStopper: { [weak meter] in
+            meter?.stop()
+        }
+    )
     private var keyMonitor: Any?
     private var resizeObservation: (any NSObjectProtocol)?
     private var onStartRecording: ((RecordingSourceMode) -> Void)?
@@ -24,6 +32,12 @@ final class RecordingToolbarController {
         onStartRecording = onRecord
         let panel = panel ?? makePanel()
         self.panel = panel
+
+        // Always refresh mic permission, device list, and meter on every open (including panel reuse).
+        sessionModel.didPresent(
+            isMicrophoneEnabled: AppPreferences.recordMicrophone,
+            selectedDeviceID: AppPreferences.recordMicrophoneDeviceID
+        )
 
         if let screen = RecordingSourceResolver.screenContainingMouse() {
             panel.contentView?.layoutSubtreeIfNeeded()
@@ -46,7 +60,7 @@ final class RecordingToolbarController {
 
     func hide() {
         removeKeyMonitor()
-        meter.stop()
+        sessionModel.didDismiss()
         guard let panel, panel.isVisible else { return }
         Self.fade(panel, to: 0) {
             if panel.alphaValue == 0 {
@@ -57,8 +71,19 @@ final class RecordingToolbarController {
 
     func hideImmediately() {
         removeKeyMonitor()
-        meter.stop()
+        sessionModel.didDismiss()
         panel?.orderOut(nil)
+    }
+
+    /// Key events are only intercepted when the toolbar is visible AND the event targets the toolbar panel,
+    /// preventing Return/Esc pressed in other windows (e.g. Settings or Library) from triggering recording.
+    nonisolated static func shouldInterceptKeyEvent(
+        isVisible: Bool,
+        eventWindowID: ObjectIdentifier?,
+        panelID: ObjectIdentifier?
+    ) -> Bool {
+        guard isVisible, let eventWindowID, let panelID else { return false }
+        return eventWindowID == panelID
     }
 
     /// Bottom-center placement on `visibleFrame`, clamped inside safe edges.
@@ -78,6 +103,7 @@ final class RecordingToolbarController {
     private func makePanel() -> RecordingToolbarPanel {
         let hostingView = NSHostingView(rootView: RecordingToolbarHostView(
             meter: meter,
+            sessionModel: sessionModel,
             onRecord: { [weak self] mode in
                 self?.triggerRecord(mode: mode)
             },
@@ -133,7 +159,14 @@ final class RecordingToolbarController {
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isVisible else { return event }
+            guard let self,
+                  Self.shouldInterceptKeyEvent(
+                    isVisible: self.isVisible,
+                    eventWindowID: event.window.map(ObjectIdentifier.init),
+                    panelID: self.panel.map(ObjectIdentifier.init)
+                  ) else {
+                return event
+            }
             switch event.keyCode {
             case 53: // Esc
                 self.hide()

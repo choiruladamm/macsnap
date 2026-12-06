@@ -103,6 +103,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingAudioInputDevice.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingMicLevelMeter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingMicrophoneAvailability.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarSessionModel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarState.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingPrimaryActionButtonStyle.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarToggleButtonStyle.swift" \

@@ -5,6 +5,7 @@ import SwiftUI
 /// and the live input level meter without prompting for microphone permission on open.
 struct RecordingToolbarHostView: View {
     let meter: RecordingMicLevelMeter
+    let sessionModel: RecordingToolbarSessionModel
     let onRecord: (RecordingSourceMode) -> Void
     let onClose: () -> Void
 
@@ -29,18 +30,15 @@ struct RecordingToolbarHostView: View {
     @AppStorage(AppPreferences.recordingShowControlsKey)
     private var showRecordingControls = AppPreferences.defaultRecordingShowControls
 
-    @State private var microphoneAvailability = RecordingMicrophoneAvailability(
-        status: MicrophonePermission.authorizationStatus
-    )
-    @State private var availableMicrophones: [RecordingAudioInputDevice] = []
-
     private var selectedMode: RecordingSourceMode {
         RecordingSourceMode(rawValue: modeRawValue) ?? AppPreferences.defaultRecordingToolbarMode
     }
 
     private var selectedDeviceID: String? {
-        let trimmed = microphoneDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        RecordingAudioInputDevice.resolvedDeviceID(
+            savedID: microphoneDeviceID,
+            availableIDs: sessionModel.availableMicrophones.map(\.id)
+        )
     }
 
     private var countdownDuration: RecordingCountdownDuration {
@@ -52,10 +50,10 @@ struct RecordingToolbarHostView: View {
             state: RecordingToolbarState(
                 mode: selectedMode,
                 isMicrophoneEnabled: recordMicrophone,
-                microphoneAvailability: microphoneAvailability,
+                microphoneAvailability: sessionModel.microphoneAvailability,
                 microphoneLevel: meter.level,
                 selectedMicrophoneDeviceID: selectedDeviceID,
-                availableMicrophones: availableMicrophones,
+                availableMicrophones: sessionModel.availableMicrophones,
                 isSystemAudioEnabled: recordSystemAudio,
                 countdownDuration: countdownDuration,
                 zoomStyle: zoomStyle,
@@ -75,10 +73,13 @@ struct RecordingToolbarHostView: View {
             )
         )
         .task {
-            AppPreferences.syncCountdownPreferenceIfNeeded()
-            countdownSecondsRawValue = AppPreferences.recordingCountdownDuration.rawValue
+            syncCountdownFromPreferences()
             refreshMicrophoneState()
             await observeEnvironmentChanges()
+        }
+        .onChange(of: sessionModel.presentationCount) { _, _ in
+            syncCountdownFromPreferences()
+            refreshMicrophoneState()
         }
         .onChange(of: recordMicrophone) { _, _ in
             syncMeter()
@@ -87,7 +88,7 @@ struct RecordingToolbarHostView: View {
             syncMeter()
         }
         .onDisappear {
-            meter.stop()
+            sessionModel.didDismiss()
         }
     }
 
@@ -96,7 +97,7 @@ struct RecordingToolbarHostView: View {
     }
 
     private func toggleMicrophone() {
-        guard microphoneAvailability != .unavailable else { return }
+        guard sessionModel.microphoneAvailability != .unavailable else { return }
         recordMicrophone.toggle()
     }
 
@@ -126,17 +127,22 @@ struct RecordingToolbarHostView: View {
         onRecord(selectedMode)
     }
 
+    private func syncCountdownFromPreferences() {
+        AppPreferences.syncCountdownPreferenceIfNeeded()
+        countdownSecondsRawValue = AppPreferences.recordingCountdownDuration.rawValue
+    }
+
     private func refreshMicrophoneState() {
-        microphoneAvailability = RecordingMicrophoneAvailability(status: MicrophonePermission.authorizationStatus)
-        availableMicrophones = RecordingAudioInputDevice.availableDevices()
-        syncMeter()
+        sessionModel.refresh(
+            isMicrophoneEnabled: recordMicrophone,
+            selectedDeviceID: microphoneDeviceID
+        )
     }
 
     private func syncMeter() {
-        meter.update(
-            isEnabled: recordMicrophone,
-            deviceID: selectedDeviceID,
-            isAuthorized: microphoneAvailability == .available
+        sessionModel.syncMeter(
+            isMicrophoneEnabled: recordMicrophone,
+            selectedDeviceID: microphoneDeviceID
         )
     }
 

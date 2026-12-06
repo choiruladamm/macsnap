@@ -114,6 +114,10 @@ final class RecordingAreaOverlayController {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard let eventWindow = event.window,
+              overlays.contains(where: { $0.panel === eventWindow }) else {
+            return event
+        }
         let activeCanvas = activeOverlay?.canvas
 
         // Never swallow typing while the size TextField has focus.

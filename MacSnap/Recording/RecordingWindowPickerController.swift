@@ -117,6 +117,10 @@ final class RecordingWindowPickerController {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard let eventWindow = event.window,
+              panels.contains(where: { $0 === eventWindow }) else {
+            return event
+        }
         switch event.keyCode {
         case 53: // Esc
             finish(with: nil)

@@ -24,12 +24,15 @@ final class RecordingCountdownController {
         showPanel(model: model, centeredIn: targetRectAppKit)
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let panel = self.panel, event.window === panel else {
+                return event
+            }
             switch event.keyCode {
             case 53: // Esc
-                self?.cancel()
+                self.cancel()
                 return nil
             case 36, 76: // Return / Enter
-                self?.startNow()
+                self.startNow()
                 return nil
             default:
                 return event

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Native countdown plate: refined circular material disc with a thin precision progress ring
-/// and crisp numeral, paired with an understated hint pill to start immediately or cancel.
+/// and crisp numeral, paired with a hint pill to start immediately or cancel.
 struct RecordingCountdownView: View {
     let remaining: Int
     let total: Int
@@ -10,7 +10,6 @@ struct RecordingCountdownView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.recordingSurfaceUsesMaterial) private var usesMaterial
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private var displayedProgress: Double {
@@ -21,16 +20,10 @@ struct RecordingCountdownView: View {
         }
     }
 
-    private var ringColor: Color {
-        if colorSchemeContrast == .increased {
-            colorScheme == .dark
-                ? Color(red: 0.88, green: 0.32, blue: 0.32)
-                : Color(red: 0.76, green: 0.20, blue: 0.21)
-        } else {
-            colorScheme == .dark
-                ? Color(red: 0.84, green: 0.37, blue: 0.37)
-                : Color(red: 0.83, green: 0.32, blue: 0.32)
-        }
+    nonisolated static func accessibilityLabel(for remaining: Int) -> String {
+        let clamped = max(0, remaining)
+        let unit = clamped == 1 ? "second" : "seconds"
+        return "Recording starts in \(clamped) \(unit)"
     }
 
     var body: some View {
@@ -39,7 +32,7 @@ struct RecordingCountdownView: View {
                 ZStack {
                     Circle()
                         .stroke(
-                            .primary.opacity(colorSchemeContrast == .increased ? 0.22 : 0.09),
+                            .primary.opacity(colorSchemeContrast == .increased ? 0.22 : 0.1),
                             lineWidth: 3.5
                         )
                         .frame(width: 122, height: 122)
@@ -47,7 +40,7 @@ struct RecordingCountdownView: View {
                     Circle()
                         .trim(from: 0, to: displayedProgress)
                         .stroke(
-                            ringColor,
+                            Color.red,
                             style: StrokeStyle(lineWidth: 3.5, lineCap: .round)
                         )
                         .rotationEffect(.degrees(-90))
@@ -67,7 +60,7 @@ struct RecordingCountdownView: View {
             }
             .buttonStyle(.plain)
             .help("Click or press Return to start recording now")
-            .accessibilityLabel("Recording starts in \(remaining) seconds")
+            .accessibilityLabel(Self.accessibilityLabel(for: remaining))
             .accessibilityHint("Click or press Return to start immediately, or press Escape to cancel")
 
             Text("Click or press Return to start now · Esc to cancel")

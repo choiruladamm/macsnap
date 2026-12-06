@@ -12,7 +12,6 @@ final class RecordingCoordinator {
     static let didFinishRecordingNotification = Notification.Name("com.choiruladamm.macsnap.didFinishRecording")
 
     private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "recording")
-    private static let countdownDurationSeconds = 3
 
     struct EventMonitorHandle {
         let stop: () -> Void
@@ -26,7 +25,7 @@ final class RecordingCoordinator {
         var recordSystemAudio: () -> Bool
         var recordMicrophone: () -> Bool
         var requestMicrophoneAccess: () async -> Bool
-        var isCountdownEnabled: () -> Bool
+        var countdownDuration: () -> RecordingCountdownDuration
         var recordingFrameRate: () -> RecordingFrameRate
         var showCaptureNotification: () -> Bool
         var prepareSaveFolder: () -> URL
@@ -52,8 +51,6 @@ final class RecordingCoordinator {
         var showsRecordingControls: () -> Bool = { false }
         var showControls: (RecordingSourceTarget) -> Void = { _ in }
         var hideControls: () -> Void = {}
-        /// Overrides `isCountdownEnabled` with an explicit duration (Off / 3 / 5 / 10 s).
-        var countdownDuration: (() -> RecordingCountdownDuration)? = nil
         var isToolbarVisible: () -> Bool = { false }
         var showToolbar: (@escaping (RecordingSourceMode) -> Void) -> Void = { _ in }
         var hideToolbar: () -> Void = {}
@@ -66,7 +63,7 @@ final class RecordingCoordinator {
                 recordSystemAudio: { AppPreferences.recordSystemAudio },
                 recordMicrophone: { AppPreferences.recordMicrophone },
                 requestMicrophoneAccess: { await MicrophonePermission.requestAccessIfNeeded() },
-                isCountdownEnabled: { AppPreferences.recordingCountdownEnabled },
+                countdownDuration: { AppPreferences.recordingCountdownDuration },
                 recordingFrameRate: { AppPreferences.recordingFrameRate },
                 showCaptureNotification: { AppPreferences.showCaptureNotification },
                 prepareSaveFolder: { SaveFolder.prepareForCapture() },
@@ -116,7 +113,6 @@ final class RecordingCoordinator {
                 hideControls: {
                     RecordingHUDController.shared.hide()
                 },
-                countdownDuration: { AppPreferences.recordingCountdownDuration },
                 isToolbarVisible: { RecordingToolbarController.shared.isVisible },
                 showToolbar: { onRecord in
                     RecordingToolbarController.shared.show(onRecord: onRecord)
@@ -284,7 +280,7 @@ final class RecordingCoordinator {
 
         guard isAttemptActive(attemptID) else { return }
 
-        let countdownSeconds = resolvedCountdownSeconds()
+        let countdownSeconds = dependencies.countdownDuration().seconds
         if countdownSeconds > 0 {
             let countdown = RecordingCountdownController()
             countdownController = countdown
@@ -518,14 +514,6 @@ final class RecordingCoordinator {
         elapsedRunStartedAt = nil
         state = .idle
         elapsedSeconds = 0
-    }
-
-    private func resolvedCountdownSeconds() -> Int {
-        if let durationProvider = dependencies.countdownDuration {
-            durationProvider().seconds
-        } else {
-            dependencies.isCountdownEnabled() ? Self.countdownDurationSeconds : 0
-        }
     }
 
     private func beginAttempt() -> UInt64 {

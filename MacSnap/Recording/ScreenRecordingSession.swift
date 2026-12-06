@@ -130,8 +130,9 @@ final class ScreenRecordingSession: RecordingSession {
         streamConfig.capturesAudio = captureSystemAudio
         streamConfig.excludesCurrentProcessAudio = true
         streamConfig.captureMicrophone = captureMicrophone
-        if captureMicrophone, let microphoneDeviceID, !microphoneDeviceID.isEmpty {
-            streamConfig.microphoneCaptureDeviceID = microphoneDeviceID
+        if captureMicrophone,
+           let resolvedMicID = RecordingAudioInputDevice.resolvedCaptureDeviceID(for: microphoneDeviceID) {
+            streamConfig.microphoneCaptureDeviceID = resolvedMicID
         }
         streamConfig.queueDepth = 6
 

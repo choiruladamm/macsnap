@@ -919,7 +919,7 @@ private func testCoordinatorA1A2A4StateMachine() async throws {
                     micContinuation = continuation
                 }
             },
-            isCountdownEnabled: { false },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps30 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -968,7 +968,7 @@ private func testCoordinatorA1A2A4StateMachine() async throws {
             recordSystemAudio: { false },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { false },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps30 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -1037,7 +1037,7 @@ private func testCoordinatorA1A2A4StateMachine() async throws {
             recordSystemAudio: { false },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { false },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps30 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -1104,7 +1104,7 @@ private func testCoordinatorA1A2A4StateMachine() async throws {
             recordSystemAudio: { false },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { false },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps30 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -1158,7 +1158,7 @@ private func testCoordinatorA1A2A4StateMachine() async throws {
             recordSystemAudio: { false },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { false },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps30 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -1218,7 +1218,7 @@ private func testCoordinatorA1A2A4StateMachine() async throws {
             recordSystemAudio: { false },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { false },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps30 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -6335,7 +6335,7 @@ private func testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility() a
             recordSystemAudio: { false },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { false },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps60 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -6893,7 +6893,7 @@ private final class Issue47Harness {
             recordSystemAudio: { false },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { weakSelf?.countdownEnabled ?? false },
+            countdownDuration: { (weakSelf?.countdownEnabled ?? false) ? .three : .off },
             recordingFrameRate: { .fps30 },
             showCaptureNotification: { false },
             prepareSaveFolder: { folder },
@@ -8144,7 +8144,7 @@ private func testRecordingStartIssue48(screenshotDir: URL?) async throws {
             recordSystemAudio: { true },
             recordMicrophone: { false },
             requestMicrophoneAccess: { false },
-            isCountdownEnabled: { true },
+            countdownDuration: { .off },
             recordingFrameRate: { .fps60 },
             showCaptureNotification: { false },
             prepareSaveFolder: { tempDir },
@@ -8170,7 +8170,6 @@ private func testRecordingStartIssue48(screenshotDir: URL?) async throws {
             },
             postNotification: { _, _ in }
         )
-        deps.countdownDuration = { RecordingCountdownDuration.off }
         deps.isToolbarVisible = { toolbarVisible }
         deps.showToolbar = { (_: @escaping (RecordingSourceMode) -> Void) in
             toolbarVisible = true
@@ -8203,6 +8202,81 @@ private func testRecordingStartIssue48(screenshotDir: URL?) async throws {
         check(LibraryHoverActionBar.trashLabel(for: 1) == "Move to Trash", "#48: trash label for single target")
         check(LibraryHoverActionBar.trashLabel(for: 2) == "Move 2 Items to Trash", "#48: trash label for 2 targets")
         check(LibraryHoverActionBar.trashLabel(for: 3) == "Move 3 Items to Trash", "#48: trash label for 3 targets")
+    }
+
+    // 8. Review fixes: repeated toolbar open refreshes mic/devices/meter, key-monitor window scope,
+    //    stale mic device ID fallback, and countdown singular/plural accessibility label.
+    do {
+        var stubAuthStatus: AVAuthorizationStatus = .notDetermined
+        var stubDevices = [
+            RecordingAudioInputDevice(id: "built-in", name: "Built-in Mic", isDefault: true),
+        ]
+        var meterUpdates: [(enabled: Bool, deviceID: String?, authorized: Bool)] = []
+        var meterStopCount = 0
+
+        let sessionModel = RecordingToolbarSessionModel(
+            authorizationStatusProvider: { stubAuthStatus },
+            devicesProvider: { stubDevices },
+            meterUpdater: { enabled, deviceID, authorized in
+                meterUpdates.append((enabled, deviceID, authorized))
+            },
+            meterStopper: {
+                meterStopCount += 1
+            }
+        )
+
+        // First open: permission not determined, USB mic not connected yet -> stale ID falls back to nil, meter not authorized.
+        sessionModel.didPresent(isMicrophoneEnabled: true, selectedDeviceID: "usb-mic")
+        check(sessionModel.isPresented && sessionModel.presentationCount == 1, "#48 review: first present increments counter")
+        check(sessionModel.microphoneAvailability == .notDetermined, "#48 review: initial mic availability is notDetermined")
+        check(meterUpdates.count == 1 && meterUpdates[0].authorized == false && meterUpdates[0].deviceID == nil,
+              "#48 review: first open does not authorize meter and drops stale device ID")
+
+        // Dismiss stops meter.
+        sessionModel.didDismiss()
+        check(!sessionModel.isPresented && meterStopCount == 1, "#48 review: dismiss stops meter")
+
+        // Permission is granted during Record and USB mic is plugged in before second open.
+        stubAuthStatus = .authorized
+        stubDevices.append(RecordingAudioInputDevice(id: "usb-mic", name: "Studio USB Mic", isDefault: false))
+
+        // Second open reuses the panel: must refresh permission, device list, and restart the meter!
+        sessionModel.didPresent(isMicrophoneEnabled: true, selectedDeviceID: "usb-mic")
+        check(sessionModel.isPresented && sessionModel.presentationCount == 2, "#48 review: second present increments counter")
+        check(sessionModel.microphoneAvailability == .available, "#48 review: second open refreshes mic availability to available")
+        check(sessionModel.availableMicrophones.count == 2, "#48 review: second open refreshes available devices")
+        check(meterUpdates.count == 2 && meterUpdates[1].enabled == true && meterUpdates[1].authorized == true && meterUpdates[1].deviceID == "usb-mic",
+              "#48 review: second open restarts meter with refreshed permission and newly connected USB device")
+
+        // Key-monitor window check: only intercept events targeting the toolbar's own panel.
+        let panelToken = NSObject()
+        let settingsWindowToken = NSObject()
+        let panelID = ObjectIdentifier(panelToken)
+        let settingsID = ObjectIdentifier(settingsWindowToken)
+        check(RecordingToolbarController.shouldInterceptKeyEvent(isVisible: true, eventWindowID: panelID, panelID: panelID),
+              "#48 review: key monitor handles event targeting visible toolbar panel")
+        check(!RecordingToolbarController.shouldInterceptKeyEvent(isVisible: true, eventWindowID: settingsID, panelID: panelID),
+              "#48 review: key monitor ignores Return/Esc from Settings or another window")
+        check(!RecordingToolbarController.shouldInterceptKeyEvent(isVisible: true, eventWindowID: nil, panelID: panelID),
+              "#48 review: key monitor ignores events without a window")
+        check(!RecordingToolbarController.shouldInterceptKeyEvent(isVisible: false, eventWindowID: panelID, panelID: panelID),
+              "#48 review: key monitor ignores events while toolbar is hidden")
+
+        // Stale mic device ID fallback.
+        check(RecordingAudioInputDevice.resolvedDeviceID(savedID: "usb-mic", availableIDs: ["built-in", "usb-mic"]) == "usb-mic",
+              "#48 review: connected mic device ID is kept")
+        check(RecordingAudioInputDevice.resolvedDeviceID(savedID: "unplugged-mic", availableIDs: ["built-in"]) == nil,
+              "#48 review: unplugged/stale mic device ID falls back to system default (nil)")
+        check(RecordingAudioInputDevice.resolvedDeviceID(savedID: "   ", availableIDs: ["built-in"]) == nil,
+              "#48 review: whitespace-only device ID falls back to nil")
+        check(RecordingAudioInputDevice.resolvedDeviceID(savedID: nil, availableIDs: ["built-in"]) == nil,
+              "#48 review: nil device ID stays nil")
+
+        // Countdown singular / plural accessibility label.
+        check(RecordingCountdownView.accessibilityLabel(for: 1) == "Recording starts in 1 second",
+              "#48 review: countdown accessibility label uses singular for 1 second")
+        check(RecordingCountdownView.accessibilityLabel(for: 3) == "Recording starts in 3 seconds",
+              "#48 review: countdown accessibility label uses plural for 3 seconds")
     }
 
     // 8. Optional offscreen screenshots (light + dark) for PR #48 documentation.

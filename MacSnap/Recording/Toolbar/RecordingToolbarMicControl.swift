@@ -11,6 +11,8 @@ struct RecordingToolbarMicControl: View {
     let onSelectDevice: (String?) -> Void
     let onOpenSettings: () -> Void
 
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     private var isUnavailable: Bool {
         availability == .unavailable
     }
@@ -20,12 +22,56 @@ struct RecordingToolbarMicControl: View {
     }
 
     var body: some View {
+        if isUnavailable {
+            unavailableControl
+        } else {
+            availableControl
+        }
+    }
+
+    private var unavailableControl: some View {
+        Menu {
+            Text("Microphone access off")
+            Text("Enable MacSnap in System Settings → Privacy & Security → Microphone.")
+            Divider()
+            Button("Open Microphone Settings…", action: onOpenSettings)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "mic.slash")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Text("Mic off")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background {
+                Capsule()
+                    .strokeBorder(
+                        .separator,
+                        lineWidth: colorSchemeContrast == .increased ? 1.5 : 0.75
+                    )
+            }
+            .contentShape(.capsule)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Microphone access off · Open Settings…")
+        .accessibilityLabel("Microphone unavailable")
+        .accessibilityValue("Access denied")
+        .accessibilityHint("Opens options to enable microphone access in System Settings")
+    }
+
+    private var availableControl: some View {
         HStack(spacing: 1) {
             Button(action: onToggle) {
                 HStack(spacing: 5) {
-                    Image(systemName: micSymbolName)
+                    Image(systemName: isEnabled ? "mic.fill" : "mic.slash")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(iconStyle)
+                        .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
 
                     if isActive, availability == .available {
                         RecordingMicLevelBarsView(level: level)
@@ -33,48 +79,40 @@ struct RecordingToolbarMicControl: View {
                 }
             }
             .buttonStyle(RecordingToolbarToggleButtonStyle(isSelected: isActive))
-            .disabled(isUnavailable)
-            .help(toggleTooltip)
-            .accessibilityLabel(toggleAccessibilityLabel)
-            .accessibilityValue(toggleAccessibilityValue)
+            .help(isEnabled ? "Microphone: On" : "Microphone: Off")
+            .accessibilityLabel("Microphone")
+            .accessibilityValue(isEnabled ? "On" : "Off")
 
             Menu {
-                if isUnavailable {
-                    Text("Microphone access is off")
-                    Text("Enable MacSnap in System Settings → Privacy & Security → Microphone.")
-                    Divider()
-                    Button("Open Microphone Settings…", action: onOpenSettings)
-                } else {
-                    Button {
-                        onSelectDevice(nil)
-                    } label: {
-                        if selectedDeviceID == nil {
-                            Label("System Default", systemImage: "checkmark")
-                        } else {
-                            Text("System Default")
-                        }
+                Button {
+                    onSelectDevice(nil)
+                } label: {
+                    if selectedDeviceID == nil {
+                        Label("System Default", systemImage: "checkmark")
+                    } else {
+                        Text("System Default")
                     }
+                }
 
-                    if !devices.isEmpty {
-                        Divider()
-                        ForEach(devices) { device in
-                            Button {
-                                onSelectDevice(device.id)
-                            } label: {
-                                let title = device.isDefault ? "\(device.name) (Default)" : device.name
-                                if selectedDeviceID == device.id {
-                                    Label(title, systemImage: "checkmark")
-                                } else {
-                                    Text(title)
-                                }
+                if !devices.isEmpty {
+                    Divider()
+                    ForEach(devices) { device in
+                        Button {
+                            onSelectDevice(device.id)
+                        } label: {
+                            let title = device.isDefault ? "\(device.name) (Default)" : device.name
+                            if selectedDeviceID == device.id {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
                             }
                         }
                     }
+                }
 
-                    if availability == .notDetermined {
-                        Divider()
-                        Text("Access is requested when recording starts.")
-                    }
+                if availability == .notDetermined {
+                    Divider()
+                    Text("Access is requested when recording starts.")
                 }
             } label: {
                 Image(systemName: "chevron.down")
@@ -86,50 +124,8 @@ struct RecordingToolbarMicControl: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help(isUnavailable ? "Microphone unavailable" : "Choose microphone")
+            .help("Choose microphone")
             .accessibilityLabel("Microphone input device")
-        }
-    }
-
-    private var micSymbolName: String {
-        if isUnavailable {
-            "mic.slash"
-        } else if isEnabled {
-            "mic.fill"
-        } else {
-            "mic.slash"
-        }
-    }
-
-    private var iconStyle: AnyShapeStyle {
-        if isUnavailable {
-            AnyShapeStyle(.secondary)
-        } else if isEnabled {
-            AnyShapeStyle(.primary)
-        } else {
-            AnyShapeStyle(.secondary)
-        }
-    }
-
-    private var toggleTooltip: String {
-        if isUnavailable {
-            "Microphone unavailable — enable MacSnap in System Settings → Privacy & Security → Microphone"
-        } else if isEnabled {
-            "Microphone: On"
-        } else {
-            "Microphone: Off"
-        }
-    }
-
-    private var toggleAccessibilityLabel: String {
-        isUnavailable ? "Microphone unavailable" : "Microphone"
-    }
-
-    private var toggleAccessibilityValue: String {
-        if isUnavailable {
-            "Access denied"
-        } else {
-            isEnabled ? "On" : "Off"
         }
     }
 }
