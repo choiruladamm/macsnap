@@ -119,8 +119,12 @@ nonisolated enum RecordingExporter {
         )
 
         let destinationFolder = (outputURL ?? masterVideoURL).deletingLastPathComponent()
-        let tempURL = destinationFolder.appending(path: ".macsnap-export-\(UUID().uuidString).mp4")
+        let tempURL = destinationFolder.appending(
+            path: "\(RecordingFileNaming.mp4ExportTempPrefix)\(UUID().uuidString).\(RecordingFileNaming.videoFileExtension)"
+        )
         try? fm.removeItem(at: tempURL)
+        RecordingExportTempCleanup.registerActiveTempFile(tempURL)
+        defer { RecordingExportTempCleanup.unregisterActiveTempFile(tempURL) }
 
         let presetName = exportPreset(for: config.codec)
         guard let exportSession = AVAssetExportSession(asset: asset, presetName: presetName) else {
@@ -198,6 +202,7 @@ nonisolated enum RecordingExporter {
         nextCandidateURL: ((URL) -> Bool) -> URL
     ) throws -> URL {
         let fm = FileManager.default
+        RecordingFileNaming.applyStandardFilePermissions(to: tempURL)
 
         if let explicitOutputURL {
             var isDirectory: ObjCBool = false

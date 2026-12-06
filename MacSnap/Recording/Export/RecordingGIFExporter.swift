@@ -103,6 +103,7 @@ nonisolated enum RecordingGIFExporter {
             eventLog: eventLog,
             overrideSegments: overrideSegments,
             overrideOutputSize: outputSize,
+            overrideFrameRate: Double(fps),
             sourceSize: videoInfo.naturalSize,
             duration: totalDuration,
             frameRate: Double(fps),
@@ -144,8 +145,12 @@ nonisolated enum RecordingGIFExporter {
         reader.add(readerOutput)
 
         let destinationFolder = (outputURL ?? masterVideoURL).deletingLastPathComponent()
-        let tempURL = destinationFolder.appending(path: ".macsnap-gif-\(UUID().uuidString).gif")
+        let tempURL = destinationFolder.appending(
+            path: "\(RecordingFileNaming.gifExportTempPrefix)\(UUID().uuidString).\(RecordingFileNaming.gifFileExtension)"
+        )
         try? fm.removeItem(at: tempURL)
+        RecordingExportTempCleanup.registerActiveTempFile(tempURL)
+        defer { RecordingExportTempCleanup.unregisterActiveTempFile(tempURL) }
 
         guard let gifDestination = CGImageDestinationCreateWithURL(
             tempURL as CFURL,
@@ -160,6 +165,9 @@ nonisolated enum RecordingGIFExporter {
         let fileProperties: [CFString: Any] = [
             kCGImagePropertyGIFDictionary: [
                 kCGImagePropertyGIFLoopCount: gifConfig.clampedLoopCount,
+                // Per-frame local color tables let ImageIO stream frames incrementally instead of
+                // buffering every bitmap until finalize, keeping peak memory O(1) across long clips.
+                kCGImagePropertyGIFHasGlobalColorMap: false,
             ],
         ]
         CGImageDestinationSetProperties(gifDestination, fileProperties as CFDictionary)

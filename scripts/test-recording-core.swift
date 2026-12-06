@@ -719,6 +719,99 @@ private func testSessionBridgeA3AndA4() async {
     check(outputFailBridge.hasRecordingOutputFinished, "Recording output failure marks output finished")
     await outputFailBridge.waitForFinish(timeout: .seconds(2))
     check(true, "waitForFinish returned immediately after recording output failure")
+
+    // F8d: startWithTimeout covers hung beginCapture() (stream.startCapture)
+    do {
+        let hungBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+        let pendingCont = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        defer {
+            pendingCont.withLock { cont in
+                let c = cont
+                cont = nil
+                return c
+            }?.resume()
+        }
+        let startClock = ContinuousClock()
+        let t0 = startClock.now
+        do {
+            try await ScreenRecordingSession.startWithTimeout(timeout: .milliseconds(70), bridge: hungBridge) {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    // Held unresumed until after startWithTimeout times out to simulate a hung startCapture().
+                    pendingCont.withLock { $0 = continuation }
+                }
+            }
+            check(false, "F8d: startWithTimeout must throw startTimedOut when beginCapture hangs")
+        } catch let error as ScreenRecordingSessionError {
+            check(error == .startTimedOut, "F8d: Expected startTimedOut for hung beginCapture, got \(error)")
+        } catch {
+            check(false, "F8d: Expected ScreenRecordingSessionError.startTimedOut, got \(error)")
+        }
+        let elapsed = t0.duration(to: startClock.now)
+        check(elapsed >= .milliseconds(50) && elapsed < .seconds(1), "F8d: Hung beginCapture timeout resolved promptly (got \(elapsed))")
+    }
+
+    // F8d: startWithTimeout enforces a SINGLE shared timeout across beginCapture + waitForStart
+    do {
+        let combinedBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+        let startClock = ContinuousClock()
+        let t0 = startClock.now
+        do {
+            try await ScreenRecordingSession.startWithTimeout(timeout: .milliseconds(100), bridge: combinedBridge) {
+                try? await Task.sleep(for: .milliseconds(55))
+            }
+            check(false, "F8d: Combined slow beginCapture + pending waitForStart must time out")
+        } catch let error as ScreenRecordingSessionError {
+            check(error == .startTimedOut, "F8d: Expected startTimedOut on combined slow start, got \(error)")
+        } catch {
+            check(false, "F8d: Expected startTimedOut, got \(error)")
+        }
+        let elapsed = t0.duration(to: startClock.now)
+        check(elapsed >= .milliseconds(80) && elapsed < .milliseconds(160), "F8d: Shared timeout must NOT double-wait (got \(elapsed))")
+    }
+
+    // F8d: startWithTimeout responds immediately to task cancellation while beginCapture hangs
+    do {
+        let cancelStartBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+        let pendingCont = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        defer {
+            pendingCont.withLock { cont in
+                let c = cont
+                cont = nil
+                return c
+            }?.resume()
+        }
+        let task = Task {
+            try await ScreenRecordingSession.startWithTimeout(timeout: .seconds(5), bridge: cancelStartBridge) {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    pendingCont.withLock { $0 = continuation }
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+        task.cancel()
+        do {
+            try await task.value
+            check(false, "F8d: Cancelled startWithTimeout must throw CancellationError")
+        } catch is CancellationError {
+            check(true, "F8d: Cancelled startWithTimeout threw CancellationError promptly")
+        } catch {
+            check(false, "F8d: Expected CancellationError, got \(error)")
+        }
+    }
+
+    // F8d: startWithTimeout propagates beginCapture error immediately
+    do {
+        let errBridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+        let sentinel = NSError(domain: "StreamStartFailed", code: -101)
+        do {
+            try await ScreenRecordingSession.startWithTimeout(timeout: .seconds(5), bridge: errBridge) {
+                throw sentinel
+            }
+            check(false, "F8d: beginCapture error must propagate")
+        } catch let error as NSError {
+            check(error.domain == sentinel.domain && error.code == sentinel.code, "F8d: beginCapture error propagated accurately")
+        }
+    }
 }
 
 private final class StubRecordingSession: RecordingSession {
@@ -1224,6 +1317,65 @@ private func testCoordinateMapping() {
     checkApprox(movedClick.x, 200, "Moved window click X")
     checkApprox(movedClick.y, 200, "Moved window click Y")
     check(movedClick.insideFrame, "Moved window click inside")
+
+    // F8d: Window resized narrower (pillarboxed horizontally in 800x600 video)
+    // Window is 200x300 pt -> scale = min(800/200, 600/300) = 2.0 -> 400x600 content centered at x=[200, 600], y=[0, 600]
+    windowMapper.sourceFrameCG = CGRect(x: 300, y: 200, width: 200, height: 300)
+    let pillarRect = windowMapper.contentRectInVideo
+    checkApprox(Double(pillarRect.origin.x), 200, "Pillarboxed contentRect origin X")
+    checkApprox(Double(pillarRect.origin.y), 0, "Pillarboxed contentRect origin Y")
+    checkApprox(Double(pillarRect.width), 400, "Pillarboxed contentRect width")
+    checkApprox(Double(pillarRect.height), 600, "Pillarboxed contentRect height")
+
+    let pillarTopLeft = windowMapper.mapCGPoint(CGPoint(x: 300, y: 200))
+    checkApprox(pillarTopLeft.x, 200, "Pillarboxed top-left X")
+    checkApprox(pillarTopLeft.y, 0, "Pillarboxed top-left Y")
+    check(pillarTopLeft.insideFrame, "Pillarboxed top-left inside")
+
+    let pillarCenter = windowMapper.mapCGPoint(CGPoint(x: 400, y: 350))
+    checkApprox(pillarCenter.x, 400, "Pillarboxed center X")
+    checkApprox(pillarCenter.y, 300, "Pillarboxed center Y")
+    check(pillarCenter.insideFrame, "Pillarboxed center inside")
+
+    let pillarBottomRight = windowMapper.mapCGPoint(CGPoint(x: 500, y: 500))
+    checkApprox(pillarBottomRight.x, 600, "Pillarboxed bottom-right X")
+    checkApprox(pillarBottomRight.y, 600, "Pillarboxed bottom-right Y")
+    check(pillarBottomRight.insideFrame, "Pillarboxed bottom-right inside")
+
+    // Point to the left of the resized window falls inside [0, 800] video pixels (x=150) but outside the window
+    let pillarOutsideLeft = windowMapper.mapCGPoint(CGPoint(x: 275, y: 350))
+    checkApprox(pillarOutsideLeft.x, 150, "Point in left pillarbox maps to video X=150")
+    check(!pillarOutsideLeft.insideFrame, "Point in left pillarbox must report insideFrame == false")
+
+    // F8d: Window resized wider/shorter (letterboxed vertically in 800x600 video)
+    // Window is 400x150 pt -> scale = min(800/400, 600/150) = 2.0 -> 800x300 content centered at x=[0, 800], y=[150, 450]
+    windowMapper.sourceFrameCG = CGRect(x: 100, y: 100, width: 400, height: 150)
+    let letterboxRect = windowMapper.contentRectInVideo
+    checkApprox(Double(letterboxRect.origin.x), 0, "Letterboxed contentRect origin X")
+    checkApprox(Double(letterboxRect.origin.y), 150, "Letterboxed contentRect origin Y")
+    checkApprox(Double(letterboxRect.width), 800, "Letterboxed contentRect width")
+    checkApprox(Double(letterboxRect.height), 300, "Letterboxed contentRect height")
+
+    let letterboxTopLeft = windowMapper.mapCGPoint(CGPoint(x: 100, y: 100))
+    checkApprox(letterboxTopLeft.x, 0, "Letterboxed top-left X")
+    checkApprox(letterboxTopLeft.y, 150, "Letterboxed top-left Y")
+    check(letterboxTopLeft.insideFrame, "Letterboxed top-left inside")
+
+    let letterboxBottomRight = windowMapper.mapCGPoint(CGPoint(x: 500, y: 250))
+    checkApprox(letterboxBottomRight.x, 800, "Letterboxed bottom-right X")
+    checkApprox(letterboxBottomRight.y, 450, "Letterboxed bottom-right Y")
+    check(letterboxBottomRight.insideFrame, "Letterboxed bottom-right inside")
+
+    let letterboxOutsideTop = windowMapper.mapCGPoint(CGPoint(x: 300, y: 80))
+    checkApprox(letterboxOutsideTop.y, 110, "Point in top letterbox maps to video Y=110")
+    check(!letterboxOutsideTop.insideFrame, "Point in top letterbox must report insideFrame == false")
+
+    // F8d: Uniformly shrunk window (200x150 pt -> scales up 4x to fill 800x600 with zero offset)
+    windowMapper.sourceFrameCG = CGRect(x: 50, y: 50, width: 200, height: 150)
+    let shrunkCenter = windowMapper.mapCGPoint(CGPoint(x: 150, y: 125))
+    checkApprox(shrunkCenter.x, 400, "Uniformly shrunk window center X")
+    checkApprox(shrunkCenter.y, 300, "Uniformly shrunk window center Y")
+    check(shrunkCenter.insideFrame, "Uniformly shrunk window center inside")
 
     let odd1x = RecordingCoordinateMapper.evenPixelDimensions(forPointSize: CGSize(width: 333, height: 201), scaleFactor: 1.0)
     check(odd1x.width == 332 && odd1x.height == 200, "Expected even rounding 332x200, got \(odd1x)")
@@ -3562,6 +3714,424 @@ private func testWaveformNonContiguousBlockBuffer() throws {
     }
 }
 
+/// Generates a synthetic variable-frame-rate MP4 with sparse frames and long static gaps,
+/// mirroring ScreenCaptureKit's behavior on a mostly static screen.
+private func generateSyntheticVFRMP4(
+    at url: URL,
+    width: Int,
+    height: Int,
+    frameTimestamps: [Double],
+    totalDuration: Double
+) async throws {
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let videoSettings: [String: Any] = [
+        AVVideoCodecKey: AVVideoCodecType.h264,
+        AVVideoWidthKey: width,
+        AVVideoHeightKey: height,
+        AVVideoCompressionPropertiesKey: [
+            AVVideoAverageBitRateKey: max(2_000_000, width * height * 2),
+        ],
+    ]
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+    videoInput.expectsMediaDataInRealTime = false
+
+    let sourceAttributes: [String: Any] = [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height,
+    ]
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+        assetWriterInput: videoInput,
+        sourcePixelBufferAttributes: sourceAttributes
+    )
+    guard writer.canAdd(videoInput) else {
+        throw NSError(domain: "SyntheticVFR", code: 1)
+    }
+    writer.add(videoInput)
+    guard writer.startWriting() else {
+        throw writer.error ?? NSError(domain: "SyntheticVFR", code: 2)
+    }
+    writer.startSession(atSourceTime: .zero)
+
+    guard let pool = adaptor.pixelBufferPool else {
+        throw NSError(domain: "SyntheticVFR", code: 3)
+    }
+
+    let bytesPerRow = width * 4
+    var baseBytes = [UInt8](repeating: 0, count: bytesPerRow * height)
+    renderMockWorkspaceBackground(into: &baseBytes, width: width, height: height, bytesPerRow: bytesPerRow)
+
+    for timestamp in frameTimestamps {
+        while !videoInput.isReadyForMoreMediaData {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        autoreleasepool {
+            var pixelBufferOut: CVPixelBuffer?
+            let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
+            if status == kCVReturnSuccess, let pixelBuffer = pixelBufferOut {
+                CVPixelBufferLockBaseAddress(pixelBuffer, [])
+                if let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                    let dstBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                    let dst = baseAddress.assumingMemoryBound(to: UInt8.self)
+                    baseBytes.withUnsafeBytes { srcRaw in
+                        guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for y in 0..<height {
+                            memcpy(dst.advanced(by: y * dstBytesPerRow), src.advanced(by: y * bytesPerRow), bytesPerRow)
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+                let pts = CMTime(seconds: timestamp, preferredTimescale: 600)
+                _ = adaptor.append(pixelBuffer, withPresentationTime: pts)
+            }
+        }
+    }
+
+    videoInput.markAsFinished()
+    writer.endSession(atSourceTime: CMTime(seconds: totalDuration, preferredTimescale: 600))
+    await writer.finishWriting()
+    guard writer.status == .completed else {
+        throw writer.error ?? NSError(domain: "SyntheticVFR", code: 4)
+    }
+}
+
+private func countDecodedVideoFrames(at url: URL) async throws -> Int {
+    let asset = AVURLAsset(url: url)
+    let tracks = try await asset.loadTracks(withMediaType: .video)
+    guard let videoTrack = tracks.first else { return 0 }
+    let reader = try AVAssetReader(asset: asset)
+    let output = AVAssetReaderTrackOutput(
+        track: videoTrack,
+        outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+        ]
+    )
+    output.alwaysCopiesSampleData = false
+    guard reader.canAdd(output) else { return 0 }
+    reader.add(output)
+    guard reader.startReading() else { return 0 }
+    var count = 0
+    while autoreleasepool(invoking: { output.copyNextSampleBuffer() != nil }) {
+        count += 1
+    }
+    return count
+}
+
+private func ffprobeFrameCount(at url: URL) -> Int? {
+    let ffprobePath = "/opt/homebrew/bin/ffprobe"
+    guard FileManager.default.isExecutableFile(atPath: ffprobePath) else { return nil }
+    let process = Process()
+    process.executableURL = URL(filePath: ffprobePath)
+    process.arguments = [
+        "-v", "error",
+        "-count_packets",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=nb_read_packets",
+        "-of", "default=nokey=1:noprint_wrappers=1",
+        url.path(percentEncoded: false),
+    ]
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return Int(text)
+    } catch {
+        return nil
+    }
+}
+
+private func testVFRStaticScreen60FPSExportAndPreview() async throws {
+    print("Running testVFRStaticScreen60FPSExportAndPreview...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-vfr-60fps-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 10 s VFR clip with only 14 sparse frames (long static gaps, including 1.5s -> 4.5s with zero source frames)
+    let width = 640
+    let height = 360
+    let duration = 10.0
+    let sparseTimestamps: [Double] = [
+        0.0, 0.25, 0.75, 1.5,
+        4.5, 5.2, 6.0, 6.8,
+        7.5, 8.2, 8.9, 9.4, 9.8, 9.95,
+    ]
+    let masterURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 09.00.00.mp4")
+    try await generateSyntheticVFRMP4(
+        at: masterURL,
+        width: width,
+        height: height,
+        frameTimestamps: sparseTimestamps,
+        totalDuration: duration
+    )
+
+    let masterFrameCount = try await countDecodedVideoFrames(at: masterURL)
+    let masterInfo = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: AVURLAsset(url: masterURL))
+    check(masterFrameCount == sparseTimestamps.count, "VFR master has sparse \(sparseTimestamps.count) frames (got \(masterFrameCount))")
+    check(masterInfo.frameRate < 20.0, "VFR master nominalFrameRate should be low like ScreenCaptureKit (got \(masterInfo.frameRate))")
+
+    // Click at t=2.0s right in the middle of the 3-second static gap (1.5s .. 4.5s)
+    let clickX = Double(width) * 0.19
+    let clickY = Double(height) * 0.21
+    var cursorSamples: [RecordingEventLog.CursorSample] = []
+    for i in 0...600 {
+        let t = Double(i) / 60.0
+        cursorSamples.append(.init(t: t, x: clickX, y: clickY, inside: true))
+    }
+    let events: [RecordingEventLog.InputEvent] = [
+        .mouseDown(t: 2.0, x: clickX, y: clickY, button: .left, clickCount: 1, inside: true),
+        .mouseUp(t: 2.1, x: clickX, y: clickY, button: .left, inside: true),
+    ]
+    let log = makeTestLog(
+        width: width,
+        height: height,
+        duration: duration,
+        fps: 60,
+        cursorSamples: cursorSamples,
+        events: events
+    )
+    let sidecarURL = RecordingFileNaming.eventsSidecarURL(for: masterURL)
+    try RecordingEventLogWriter.write(log, to: sidecarURL)
+
+    // 1. Frame rate resolution priority: override > eventLog.targetFrameRate > track > 60
+    checkApprox(
+        RecordingRenderPlan.resolveFrameRate(eventLog: log, trackFrameRate: masterInfo.frameRate),
+        60.0,
+        "resolveFrameRate prefers eventLog.video.targetFrameRate (60) over low VFR track nominalFrameRate"
+    )
+    checkApprox(
+        RecordingRenderPlan.resolveFrameRate(overrideFrameRate: 12.0, eventLog: log, trackFrameRate: masterInfo.frameRate),
+        12.0,
+        "resolveFrameRate respects explicit overrideFrameRate (e.g. GIF 12 fps)"
+    )
+    checkApprox(
+        RecordingRenderPlan.resolveFrameRate(eventLog: nil, trackFrameRate: 24.0),
+        24.0,
+        "resolveFrameRate falls back to track nominalFrameRate when no event log exists"
+    )
+    checkApprox(
+        RecordingRenderPlan.resolveFrameRate(eventLog: nil, trackFrameRate: 0.0),
+        60.0,
+        "resolveFrameRate falls back to 60 fps when both event log and track rate are unavailable"
+    )
+
+    // 2. Editor preview AVPlayerItem uses 60 fps and kCMPersistentTrackID_Invalid frame timing
+    let preview = try await RecordingVideoCompositionBuilder.makePreviewPlayerItem(
+        videoURL: masterURL,
+        eventLog: log,
+        config: .default
+    )
+    checkApprox(preview.renderPlan.frameRate, 60.0, "Preview renderPlan frameRate must be 60 fps")
+    if let previewComp = preview.playerItem.videoComposition {
+        check(
+            previewComp.frameDuration == CMTime(value: 1, timescale: 60),
+            "Preview videoComposition frameDuration must be 1/60s (got \(previewComp.frameDuration))"
+        )
+        check(
+            previewComp.sourceTrackIDForFrameTiming == kCMPersistentTrackID_Invalid,
+            "Preview videoComposition must set sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid"
+        )
+    } else {
+        check(false, "Preview AVPlayerItem must attach videoComposition")
+    }
+
+    // 3. Editor model load() also resolves 60 fps and invalid sourceTrackIDForFrameTiming
+    let editorModel = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+    await editorModel.load()
+    check(editorModel.isLoaded, "Editor model loaded VFR recording")
+    checkApprox(editorModel.frameRate, 60.0, "Editor model frameRate prefers event log 60 fps over VFR track rate")
+    if let editorComp = editorModel.player.currentItem?.videoComposition {
+        check(editorComp.frameDuration == CMTime(value: 1, timescale: 60), "Editor player composition runs at 60 fps")
+        check(editorComp.sourceTrackIDForFrameTiming == kCMPersistentTrackID_Invalid, "Editor player composition disconnects VFR track timing")
+    } else {
+        check(false, "Editor model must attach videoComposition")
+    }
+    editorModel.tearDown()
+
+    // 4. MP4 export of 10 s static VFR clip outputs ~600 frames (60 fps) with smooth zoom inside static gap
+    let exportResult = try await RecordingExporter.export(
+        masterVideoURL: masterURL,
+        eventLogURL: sidecarURL,
+        config: .default
+    )
+    let readerFrames = try await countDecodedVideoFrames(at: exportResult.outputURL)
+    let probeFrames = ffprobeFrameCount(at: exportResult.outputURL)
+    print("  VFR 10s export metrics: masterFrames=\(masterFrameCount), masterNominalFPS=\(String(format: "%.2f", masterInfo.frameRate)), exportedReaderFrames=\(readerFrames), ffprobeFrames=\(probeFrames.map(String.init) ?? "n/a")")
+    check(
+        readerFrames >= 580 && readerFrames <= 610,
+        "10 s VFR recording must export at 60 fps (~600 frames, got \(readerFrames))"
+    )
+    if let probeFrames {
+        check(
+            probeFrames >= 580 && probeFrames <= 610,
+            "ffprobe packet count for 10 s VFR export must be ~600 (got \(probeFrames))"
+        )
+    }
+
+    // Verify smooth zoom animation progresses across intermediate frames inside the 1.5s..4.5s static gap
+    let exportedAsset = AVURLAsset(url: exportResult.outputURL)
+    let generator = AVAssetImageGenerator(asset: exportedAsset)
+    generator.appliesPreferredTrackTransform = true
+    generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 60)
+    generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 60)
+
+    let beforeZoom = try await generator.image(at: CMTime(seconds: 1.70, preferredTimescale: 600)).image
+    let midZoom = try await generator.image(at: CMTime(seconds: 2.15, preferredTimescale: 600)).image
+    let settledZoom = try await generator.image(at: CMTime(seconds: 2.75, preferredTimescale: 600)).image
+    let crimsonBefore = crimsonPixelFraction(in: beforeZoom)
+    let crimsonMid = crimsonPixelFraction(in: midZoom)
+    let crimsonSettled = crimsonPixelFraction(in: settledZoom)
+    check(
+        crimsonMid > crimsonBefore + 0.005 && crimsonSettled > crimsonMid + 0.01,
+        "Zoom must animate smoothly across intermediate frames inside a static VFR gap (before=\(crimsonBefore), mid=\(crimsonMid), settled=\(crimsonSettled))"
+    )
+
+    // Verify exported file permissions are 0644
+    let attrs = try fm.attributesOfItem(atPath: exportResult.outputURL.path(percentEncoded: false))
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+    check((perms & 0o777) == 0o644, "Exported MP4 permissions must be 0644 (got \(String(perms, radix: 8)))")
+}
+
+private func testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility() async throws {
+    print("Running testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-polish-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 1. Master .mp4 permissions normalized from 0600 -> 0644 and Stop Recording hotkey enabled ONLY while recording
+    do {
+        var hotkeyTransitions: [Bool] = []
+        var recordedURL: URL?
+
+        let deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in makeStubTarget(mode: mode) },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { false },
+            recordingFrameRate: { .fps60 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { tempDir },
+            makeSession: { _, outputURL, _, _, _, _ in
+                recordedURL = outputURL
+                return StubRecordingSession(
+                    onStart: {
+                        // Simulate SCRecordingOutput creating the master .mp4 with 0600 permissions
+                        let payload = Data(repeating: 0xAB, count: 128)
+                        try payload.write(to: outputURL)
+                        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outputURL.path(percentEncoded: false))
+                    },
+                    onStop: {
+                        RecordingSessionStopResult(
+                            timing: .init(
+                                firstVideoFramePTS: 100.0,
+                                fallbackStartHostTime: 100.0,
+                                lastVideoFramePTS: 102.0,
+                                recordedDuration: 2.0
+                            )
+                        )
+                    }
+                )
+            },
+            startEventMonitor: { _, _, _ in .init(stop: {}, isKeyTimingEnabled: { false }) },
+            postNotification: { _, _ in },
+            setStopRecordingHotkeyEnabled: { enabled in
+                hotkeyTransitions.append(enabled)
+            }
+        )
+
+        let coordinator = RecordingCoordinator(dependencies: deps)
+        var handlerEvents: [Bool] = []
+        coordinator.setStopRecordingHotkeyHandler { handlerEvents.append($0) }
+        check(handlerEvents == [false], "Stop hotkey handler starts disabled while idle")
+
+        await coordinator.start(.screen)
+        check(coordinator.state.isRecording, "Coordinator entered .recording")
+        check(hotkeyTransitions == [true], "Stop hotkey enabled ONLY upon entering .recording (got \(hotkeyTransitions))")
+        check(handlerEvents == [false, true], "Stop hotkey handler notified enabled on .recording")
+
+        await coordinator.stop()
+        check(coordinator.state == .idle, "Coordinator returned to .idle after stop")
+        check(hotkeyTransitions == [true, false], "Stop hotkey disabled immediately on leaving .recording (got \(hotkeyTransitions))")
+        check(handlerEvents == [false, true, false], "Stop hotkey handler notified disabled on stop")
+
+        if let recordedURL {
+            let attrs = try fm.attributesOfItem(atPath: recordedURL.path(percentEncoded: false))
+            let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+            check((perms & 0o777) == 0o644, "Master .mp4 permissions must be normalized from 0600 to 0644 (got \(String(perms, radix: 8)))")
+        } else {
+            check(false, "Expected recordedURL to be captured")
+        }
+    }
+
+    // 2. Stale export temp cleanup deletes stale .macsnap-export-*.mp4 and .macsnap-gif-*.gif while protecting fresh/in-use/normal files
+    do {
+        let cleanupDir = tempDir.appending(path: "cleanup", directoryHint: .isDirectory)
+        try fm.createDirectory(at: cleanupDir, withIntermediateDirectories: true)
+
+        let now = Date.now
+        let staleDate = now.addingTimeInterval(-10 * 60)
+        let freshDate = now.addingTimeInterval(-30)
+
+        let staleMP4 = cleanupDir.appending(path: ".macsnap-export-stale.mp4")
+        let staleGIF = cleanupDir.appending(path: ".macsnap-gif-stale.gif")
+        let freshMP4 = cleanupDir.appending(path: ".macsnap-export-fresh.mp4")
+        let freshGIF = cleanupDir.appending(path: ".macsnap-gif-fresh.gif")
+        let activeMP4 = cleanupDir.appending(path: ".macsnap-export-active.mp4")
+        let normalMP4 = cleanupDir.appending(path: "MacSnap Recording 2026-12-06 at 09.00.00.mp4")
+        let editProject = cleanupDir.appending(path: "MacSnap Recording 2026-12-06 at 09.00.00.macsnap-edit.json")
+        let otherDotfile = cleanupDir.appending(path: ".unrelated-hidden.mp4")
+
+        for url in [staleMP4, staleGIF, freshMP4, freshGIF, activeMP4, normalMP4, editProject, otherDotfile] {
+            try Data("sample".utf8).write(to: url)
+        }
+        for url in [staleMP4, staleGIF, activeMP4, normalMP4, editProject, otherDotfile] {
+            try fm.setAttributes([.modificationDate: staleDate], ofItemAtPath: url.path(percentEncoded: false))
+        }
+        for url in [freshMP4, freshGIF] {
+            try fm.setAttributes([.modificationDate: freshDate], ofItemAtPath: url.path(percentEncoded: false))
+        }
+
+        RecordingExportTempCleanup.registerActiveTempFile(activeMP4)
+        defer { RecordingExportTempCleanup.unregisterActiveTempFile(activeMP4) }
+
+        let removed = RecordingExportTempCleanup.removeStaleFiles(in: cleanupDir, now: now)
+        let removedNames = Set(removed.map(\.lastPathComponent))
+        check(removedNames == [".macsnap-export-stale.mp4", ".macsnap-gif-stale.gif"], "Only stale export temp files removed (got \(removedNames))")
+        check(!fm.fileExists(atPath: staleMP4.path(percentEncoded: false)), "Stale .macsnap-export-*.mp4 deleted")
+        check(!fm.fileExists(atPath: staleGIF.path(percentEncoded: false)), "Stale .macsnap-gif-*.gif deleted")
+        check(fm.fileExists(atPath: freshMP4.path(percentEncoded: false)), "Fresh .macsnap-export-*.mp4 preserved")
+        check(fm.fileExists(atPath: freshGIF.path(percentEncoded: false)), "Fresh .macsnap-gif-*.gif preserved")
+        check(fm.fileExists(atPath: activeMP4.path(percentEncoded: false)), "Active in-use export temp file preserved")
+        check(fm.fileExists(atPath: normalMP4.path(percentEncoded: false)), "Normal recording .mp4 preserved")
+        check(fm.fileExists(atPath: editProject.path(percentEncoded: false)), "Edit project .macsnap-edit.json preserved")
+        check(fm.fileExists(atPath: otherDotfile.path(percentEncoded: false)), "Unrelated hidden file preserved")
+
+        // After unregistering active file, a second pass cleans it up too
+        RecordingExportTempCleanup.unregisterActiveTempFile(activeMP4)
+        let removedSecondPass = RecordingExportTempCleanup.removeStaleFiles(in: cleanupDir, now: now)
+        check(removedSecondPass.map(\.lastPathComponent) == [".macsnap-export-active.mp4"], "Unregistered stale temp file removed on subsequent cleanup")
+    }
+
+    // 3. MenuBarLabel accessibility labels for every RecordingState
+    check(MenuBarLabel.accessibilityLabel(for: .idle, formattedElapsedTime: "00:00") == "MacSnap", "Idle accessibility label")
+    check(MenuBarLabel.accessibilityLabel(for: .selecting(.area), formattedElapsedTime: "00:00") == "MacSnap", "Selecting accessibility label")
+    check(MenuBarLabel.accessibilityLabel(for: .countdown(remaining: 3, mode: .screen), formattedElapsedTime: "00:00") == "Recording starts in 3", "Countdown accessibility label")
+    check(MenuBarLabel.accessibilityLabel(for: .starting(.screen), formattedElapsedTime: "00:00") == "Starting recording", "Starting accessibility label")
+    check(MenuBarLabel.accessibilityLabel(for: .recording(startedAt: .now, mode: .screen), formattedElapsedTime: "00:05") == "Recording, 00:05", "Recording accessibility label matches 'Recording, 00:05'")
+    check(MenuBarLabel.accessibilityLabel(for: .stopping, formattedElapsedTime: "00:05") == "Saving recording", "Stopping accessibility label")
+}
+
 private func renderOffscreenView<V: View>(
     _ view: V,
     size: CGSize,
@@ -3636,6 +4206,8 @@ struct RecordingCoreTestRunner {
             try await testGIFC5DurationCapDelayAccumulationAndB3B4()
             try testWaveformNonContiguousBlockBuffer()
             try await testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: editorScreenshotDir)
+            try await testVFRStaticScreen60FPSExportAndPreview()
+            try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
             }

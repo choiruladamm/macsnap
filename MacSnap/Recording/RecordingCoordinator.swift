@@ -47,6 +47,7 @@ final class RecordingCoordinator {
         var autoExportOnStop: () -> Bool = { false }
         var presentPostStop: (_ masterVideoURL: URL, _ eventLog: RecordingEventLog, _ autoStartExport: Bool) -> Void = { _, _, _ in }
         var cancelPostStopExports: () -> Void = {}
+        var setStopRecordingHotkeyEnabled: (Bool) -> Void = { _ in }
 
         static var live: Dependencies {
             Dependencies(
@@ -102,12 +103,19 @@ final class RecordingCoordinator {
         }
     }
 
-    private(set) var state: RecordingState = .idle
+    private(set) var state: RecordingState = .idle {
+        didSet {
+            if oldValue.isRecording != state.isRecording {
+                updateStopRecordingHotkey()
+            }
+        }
+    }
     private(set) var elapsedSeconds = 0
     /// URL of the `.mp4` currently being recorded or finalized, excluded from Library scans until complete.
     private(set) var activeRecordingURL: URL?
 
     @ObservationIgnored private let dependencies: Dependencies
+    @ObservationIgnored private var stopRecordingHotkeyHandler: ((Bool) -> Void)?
     @ObservationIgnored private var areaOverlay: RecordingAreaOverlayController?
     @ObservationIgnored private var windowPicker: RecordingWindowPickerController?
     @ObservationIgnored private var countdownController: RecordingCountdownController?
@@ -125,6 +133,17 @@ final class RecordingCoordinator {
 
     init(dependencies: Dependencies = .live) {
         self.dependencies = dependencies
+    }
+
+    func setStopRecordingHotkeyHandler(_ handler: @escaping (Bool) -> Void) {
+        stopRecordingHotkeyHandler = handler
+        handler(state.isRecording)
+    }
+
+    private func updateStopRecordingHotkey() {
+        let enabled = state.isRecording
+        dependencies.setStopRecordingHotkeyEnabled(enabled)
+        stopRecordingHotkeyHandler?(enabled)
     }
 
     private struct ActiveRecordingContext {
@@ -588,6 +607,8 @@ final class RecordingCoordinator {
         let videoSize = (try? context.videoURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let videoExists = FileManager.default.fileExists(atPath: context.videoURL.path(percentEncoded: false)) && videoSize > 0
         if videoExists {
+            RecordingFileNaming.applyStandardFilePermissions(to: context.videoURL)
+
             if let fallback = sessionTiming.fallbackStartHostTime {
                 context.eventWriter.setFallbackStart(hostTime: fallback)
             }

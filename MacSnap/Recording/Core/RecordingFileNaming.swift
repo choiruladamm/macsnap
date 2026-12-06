@@ -13,6 +13,18 @@ nonisolated enum RecordingFileNaming {
     static let eventsSidecarSuffix = ".events.json"
     static let editProjectSidecarSuffix = ".macsnap-edit.json"
     static let zoomedExportSuffix = " (zoomed)"
+    static let mp4ExportTempPrefix = ".macsnap-export-"
+    static let gifExportTempPrefix = ".macsnap-gif-"
+    static let standardCapturePermissions = 0o644
+
+    /// Normalizes a saved recording or export file to `0644` (`rw-r--r--`), matching screenshots
+    /// and sidecar files (overriding `SCRecordingOutput`'s default `0600`).
+    static func applyStandardFilePermissions(to url: URL) {
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: standardCapturePermissions],
+            ofItemAtPath: url.path(percentEncoded: false)
+        )
+    }
 
     /// Returns a collision-free `<name>.gif` URL next to `masterVideoURL`.
     ///

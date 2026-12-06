@@ -15,6 +15,32 @@ nonisolated struct RecordingRenderPlan: Sendable {
     let cursorStyle: RecordingCursorStyle
     let frameStyle: RecordingFrameStyle
 
+    /// Resolves the output frame rate for a render plan.
+    ///
+    /// Priority:
+    /// 1. Explicit `overrideFrameRate` (used by GIF export to target 10-20 fps).
+    /// 2. Event log `video.targetFrameRate` (e.g. 60 fps) — preferred over `trackFrameRate` because
+    ///    ScreenCaptureKit produces variable-frame-rate masters whose `nominalFrameRate` drops low
+    ///    on mostly static screens.
+    /// 3. Track `nominalFrameRate` when no event log is present.
+    /// 4. Fallback `60.0` fps.
+    static func resolveFrameRate(
+        overrideFrameRate: Double? = nil,
+        eventLog: RecordingEventLog?,
+        trackFrameRate: Double
+    ) -> Double {
+        if let overrideFrameRate, overrideFrameRate.isFinite, overrideFrameRate > 1.0 {
+            return overrideFrameRate
+        }
+        if let targetFrameRate = eventLog?.video.targetFrameRate, targetFrameRate > 1 {
+            return Double(targetFrameRate)
+        }
+        if trackFrameRate.isFinite, trackFrameRate > 1.0 {
+            return trackFrameRate
+        }
+        return 60.0
+    }
+
     /// Builds a render plan from an F8a event log and export configuration.
     ///
     /// Pass explicit `overrideSegments` (for F8c manual timeline edits) to bypass `ZoomPlanner`.
@@ -22,13 +48,18 @@ nonisolated struct RecordingRenderPlan: Sendable {
         eventLog: RecordingEventLog?,
         overrideSegments: [ZoomSegment]? = nil,
         overrideOutputSize: CGSize? = nil,
+        overrideFrameRate: Double? = nil,
         sourceSize: CGSize,
         duration: Double,
         frameRate: Double,
         config: RecordingExportConfig
     ) -> RecordingRenderPlan {
         let safeDuration = max(duration, eventLog?.video.duration ?? 0.0)
-        let safeFrameRate = frameRate > 1.0 ? frameRate : Double(eventLog?.video.targetFrameRate ?? 60)
+        let safeFrameRate = resolveFrameRate(
+            overrideFrameRate: overrideFrameRate,
+            eventLog: eventLog,
+            trackFrameRate: frameRate
+        )
         let outputSize = overrideOutputSize ?? config.resolvedOutputSize(for: sourceSize)
 
         let plannedSegments: [ZoomSegment]

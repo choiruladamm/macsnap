@@ -73,6 +73,8 @@ final class ScreenRecordingSession: RecordingSession {
         let streamConfig = SCStreamConfiguration()
         streamConfig.width = target.videoWidth
         streamConfig.height = target.videoHeight
+        streamConfig.scalesToFit = true
+        streamConfig.preservesAspectRatio = true
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate.rawValue))
         streamConfig.showsCursor = false
         streamConfig.capturesAudio = captureSystemAudio
@@ -111,12 +113,107 @@ final class ScreenRecordingSession: RecordingSession {
 
     func start() async throws {
         try Task.checkCancellation()
-        try await stream.startCapture()
         do {
-            try await bridge.waitForStart(timeout: startTimeout)
+            try await Self.startWithTimeout(timeout: startTimeout, bridge: bridge) { [stream] in
+                try await stream.startCapture()
+            }
         } catch {
             _ = await stop()
             throw error
+        }
+    }
+
+    /// Runs `beginCapture` (e.g. `SCStream.startCapture()`) and waits for the recording output to start,
+    /// enforcing a single shared `timeout` across both phases even if `beginCapture` hangs without
+    /// honoring Swift task cancellation.
+    static func startWithTimeout(
+        timeout: Duration,
+        bridge: ScreenRecordingSessionBridge,
+        beginCapture: @escaping () async throws -> Void
+    ) async throws {
+        try Task.checkCancellation()
+
+        struct StartWaitState {
+            var continuation: CheckedContinuation<Void, Error>?
+            var resolved = false
+            var workerTask: Task<Void, Never>?
+            var timeoutTask: Task<Void, Never>?
+        }
+
+        let waitState = Mutex<StartWaitState>(StartWaitState())
+
+        let resolve: @Sendable (Result<Void, Error>) -> Void = { result in
+            let pending: (
+                continuation: CheckedContinuation<Void, Error>?,
+                workerTask: Task<Void, Never>?,
+                timeoutTask: Task<Void, Never>?
+            ) = waitState.withLock { state in
+                guard !state.resolved else { return (nil, nil, nil) }
+                state.resolved = true
+                let continuation = state.continuation
+                let workerTask = state.workerTask
+                let timeoutTask = state.timeoutTask
+                state.continuation = nil
+                state.workerTask = nil
+                state.timeoutTask = nil
+                return (continuation, workerTask, timeoutTask)
+            }
+            pending.workerTask?.cancel()
+            pending.timeoutTask?.cancel()
+            pending.continuation?.resume(with: result)
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let shouldStart: Bool = waitState.withLock { state in
+                    if state.resolved {
+                        return false
+                    }
+                    state.continuation = continuation
+                    return true
+                }
+                guard shouldStart else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
+                let timeoutTask = Task { @concurrent in
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    bridge.markStartTimedOut()
+                    resolve(.failure(ScreenRecordingSessionError.startTimedOut))
+                }
+
+                let workerTask = Task {
+                    do {
+                        try await beginCapture()
+                        try Task.checkCancellation()
+                        try await bridge.waitForStart(timeout: timeout)
+                        resolve(.success(()))
+                    } catch {
+                        resolve(.failure(error))
+                    }
+                }
+
+                let cancelImmediately: Bool = waitState.withLock { state in
+                    if state.resolved {
+                        return true
+                    }
+                    state.timeoutTask = timeoutTask
+                    state.workerTask = workerTask
+                    return false
+                }
+                if cancelImmediately {
+                    timeoutTask.cancel()
+                    workerTask.cancel()
+                }
+            }
+        } onCancel: {
+            bridge.cancelStartIfPending()
+            resolve(.failure(CancellationError()))
         }
     }
 
@@ -292,6 +389,19 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
         }
     }
 
+    func markStartTimedOut() {
+        let continuation: CheckedContinuation<Void, Error>? = state.withLock { state in
+            state.isStopping = true
+            if state.terminalError == nil {
+                state.terminalError = ScreenRecordingSessionError.startTimedOut
+            }
+            let pending = state.startContinuation
+            state.startContinuation = nil
+            return pending
+        }
+        continuation?.resume(throwing: ScreenRecordingSessionError.startTimedOut)
+    }
+
     private func failStartIfPending(with error: Error) {
         let continuation: CheckedContinuation<Void, Error>? = state.withLock { state in
             guard let pending = state.startContinuation else { return nil }
@@ -305,7 +415,7 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
         continuation?.resume(throwing: error)
     }
 
-    private func cancelStartIfPending() {
+    func cancelStartIfPending() {
         let continuation: CheckedContinuation<Void, Error>? = state.withLock { state in
             state.startCancelled = true
             state.isStopping = true
