@@ -29,7 +29,7 @@ struct MenuContent: View {
                 .disabled(recordingStore.isPauseTransitioning)
             }
             if recordingStore.areControlsHidden {
-                Button("Show Recording Controls", systemImage: "rectangle.on.rectangle", action: recordingStore.showControls)
+                Button("Show Recording HUD", systemImage: "rectangle.on.rectangle", action: recordingStore.showControls)
                     .globalKeyboardShortcut(.toggleRecordingControls)
             }
             Divider()

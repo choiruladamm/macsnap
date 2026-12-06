@@ -31,10 +31,7 @@ struct RecordingToolbarMicControl: View {
 
     private var unavailableControl: some View {
         Menu {
-            Text("Microphone access off")
-            Text("Enable MacSnap in System Settings → Privacy & Security → Microphone.")
-            Divider()
-            Button("Open Microphone Settings…", action: onOpenSettings)
+            RecordingToolbarMicUnavailableMenuContent(onOpenSettings: onOpenSettings)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "mic.slash")
@@ -72,6 +69,7 @@ struct RecordingToolbarMicControl: View {
                     Image(systemName: isEnabled ? "mic.fill" : "mic.slash")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                        .frame(width: 16, height: 17)
 
                     if isActive, availability == .available {
                         RecordingMicLevelBarsView(level: level)
@@ -84,36 +82,12 @@ struct RecordingToolbarMicControl: View {
             .accessibilityValue(isEnabled ? "On" : "Off")
 
             Menu {
-                Button {
-                    onSelectDevice(nil)
-                } label: {
-                    if selectedDeviceID == nil {
-                        Label("System Default", systemImage: "checkmark")
-                    } else {
-                        Text("System Default")
-                    }
-                }
-
-                if !devices.isEmpty {
-                    Divider()
-                    ForEach(devices) { device in
-                        Button {
-                            onSelectDevice(device.id)
-                        } label: {
-                            let title = device.isDefault ? "\(device.name) (Default)" : device.name
-                            if selectedDeviceID == device.id {
-                                Label(title, systemImage: "checkmark")
-                            } else {
-                                Text(title)
-                            }
-                        }
-                    }
-                }
-
-                if availability == .notDetermined {
-                    Divider()
-                    Text("Access is requested when recording starts.")
-                }
+                RecordingToolbarMicMenuContent(
+                    availability: availability,
+                    selectedDeviceID: selectedDeviceID,
+                    devices: devices,
+                    onSelectDevice: onSelectDevice
+                )
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))

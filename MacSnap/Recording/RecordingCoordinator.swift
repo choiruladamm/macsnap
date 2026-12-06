@@ -47,7 +47,7 @@ final class RecordingCoordinator {
         var presentPostStop: (_ masterVideoURL: URL, _ eventLog: RecordingEventLog, _ autoStartExport: Bool) -> Void = { _, _, _ in }
         var cancelPostStopExports: () -> Void = {}
         var setStopRecordingHotkeyEnabled: (Bool) -> Void = { _ in }
-        /// Settings → Recording → "Show recording controls".
+        /// Settings → Recording → "Show recording HUD".
         var showsRecordingControls: () -> Bool = { false }
         var showControls: (RecordingSourceTarget) -> Void = { _ in }
         var hideControls: () -> Void = {}
