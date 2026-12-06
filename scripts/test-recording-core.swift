@@ -9338,6 +9338,56 @@ private func testIssue49ReviewExtras() async throws {
         coordinator.handleMicrophoneLevelSample(0.0, at: 55.0)
         check(!coordinator.areControlsHidden && showHUDCount == 6, "#49 review: dismissed warning kinds reset between takes")
         await coordinator.stop()
+
+        // Regression (a): silence warning surfaces while HUD is visible -> user speaks for 1 s (clears) ->
+        // user hides HUD -> 5 s of silence returns -> HUD must STAY hidden, while an unseen kind still re-shows it.
+        showHUDCount = 0
+        hideHUDCount = 0
+        await coordinator.start(.screen)
+        check(showHUDCount == 1 && !coordinator.areControlsHidden, "#49 review (a): HUD starts visible")
+        coordinator.handleMicrophoneLevelSample(0.0, at: 100.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 105.0)
+        check(coordinator.showsMicrophoneWarning && !coordinator.areControlsHidden, "#49 review (a): silence warning shown while HUD visible")
+        coordinator.handleMicrophoneLevelSample(0.4, at: 106.0)
+        coordinator.handleMicrophoneLevelSample(0.4, at: 107.0)
+        check(!coordinator.showsMicrophoneWarning, "#49 review (a): 1 s of speech clears silence warning")
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden && hideHUDCount == 1, "#49 review (a): user hides HUD after warning cleared")
+        coordinator.handleMicrophoneLevelSample(0.0, at: 108.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 113.0)
+        check(coordinator.showsMicrophoneWarning, "#49 review (a): silence warning activates again after 5 s")
+        check(coordinator.areControlsHidden && showHUDCount == 1, "#49 review (a): previously seen silence warning does not re-show hidden HUD")
+        coordinator.handleMicrophoneDeviceListChanged(disconnectedDeviceID: "mic-1")
+        check(!coordinator.areControlsHidden && showHUDCount == 2, "#49 review (a): unseen warning kind (disconnect) still re-shows hidden HUD")
+        await coordinator.discard()
+
+        // Regression (b): silence warning surfaces while HUD is visible -> pause resets detector ->
+        // user hides HUD during pause -> resume -> 5 s of silence -> HUD must STAY hidden; restart resets seen kinds.
+        showHUDCount = 0
+        hideHUDCount = 0
+        await coordinator.start(.screen)
+        check(showHUDCount == 1 && !coordinator.areControlsHidden, "#49 review (b): HUD starts visible")
+        coordinator.handleMicrophoneLevelSample(0.0, at: 200.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 205.0)
+        check(coordinator.showsMicrophoneWarning, "#49 review (b): silence warning shown while HUD visible")
+        await coordinator.pause()
+        check(!coordinator.showsMicrophoneWarning, "#49 review (b): pause clears active silence detector")
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden && hideHUDCount == 1, "#49 review (b): user hides HUD during pause")
+        await coordinator.resume()
+        coordinator.handleMicrophoneLevelSample(0.0, at: 210.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 215.0)
+        check(coordinator.showsMicrophoneWarning, "#49 review (b): silence warning activates again 5 s after resume")
+        check(coordinator.areControlsHidden && showHUDCount == 1, "#49 review (b): previously seen silence warning does not re-show HUD after pause/resume")
+
+        // Restart resets seenWarningKindsForTake so silence can surface on the restarted take.
+        await coordinator.restart()
+        check(showHUDCount == 2 && !coordinator.areControlsHidden, "#49 review (b): restart shows HUD on new take")
+        coordinator.hideControls()
+        coordinator.handleMicrophoneLevelSample(0.0, at: 220.0)
+        coordinator.handleMicrophoneLevelSample(0.0, at: 225.0)
+        check(!coordinator.areControlsHidden && showHUDCount == 3, "#49 review (b): restart resets seen warning kinds")
+        await coordinator.stop()
     }
 }
 
@@ -9825,28 +9875,62 @@ private func testShortcutOverlayIssue51(screenshotDir: URL?) async throws {
         check(pillPixelsHidden == 0, "#51: showKeyboardShortcuts == false hides pill completely")
         check(maxChannelDiff == 0, "#51: shortcut pill in output space is byte-identical at 1.0x and 2.2x auto-zoom (maxDiff=\(maxChannelDiff))")
 
-        // Verify WCAG AAA (>= 7:1) contrast of white text over the frosted pill composited onto pure white.
+        // Verify WCAG AAA (>= 7:1) contrast of rendered white glyphs over the frosted pill composited onto pure white.
         let pureWhiteSource = CIImage(color: CIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
             .cropped(to: CGRect(origin: .zero, size: sourceSize))
         let pillOverWhite = renderer.renderFrame(sourceImage: pureWhiteSource, at: 1.6, plan: unzoomedPlan)
         let whiteBytes = renderBytes(pillOverWhite)
-        // Find the darkest non-glyph pill fill pixel inside the bottom-center pill region and compute WCAG contrast vs white text.
         func sRGBToLinear(_ byte: UInt8) -> Double {
             let v = Double(byte) / 255.0
             return v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
         }
+        func relativeLuminance(at byteOffset: Int) -> Double {
+            0.2126 * sRGBToLinear(whiteBytes[byteOffset])
+                + 0.7152 * sRGBToLinear(whiteBytes[byteOffset + 1])
+                + 0.0722 * sRGBToLinear(whiteBytes[byteOffset + 2])
+        }
+        let sampleW = Int(sampleRect.width)
+        let sampleH = Int(sampleRect.height)
+        var minPillX = sampleW
+        var maxPillX = -1
+        var minPillY = sampleH
+        var maxPillY = -1
+        for y in 0..<sampleH {
+            for x in 0..<sampleW {
+                let off = (y * sampleW + x) * 4
+                if whiteBytes[off] < 120 {
+                    minPillX = min(minPillX, x)
+                    maxPillX = max(maxPillX, x)
+                    minPillY = min(minPillY, y)
+                    maxPillY = max(maxPillY, y)
+                }
+            }
+        }
         var pillFillLuminances: [Double] = []
-        for idx in stride(from: 0, to: whiteBytes.count, by: 4) where whiteBytes[idx] < 120 {
-            let l = 0.2126 * sRGBToLinear(whiteBytes[idx])
-                + 0.7152 * sRGBToLinear(whiteBytes[idx + 1])
-                + 0.0722 * sRGBToLinear(whiteBytes[idx + 2])
-            pillFillLuminances.append(l)
+        var glyphLuminances: [Double] = []
+        let inset = 6
+        if maxPillX - minPillX > inset * 2, maxPillY - minPillY > inset * 2 {
+            for y in (minPillY + inset)...(maxPillY - inset) {
+                for x in (minPillX + inset)...(maxPillX - inset) {
+                    let off = (y * sampleW + x) * 4
+                    let lum = relativeLuminance(at: off)
+                    if whiteBytes[off] < 120 {
+                        pillFillLuminances.append(lum)
+                    } else if whiteBytes[off] > 180 {
+                        glyphLuminances.append(lum)
+                    }
+                }
+            }
         }
         pillFillLuminances.sort()
+        glyphLuminances.sort()
         let medianFillL = pillFillLuminances.isEmpty ? 1.0 : pillFillLuminances[pillFillLuminances.count / 2]
-        let textL = 0.956 // ~0.98 white glyph luminance
-        let contrastRatio = (textL + 0.05) / (medianFillL + 0.05)
-        check(pillFillLuminances.count > 1000 && contrastRatio >= 7.0, "#51: frosted pill achieves >= 7:1 contrast over pure white (ratio=\(contrastRatio), samples=\(pillFillLuminances.count))")
+        let measuredTextL = glyphLuminances.isEmpty ? 0.0 : glyphLuminances[(glyphLuminances.count * 95) / 100]
+        let contrastRatio = (measuredTextL + 0.05) / (medianFillL + 0.05)
+        check(
+            pillFillLuminances.count > 500 && glyphLuminances.count > 20 && measuredTextL > 0.85 && contrastRatio >= 7.0,
+            "#51: frosted pill achieves >= 7:1 contrast over pure white using measured glyph luminance (ratio=\(contrastRatio), textL=\(measuredTextL), fillL=\(medianFillL), fillSamples=\(pillFillLuminances.count), glyphSamples=\(glyphLuminances.count))"
+        )
 
         // Editor model toggle + Undo/Redo + persistence.
         let tempURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue51-editor-\(UUID().uuidString).mp4")
@@ -9978,7 +10062,7 @@ private func saveShortcutOverlayScreenshots(to dir: URL) throws {
                                     .foregroundStyle(.primary)
                                 Text(isDark
                                      ? "Composes output-space keycap pills after auto-zoom and frame styling."
-                                     : "Privacy-first: modifier combos and special keys only — plain typing is never stored.")
+                                     : "Shows ⌘/⌃ shortcuts and navigation keys — plain typing, Option characters, and bare Delete are never recorded.")
                                     .font(.system(size: 16))
                                     .foregroundStyle(.secondary)
                                 ForEach(0..<5, id: \.self) { idx in

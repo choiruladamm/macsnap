@@ -185,6 +185,7 @@ final class RecordingCoordinator {
             if state.isIdle {
                 currentTarget = nil
                 diskSpaceStatus = .sufficient
+                seenWarningKindsForTake = []
                 dismissedWarningKindsForTake = []
                 lastObservedWarningKinds = []
             }
@@ -218,6 +219,7 @@ final class RecordingCoordinator {
     @ObservationIgnored private var micDeviceObserverTask: Task<Void, Never>?
     @ObservationIgnored private var stopMicLevelMonitoring: (() -> Void)?
     @ObservationIgnored private var micWarningState = RecordingMicWarningState()
+    @ObservationIgnored private var seenWarningKindsForTake: RecordingHUDWarningKinds = []
     @ObservationIgnored private var dismissedWarningKindsForTake: RecordingHUDWarningKinds = []
     @ObservationIgnored private var lastObservedWarningKinds: RecordingHUDWarningKinds = []
     @ObservationIgnored private var lastMuteCheckTimestamp = -Double.infinity
@@ -513,7 +515,7 @@ final class RecordingCoordinator {
     /// Hides the floating controls for the rest of this take; recording continues.
     func hideControls() {
         guard currentTarget != nil, state.isStarting || state.isCapturing else { return }
-        dismissedWarningKindsForTake.formUnion(activeWarningKinds)
+        dismissedWarningKindsForTake.formUnion(seenWarningKindsForTake.union(activeWarningKinds))
         areControlsHidden = true
         dismissControlsIfPresented()
     }
@@ -684,6 +686,7 @@ final class RecordingCoordinator {
         activeAttemptID = nextAttemptID
         pendingUnexpectedFailure = nil
         areControlsHidden = false
+        seenWarningKindsForTake = []
         dismissedWarningKindsForTake = []
         lastObservedWarningKinds = []
         return nextAttemptID
@@ -797,7 +800,9 @@ final class RecordingCoordinator {
             return
         }
         diskSpaceStatus = initialDiskSpace
-        lastObservedWarningKinds = activeWarningKinds
+        let initialWarnings = activeWarningKinds
+        lastObservedWarningKinds = initialWarnings
+        seenWarningKindsForTake.formUnion(initialWarnings)
         presentControlsIfNeeded()
         presentAreaBorderIfNeeded()
 
@@ -980,6 +985,7 @@ final class RecordingCoordinator {
         elapsedBase = .zero
         stopDiskSpaceMonitor()
         stopMicrophoneMonitoring()
+        seenWarningKindsForTake = []
         dismissedWarningKindsForTake = []
         lastObservedWarningKinds = []
         context.eventMonitor.stop()
@@ -1269,6 +1275,7 @@ final class RecordingCoordinator {
         let currentKinds = activeWarningKinds
         let newlyTriggered = currentKinds.subtracting(lastObservedWarningKinds)
         lastObservedWarningKinds = currentKinds
+        seenWarningKindsForTake.formUnion(currentKinds)
 
         guard areControlsHidden, state.isStarting || state.isCapturing else { return }
         let undismissedNew = newlyTriggered.subtracting(dismissedWarningKindsForTake)
