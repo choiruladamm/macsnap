@@ -38,6 +38,12 @@ nonisolated enum RecordingTimelineEditor {
             segment.endTime = end
             segment.zoomLevel = clampedZoomLevel(segment.zoomLevel)
             segment.focus = segment.focus.clampedUnit
+            segment.focusKeyframes = sanitizedKeyframes(
+                segment.focusKeyframes,
+                startTime: start,
+                endTime: end,
+                maxZoom: segment.zoomLevel
+            )
             result.append(segment)
         }
 
@@ -64,8 +70,25 @@ nonisolated enum RecordingTimelineEditor {
         let maxStart = max(lowerBound, upperEnd - length)
         let clampedStart = min(max(newStartTime.isFinite ? newStartTime : lowerBound, lowerBound), maxStart)
 
+        let delta = clampedStart - segment.startTime
+        let clampedEnd = min(upperEnd, clampedStart + length)
         segments[index].startTime = clampedStart
-        segments[index].endTime = min(upperEnd, clampedStart + length)
+        segments[index].endTime = clampedEnd
+        if !segments[index].focusKeyframes.isEmpty {
+            let shifted = segments[index].focusKeyframes.map { kf in
+                ZoomFocusKeyframe(
+                    time: kf.time + delta,
+                    focus: kf.focus,
+                    zoomLevel: kf.zoomLevel
+                )
+            }
+            segments[index].focusKeyframes = sanitizedKeyframes(
+                shifted,
+                startTime: clampedStart,
+                endTime: clampedEnd,
+                maxZoom: segments[index].zoomLevel
+            )
+        }
         updated.segments = segments
         return updated
     }
@@ -88,6 +111,14 @@ nonisolated enum RecordingTimelineEditor {
         let clampedStart = min(max(newStartTime.isFinite ? newStartTime : lowerBound, lowerBound), maxStart)
 
         segments[index].startTime = clampedStart
+        if !segments[index].focusKeyframes.isEmpty {
+            segments[index].focusKeyframes = sanitizedKeyframes(
+                segments[index].focusKeyframes,
+                startTime: clampedStart,
+                endTime: segments[index].endTime,
+                maxZoom: segments[index].zoomLevel
+            )
+        }
         updated.segments = segments
         return updated
     }
@@ -110,6 +141,14 @@ nonisolated enum RecordingTimelineEditor {
         let clampedEnd = min(max(newEndTime.isFinite ? newEndTime : upperBound, minEnd), upperBound)
 
         segments[index].endTime = clampedEnd
+        if !segments[index].focusKeyframes.isEmpty {
+            segments[index].focusKeyframes = sanitizedKeyframes(
+                segments[index].focusKeyframes,
+                startTime: segments[index].startTime,
+                endTime: clampedEnd,
+                maxZoom: segments[index].zoomLevel
+            )
+        }
         updated.segments = segments
         return updated
     }
@@ -203,7 +242,16 @@ nonisolated enum RecordingTimelineEditor {
         guard let index = updated.segments.firstIndex(where: { $0.id == id }) else {
             return project
         }
-        updated.segments[index].zoomLevel = clampedZoomLevel(zoomLevel)
+        let clamped = clampedZoomLevel(zoomLevel)
+        updated.segments[index].zoomLevel = clamped
+        if !updated.segments[index].focusKeyframes.isEmpty {
+            updated.segments[index].focusKeyframes = sanitizedKeyframes(
+                updated.segments[index].focusKeyframes,
+                startTime: updated.segments[index].startTime,
+                endTime: updated.segments[index].endTime,
+                maxZoom: clamped
+            )
+        }
         return updated
     }
 
@@ -217,8 +265,34 @@ nonisolated enum RecordingTimelineEditor {
             return project
         }
         updated.segments[index].focus = focus.clampedUnit
+        updated.segments[index].focusKeyframes = []
         updated.segments[index].source = .manual
         return updated
+    }
+
+    private static func sanitizedKeyframes(
+        _ keyframes: [ZoomFocusKeyframe],
+        startTime: Double,
+        endTime: Double,
+        maxZoom: Double
+    ) -> [ZoomFocusKeyframe] {
+        guard !keyframes.isEmpty else { return [] }
+        return keyframes
+            .filter { $0.time.isFinite && $0.focus.x.isFinite && $0.focus.y.isFinite }
+            .sorted { $0.time < $1.time }
+            .map { kf in
+                let clampedTime = min(max(kf.time, startTime), endTime)
+                let clampedZoom: Double? = if let overrideZoom = kf.zoomLevel, overrideZoom.isFinite {
+                    min(clampedZoomLevel(overrideZoom), maxZoom)
+                } else {
+                    nil
+                }
+                return ZoomFocusKeyframe(
+                    time: clampedTime,
+                    focus: kf.focus.clampedUnit,
+                    zoomLevel: clampedZoom
+                )
+            }
     }
 
     static func setTrimStart(

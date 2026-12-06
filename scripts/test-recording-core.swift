@@ -1546,26 +1546,39 @@ private func testZoomPlanner() throws {
         checkApprox(seg.endTime, 2.8 + config.idleZoomOutSeconds, tolerance: 1e-4, "Cluster endTime extends to second click + idle")
     }
 
-    // 3. Distant clicks stay separate and non-overlapping
-    let distantLog = makeTestLog(
+    // 3. Distant clicks: far-and-soon pans within 1 session (0 pumps); far-and-later splits into 2 non-overlapping segments
+    let distantSoonLog = makeTestLog(
         duration: 10.0,
         events: [
             .mouseDown(t: 1.0, x: 150, y: 150, button: .left, clickCount: 1, inside: true),
             .mouseDown(t: 2.6, x: 1750, y: 950, button: .left, clickCount: 1, inside: true),
         ]
     )
-    let distantSegments = ZoomPlanner.plan(log: distantLog, config: config)
-    check(distantSegments.count == 2, "Distant clicks should produce 2 segments, got \(distantSegments.count)")
-    if distantSegments.count == 2 {
-        check(distantSegments[0].endTime <= distantSegments[1].startTime + 1e-9, "Segments must be non-overlapping")
+    let distantSoonSegments = ZoomPlanner.plan(log: distantSoonLog, config: config)
+    check(distantSoonSegments.count == 1, "Far-and-soon clicks (1.6s apart) should pan in 1 session without pumping, got \(distantSoonSegments.count)")
+    if let seg = distantSoonSegments.first {
+        check(seg.focusKeyframes.count >= 2, "Far-and-soon session should contain focus keyframes to pan across points")
+    }
+
+    let distantLaterLog = makeTestLog(
+        duration: 14.0,
+        events: [
+            .mouseDown(t: 1.0, x: 150, y: 150, button: .left, clickCount: 1, inside: true),
+            .mouseDown(t: 9.0, x: 1750, y: 950, button: .left, clickCount: 1, inside: true),
+        ]
+    )
+    let distantLaterSegments = ZoomPlanner.plan(log: distantLaterLog, config: config)
+    check(distantLaterSegments.count == 2, "Far-and-later clicks (8s apart) should produce 2 segments, got \(distantLaterSegments.count)")
+    if distantLaterSegments.count == 2 {
+        check(distantLaterSegments[0].endTime <= distantLaterSegments[1].startTime + 1e-9, "Segments must be non-overlapping")
     }
 
     // 4. Edge clamping: top-left & bottom-right corner clicks stay strictly clamped to valid viewport centers
     let cornerLog = makeTestLog(
-        duration: 12.0,
+        duration: 14.0,
         events: [
             .mouseDown(t: 1.0, x: 8, y: 10, button: .left, clickCount: 1, inside: true),
-            .mouseDown(t: 6.0, x: 1912, y: 1072, button: .left, clickCount: 1, inside: true),
+            .mouseDown(t: 8.5, x: 1912, y: 1072, button: .left, clickCount: 1, inside: true),
         ]
     )
     let cornerSegments = ZoomPlanner.plan(log: cornerLog, config: config)
@@ -1717,6 +1730,520 @@ private func testCameraSpringAndDeadZone() {
     _ = deadZoneCamera.cameraRect(at: 0.1)
     let rB = deadZoneCamera.cameraRect(at: 2.345)
     check(rA == rB, "Random-access camera evaluation must be order-independent")
+
+    // 4. Adjacent segments pan smoothly without zooming out
+    let adjA = ZoomSegment(
+        startTime: 1.0,
+        endTime: 3.0,
+        zoomLevel: 1.8,
+        focus: ZoomFocusPoint(x: 0.30, y: 0.35),
+        source: .click
+    )
+    let adjB = ZoomSegment(
+        startTime: 3.0,
+        endTime: 5.0,
+        zoomLevel: 1.8,
+        focus: ZoomFocusPoint(x: 0.70, y: 0.65),
+        source: .click
+    )
+    let adjCamera = ZoomCameraTimeline(
+        duration: 6.5,
+        videoSize: CGSize(width: 1920, height: 1080),
+        segments: [adjA, adjB],
+        cursorSamples: []
+    )
+    var minZoomAcrossSeam = Double.infinity
+    for step in 0...120 {
+        let t = 2.0 + Double(step) / 60.0 // [2.0, 4.0] spanning the seam at 3.0
+        minZoomAcrossSeam = min(minZoomAcrossSeam, adjCamera.cameraRect(at: t).zoomLevel)
+    }
+    check(minZoomAcrossSeam > 1.72, "Adjacent segments must pan without zooming out (min zoom across seam=\(minZoomAcrossSeam))")
+    check(adjCamera.cameraRect(at: 2.5).center.x < 0.36, "Adjacent segment A settled near left focus")
+    check(adjCamera.cameraRect(at: 4.2).center.x > 0.64, "Adjacent segment B panned smoothly to right focus")
+}
+
+// MARK: - Smart Zoom 2.0 Evaluation & Invariants
+
+private struct PlannerEvalScenario {
+    let id: String
+    let name: String
+    let log: RecordingEventLog
+    let activeWindows: [(start: Double, end: Double)]
+}
+
+private struct PlannerEvalMetrics {
+    let segmentCount: Int
+    let zoomIns: Int
+    let pumps: Int
+    let activeTimeZoomedPercent: Double
+    let longestIdleWhileZoomedSeconds: Double
+}
+
+private func buildSmoothCursorPath(
+    duration: Double,
+    keyframes: [(t: Double, x: Double, y: Double)],
+    jitterAmplitudePx: Double = 0.0
+) -> [RecordingEventLog.CursorSample] {
+    let steps = Int((duration * 60.0).rounded())
+    var samples: [RecordingEventLog.CursorSample] = []
+    samples.reserveCapacity(steps + 1)
+    var kfIdx = 0
+    for step in 0...steps {
+        let t = min(Double(step) / 60.0, duration)
+        while kfIdx + 1 < keyframes.count && keyframes[kfIdx + 1].t <= t {
+            kfIdx += 1
+        }
+        let x: Double
+        let y: Double
+        if kfIdx + 1 < keyframes.count {
+            let a = keyframes[kfIdx]
+            let b = keyframes[kfIdx + 1]
+            let span = b.t - a.t
+            let u = span > 1e-6 ? min(max((t - a.t) / span, 0.0), 1.0) : 0.0
+            let eased = u * u * (3.0 - 2.0 * u)
+            x = a.x + (b.x - a.x) * eased
+            y = a.y + (b.y - a.y) * eased
+        } else {
+            x = keyframes[kfIdx].x
+            y = keyframes[kfIdx].y
+        }
+        let jx = jitterAmplitudePx > 0 ? sin(Double(step) * 0.7) * jitterAmplitudePx : 0.0
+        let jy = jitterAmplitudePx > 0 ? cos(Double(step) * 0.5) * jitterAmplitudePx : 0.0
+        samples.append(.init(t: t, x: x + jx, y: y + jy, inside: true))
+    }
+    return samples
+}
+
+private func evaluatePlannerScenario(
+    _ scenario: PlannerEvalScenario,
+    config: ZoomPlannerConfig = .default
+) -> (segments: [ZoomSegment], camera: ZoomCameraTimeline, metrics: PlannerEvalMetrics) {
+    let segments = ZoomPlanner.plan(log: scenario.log, config: config)
+    let duration = scenario.log.video.duration
+    let size = CGSize(width: scenario.log.video.width, height: scenario.log.video.height)
+    let camera = ZoomCameraTimeline(
+        duration: duration,
+        videoSize: size,
+        segments: segments,
+        cursorSamples: scenario.log.cursorSamples
+    )
+
+    var spans: [(start: Double, end: Double)] = []
+    for seg in segments {
+        if var last = spans.last, seg.startTime - last.end <= 0.02 {
+            last.end = max(last.end, seg.endTime)
+            spans[spans.count - 1] = last
+        } else {
+            spans.append((seg.startTime, seg.endTime))
+        }
+    }
+
+    let zoomIns = spans.count
+    var pumps = 0
+    if spans.count > 1 {
+        for i in 1..<spans.count where (spans[i].start - spans[i - 1].end) < 3.0 {
+            pumps += 1
+        }
+    }
+
+    let rate = 60.0
+    let dt = 1.0 / rate
+    let steps = Int(ceil(duration * rate))
+
+    var activeTicks = 0
+    var activeZoomedTicks = 0
+    var currentIdleZoomStreak = 0
+    var maxIdleZoomStreak = 0
+
+    for step in 0...steps {
+        let t = min(Double(step) * dt, duration)
+        let zoomed = camera.cameraRect(at: t).zoomLevel >= 1.15
+        let active = scenario.activeWindows.contains { t >= $0.start && t <= $0.end }
+        if active {
+            activeTicks += 1
+            if zoomed { activeZoomedTicks += 1 }
+            currentIdleZoomStreak = 0
+        } else if zoomed {
+            currentIdleZoomStreak += 1
+            maxIdleZoomStreak = max(maxIdleZoomStreak, currentIdleZoomStreak)
+        } else {
+            currentIdleZoomStreak = 0
+        }
+    }
+
+    let activePct = activeTicks > 0 ? (Double(activeZoomedTicks) / Double(activeTicks)) * 100.0 : 0.0
+    let longestIdle = Double(maxIdleZoomStreak) * dt
+    let metrics = PlannerEvalMetrics(
+        segmentCount: segments.count,
+        zoomIns: zoomIns,
+        pumps: pumps,
+        activeTimeZoomedPercent: activePct,
+        longestIdleWhileZoomedSeconds: longestIdle
+    )
+    return (segments, camera, metrics)
+}
+
+private func verifyPlannerAndCameraInvariants(
+    label: String,
+    log: RecordingEventLog,
+    config: ZoomPlannerConfig = .default
+) {
+    let segments = ZoomPlanner.plan(log: log, config: config)
+    let segmentsAgain = ZoomPlanner.plan(log: log, config: config)
+    check(segments == segmentsAgain, "\(label): planner must be deterministic with stable IDs")
+
+    let duration = max(0.0, log.video.duration)
+    let lowerZoom = min(max(1.0, config.minAdaptiveZoomLevel), config.zoomLevel)
+    for (idx, seg) in segments.enumerated() {
+        check(seg.startTime.isFinite && seg.endTime.isFinite && seg.zoomLevel.isFinite,
+              "\(label): segment \(idx) must have finite values")
+        check(seg.focus.x.isFinite && seg.focus.y.isFinite, "\(label): segment \(idx) focus must be finite")
+        check(seg.startTime >= -1e-9 && seg.endTime <= duration + 1e-9,
+              "\(label): segment \(idx) must lie within [0, duration]")
+        check((seg.endTime - seg.startTime) >= config.minSegmentDurationSeconds - 1e-9,
+              "\(label): segment \(idx) must meet minimum duration")
+        check(seg.zoomLevel >= lowerZoom - 1e-9 && seg.zoomLevel <= config.zoomLevel + 1e-9,
+              "\(label): segment \(idx) zoom \(seg.zoomLevel) within [\(lowerZoom), \(config.zoomLevel)]")
+        if idx > 0 {
+            check(segments[idx - 1].endTime <= seg.startTime + 1e-9,
+                  "\(label): segments must be sorted and non-overlapping")
+        }
+        var prevKfTime = seg.startTime - 1e-9
+        for kf in seg.focusKeyframes {
+            check(kf.time.isFinite && kf.focus.x.isFinite && kf.focus.y.isFinite,
+                  "\(label): keyframe must be finite")
+            check(kf.time >= prevKfTime - 1e-9 && kf.time <= seg.endTime + 1e-9,
+                  "\(label): keyframes must be ordered inside segment bounds")
+            prevKfTime = kf.time
+        }
+    }
+
+    let camera = ZoomCameraTimeline(
+        duration: duration,
+        videoSize: CGSize(width: log.video.width, height: log.video.height),
+        segments: segments,
+        cursorSamples: log.cursorSamples
+    )
+    let checkSteps = max(1, Int(ceil(duration * 30.0)))
+    for step in 0...checkSteps {
+        let t = min(Double(step) / 30.0, duration)
+        let rect = camera.cameraRect(at: t)
+        check(rect.x.isFinite && rect.y.isFinite && rect.width.isFinite && rect.height.isFinite,
+              "\(label): camera rect must be finite at t=\(t)")
+        check(rect.x >= -1e-9 && rect.y >= -1e-9 && rect.x + rect.width <= 1.0 + 1e-9 && rect.y + rect.height <= 1.0 + 1e-9,
+              "\(label): camera rect must stay inside [0, 1] at t=\(t)")
+    }
+}
+
+private func testSmartZoom2EvaluationAndInvariants() {
+    print("Running testSmartZoom2EvaluationAndInvariants...")
+
+    // Scenario (a): hover nav items one by one, ~0.8 s each (items ~64 px apart vertically)
+    let navYsA: [Double] = [244, 308, 372, 436, 500, 564, 628, 692]
+    var kfsA: [(t: Double, x: Double, y: Double)] = [(0.0, 1470, 956), (0.4, 1470, 956)]
+    var activeA: [(Double, Double)] = []
+    var tA = 0.90
+    for (idx, ny) in navYsA.enumerated() {
+        kfsA.append((tA, 2540, ny))
+        kfsA.append((tA + 0.80, 2540, ny))
+        activeA.append((tA, tA + 0.80))
+        if idx + 1 < navYsA.count { tA += 1.00 }
+    }
+    kfsA.append((14.0, 2540, navYsA.last!))
+    let scenA = PlannerEvalScenario(
+        id: "(a)",
+        name: "Hover nav items (~0.8 s each)",
+        log: makeTestLog(
+            width: 2940,
+            height: 1912,
+            duration: 14.0,
+            fps: 60,
+            cursorSamples: buildSmoothCursorPath(duration: 14.0, keyframes: kfsA, jitterAmplitudePx: 1.5),
+            events: []
+        ),
+        activeWindows: activeA
+    )
+
+    // Scenario (b): click pairs 2-3 s apart on the same spot
+    let scenB = PlannerEvalScenario(
+        id: "(b)",
+        name: "Click pairs 2-3 s apart",
+        log: makeTestLog(
+            width: 1920,
+            height: 1080,
+            duration: 20.0,
+            fps: 60,
+            cursorSamples: buildSmoothCursorPath(
+                duration: 20.0,
+                keyframes: [
+                    (0.0, 960, 540),
+                    (1.4, 960, 540),
+                    (1.95, 1280, 420),
+                    (11.4, 1280, 420),
+                    (11.95, 560, 680),
+                    (20.0, 560, 680),
+                ],
+                jitterAmplitudePx: 1.0
+            ),
+            events: [
+                .mouseDown(t: 2.00, x: 1280, y: 420, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 2.10, x: 1280, y: 420, button: .left, inside: true),
+                .mouseDown(t: 4.45, x: 1280, y: 420, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 4.55, x: 1280, y: 420, button: .left, inside: true),
+                .mouseDown(t: 12.00, x: 560, y: 680, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 12.10, x: 560, y: 680, button: .left, inside: true),
+                .mouseDown(t: 14.80, x: 560, y: 680, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 14.90, x: 560, y: 680, button: .left, inside: true),
+            ]
+        ),
+        activeWindows: [(2.00, 2.50), (4.45, 4.95), (12.00, 12.50), (14.80, 15.30)]
+    )
+
+    // Scenario (c): 29 s mixed live session (2940x1912 @2x)
+    let navYsC: [Double] = [244, 308, 372, 436, 474, 410, 346, 282]
+    var kfsC: [(t: Double, x: Double, y: Double)] = [(0.0, 1470, 956), (0.35, 1470, 956)]
+    var activeC: [(Double, Double)] = []
+    var tC = 0.75
+    for ny in navYsC {
+        kfsC.append((tC, 2540, ny))
+        kfsC.append((tC + 0.80, 2540, ny))
+        activeC.append((tC, tC + 0.80))
+        tC += 1.00
+    }
+    kfsC.append(contentsOf: [
+        (t: 9.55, x: 2532.0, y: 602.0),
+        (t: 17.85, x: 2532.0, y: 602.0),
+        (t: 18.40, x: 1400.0, y: 440.0),
+        (t: 22.65, x: 1400.0, y: 440.0),
+        (t: 23.22, x: 2528.0, y: 806.0),
+        (t: 29.0, x: 2528.0, y: 806.0),
+    ])
+    activeC.append(contentsOf: [
+        (9.64, 10.14),
+        (12.07, 12.57),
+        (18.46, 18.96),
+        (23.27, 23.77),
+        (25.71, 26.21),
+    ])
+    let scenC = PlannerEvalScenario(
+        id: "(c)",
+        name: "29 s mixed live session",
+        log: makeTestLog(
+            width: 2940,
+            height: 1912,
+            duration: 29.0,
+            fps: 60,
+            cursorSamples: buildSmoothCursorPath(duration: 29.0, keyframes: kfsC, jitterAmplitudePx: 1.5),
+            events: [
+                .mouseDown(t: 9.64, x: 2532, y: 602, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 9.74, x: 2532, y: 602, button: .left, inside: true),
+                .mouseDown(t: 12.07, x: 2532, y: 602, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 12.17, x: 2532, y: 602, button: .left, inside: true),
+                .mouseDown(t: 18.46, x: 1400, y: 440, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 18.56, x: 1400, y: 440, button: .left, inside: true),
+                .mouseDown(t: 23.27, x: 2528, y: 806, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 23.37, x: 2528, y: 806, button: .left, inside: true),
+                .mouseDown(t: 25.71, x: 2528, y: 806, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 25.81, x: 2528, y: 806, button: .left, inside: true),
+            ]
+        ),
+        activeWindows: activeC
+    )
+
+    // Scenario (d): single click
+    let scenD = PlannerEvalScenario(
+        id: "(d)",
+        name: "Single click",
+        log: makeTestLog(
+            width: 1920,
+            height: 1080,
+            duration: 10.0,
+            fps: 60,
+            cursorSamples: buildSmoothCursorPath(
+                duration: 10.0,
+                keyframes: [(0.0, 400, 400), (1.9, 400, 400), (2.45, 960, 540), (10.0, 960, 540)]
+            ),
+            events: [
+                .mouseDown(t: 2.50, x: 960, y: 540, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 2.60, x: 960, y: 540, button: .left, inside: true),
+            ]
+        ),
+        activeWindows: [(2.50, 3.00)]
+    )
+
+    // Scenario (e): two far-apart clicks 8 s apart
+    let scenE = PlannerEvalScenario(
+        id: "(e)",
+        name: "Two far-apart clicks (8 s apart)",
+        log: makeTestLog(
+            width: 1920,
+            height: 1080,
+            duration: 16.0,
+            fps: 60,
+            cursorSamples: buildSmoothCursorPath(
+                duration: 16.0,
+                keyframes: [
+                    (0.0, 960, 540),
+                    (1.4, 960, 540),
+                    (1.95, 240, 180),
+                    (9.35, 240, 180),
+                    (9.95, 1680, 900),
+                    (16.0, 1680, 900),
+                ]
+            ),
+            events: [
+                .mouseDown(t: 2.00, x: 240, y: 180, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 2.10, x: 240, y: 180, button: .left, inside: true),
+                .mouseDown(t: 10.00, x: 1680, y: 900, button: .left, clickCount: 1, inside: true),
+                .mouseUp(t: 10.10, x: 1680, y: 900, button: .left, inside: true),
+            ]
+        ),
+        activeWindows: [(2.00, 2.50), (10.00, 10.50)]
+    )
+
+    let evalA = evaluatePlannerScenario(scenA)
+    let evalB = evaluatePlannerScenario(scenB)
+    let evalC = evaluatePlannerScenario(scenC)
+    let evalD = evaluatePlannerScenario(scenD)
+    let evalE = evaluatePlannerScenario(scenE)
+
+    for (scen, res) in [(scenA, evalA), (scenB, evalB), (scenC, evalC), (scenD, evalD), (scenE, evalE)] {
+        let m = res.metrics
+        print("  Eval \(scen.id) \(scen.name): zoomIns=\(m.zoomIns), pumps=\(m.pumps), activeZoomed=\(String(format: "%.1f%%", m.activeTimeZoomedPercent)), longestIdle=\(String(format: "%.2fs", m.longestIdleWhileZoomedSeconds))")
+        verifyPlannerAndCameraInvariants(label: "Eval \(scen.id)", log: scen.log)
+    }
+
+    // Acceptance assertions for (a)-(e)
+    check(evalA.metrics.zoomIns == 1 && evalA.metrics.pumps == 0, "Scenario (a) hovers merge into 1 smooth session with 0 pumps")
+    check(evalA.metrics.activeTimeZoomedPercent >= 90.0, "Scenario (a) spends >= 90% of active hover time zoomed")
+    check(evalA.camera.cameraRect(at: 8.6).center.y > evalA.camera.cameraRect(at: 2.0).center.y + 0.05,
+          "Scenario (a) camera pans downward following hovered nav items")
+    checkApprox(evalA.camera.cameraRect(at: 13.5).zoomLevel, 1.0, tolerance: 0.02,
+                "Scenario (a) zooms back out to full frame after idle")
+
+    check(evalB.metrics.zoomIns == 2 && evalB.metrics.pumps == 0, "Scenario (b) click pairs produce 2 sessions and 0 pumps")
+    check(evalB.camera.cameraRect(at: 9.5).zoomLevel < 1.05, "Scenario (b) zooms out during 7.5 s gap between pairs")
+
+    check(evalC.metrics.pumps == 0, "Scenario (c) live mixed session has 0 pumps")
+    check(evalC.metrics.zoomIns == 2, "Scenario (c) collapses 5 clicks + hovers into 2 smooth sessions (got \(evalC.metrics.zoomIns))")
+    check(evalC.metrics.activeTimeZoomedPercent >= 90.0, "Scenario (c) zooms across hover + click active time")
+    check(evalC.camera.cameraRect(at: 4.0).zoomLevel > 1.5, "Scenario (c) is zoomed in during 0-9 s nav hover")
+    check(evalC.camera.cameraRect(at: 16.8).zoomLevel < 1.05, "Scenario (c) zooms out cleanly during 6.4 s gap (12.07 -> 18.46)")
+    if evalC.segments.count == 2 {
+        check(evalC.segments[1].zoomLevel < ZoomPlannerConfig.default.zoomLevel,
+              "Scenario (c) spread-out session 2 adapts zoom below user max (\(evalC.segments[1].zoomLevel))")
+    }
+
+    check(evalD.metrics.zoomIns == 1 && evalD.metrics.pumps == 0, "Scenario (d) single click zooms in and out once")
+    check(evalD.camera.cameraRect(at: 3.5).zoomLevel > 1.7, "Scenario (d) settles near 1.8x")
+    check(evalD.camera.cameraRect(at: 7.5).zoomLevel < 1.05, "Scenario (d) zooms back out after idle")
+
+    check(evalE.metrics.zoomIns == 2 && evalE.metrics.pumps == 0, "Scenario (e) far clicks 8 s apart produce 2 zoom-ins and 0 pumps")
+    check(evalE.camera.cameraRect(at: 6.8).zoomLevel < 1.05, "Scenario (e) zooms all the way out between the two clicks")
+
+    // Dwell edge cases: initial rest, slow idle drift, and repeated jitter on same spot must NOT trigger zoom
+    let initialRestLog = makeTestLog(
+        width: 1920,
+        height: 1080,
+        duration: 6.0,
+        fps: 60,
+        cursorSamples: buildSmoothCursorPath(duration: 6.0, keyframes: [(0.0, 960, 540), (6.0, 960, 540)], jitterAmplitudePx: 2.0),
+        events: []
+    )
+    check(ZoomPlanner.plan(log: initialRestLog).isEmpty, "Cursor resting at initial position must not trigger dwell zoom")
+
+    // Slow idle drift (~0.012 norm/s) across 4 s -> never exceeds approach speed
+    let slowDriftLog = makeTestLog(
+        width: 1920,
+        height: 1080,
+        duration: 8.0,
+        fps: 60,
+        cursorSamples: buildSmoothCursorPath(duration: 8.0, keyframes: [(0.0, 500, 500), (4.0, 580, 520), (8.0, 580, 520)]),
+        events: []
+    )
+    check(ZoomPlanner.plan(log: slowDriftLog).isEmpty, "Slow idle cursor drift must not trigger dwell zoom")
+
+    // Drag trigger tracks mouseDown -> travel -> mouseUp
+    let dragLog = makeTestLog(
+        width: 1920,
+        height: 1080,
+        duration: 8.0,
+        fps: 60,
+        cursorSamples: buildSmoothCursorPath(
+            duration: 8.0,
+            keyframes: [(0.0, 300, 300), (1.0, 300, 300), (2.4, 1300, 700), (8.0, 1300, 700)]
+        ),
+        events: [
+            .mouseDown(t: 1.0, x: 300, y: 300, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 2.4, x: 1300, y: 700, button: .left, inside: true),
+        ]
+    )
+    let dragSegs = ZoomPlanner.plan(log: dragLog)
+    check(dragSegs.count == 1 && dragSegs[0].source == .drag, "Drag gesture emits a .drag zoom segment")
+    if let dragSeg = dragSegs.first {
+        check(dragSeg.focusKeyframes.count >= 2, "Drag segment records pan keyframes along drag path")
+        checkApprox(dragSeg.endTime, 2.4 + ZoomPlannerConfig.default.idleZoomOutSeconds, tolerance: 0.05,
+                    "Drag segment holds until mouseUp + idleZoomOutSeconds")
+    }
+    verifyPlannerAndCameraInvariants(label: "Drag", log: dragLog)
+
+    // Scroll burst triggers zoom; single tiny accidental tick does not
+    let tinyScrollLog = makeTestLog(
+        duration: 6.0,
+        events: [.scroll(t: 2.0, x: 960, y: 540, deltaX: 0, deltaY: 2.0, isPrecise: true, inside: true)]
+    )
+    check(ZoomPlanner.plan(log: tinyScrollLog).isEmpty, "Tiny accidental scroll tick must not trigger zoom")
+
+    let scrollBurstLog = makeTestLog(
+        duration: 8.0,
+        events: [
+            .scroll(t: 2.0, x: 960, y: 540, deltaX: 0, deltaY: -8.0, isPrecise: true, inside: true),
+            .scroll(t: 2.1, x: 960, y: 540, deltaX: 0, deltaY: -10.0, isPrecise: true, inside: true),
+            .scroll(t: 2.2, x: 960, y: 540, deltaX: 0, deltaY: -9.0, isPrecise: true, inside: true),
+        ]
+    )
+    let scrollSegs = ZoomPlanner.plan(log: scrollBurstLog)
+    check(scrollSegs.count == 1 && scrollSegs[0].source == .scroll, "Intentional scroll burst emits a .scroll zoom segment")
+
+    // Big jump far-and-soon inserts ease-out pan waypoint without dropping to 1.0x
+    let bigJumpLog = makeTestLog(
+        duration: 10.0,
+        events: [
+            .mouseDown(t: 1.0, x: 200, y: 200, button: .left, clickCount: 1, inside: true),
+            .mouseDown(t: 2.8, x: 1700, y: 880, button: .left, clickCount: 1, inside: true),
+        ]
+    )
+    let bigJumpSegs = ZoomPlanner.plan(log: bigJumpLog, config: .forSensitivity(.medium, zoomLevel: 2.2))
+    check(bigJumpSegs.count == 1, "Big jump far-and-soon stays in 1 panning session")
+    if let seg = bigJumpSegs.first {
+        check(seg.focusKeyframes.count >= 2, "Big jump session records focus keyframes")
+        check(seg.zoomLevel < 2.2, "Spread-out opposite-corner session adapts zoom below 2.2x")
+    }
+    verifyPlannerAndCameraInvariants(label: "BigJump", log: bigJumpLog, config: .forSensitivity(.medium, zoomLevel: 2.2))
+
+    // Sensitivity scaling (.low, .medium, .high) all satisfy invariants and 0 pumps on Scenario (c)
+    for sens in ZoomSensitivity.allCases {
+        let cfg = ZoomPlannerConfig.forSensitivity(sens, zoomLevel: 1.8)
+        let res = evaluatePlannerScenario(scenC, config: cfg)
+        check(res.metrics.pumps == 0, "Scenario (c) at \(sens.rawValue) sensitivity must have 0 pumps (got \(res.metrics.pumps))")
+        verifyPlannerAndCameraInvariants(label: "ScenC-\(sens.rawValue)", log: scenC.log, config: cfg)
+    }
+
+    // NaN / Infinity safety
+    let badInputLog = makeTestLog(
+        duration: 8.0,
+        cursorSamples: [
+            .init(t: .nan, x: 100, y: 100, inside: true),
+            .init(t: 1.0, x: .infinity, y: 200, inside: true),
+            .init(t: 2.0, x: 960, y: 540, inside: true),
+        ],
+        events: [
+            .mouseDown(t: .nan, x: 100, y: 100, button: .left, clickCount: 1, inside: true),
+            .mouseDown(t: 2.0, x: .nan, y: 540, button: .left, clickCount: 1, inside: true),
+            .mouseDown(t: 2.5, x: 960, y: 540, button: .left, clickCount: 1, inside: true),
+        ]
+    )
+    verifyPlannerAndCameraInvariants(label: "NonFiniteInputs", log: badInputLog)
 }
 
 private func testCursorTimeline() {
@@ -1804,7 +2331,7 @@ private func testEndToEndAutoZoomExport(screenshotDir: URL?) async throws {
     let width = 1280
     let height = 720
     let fps = 30
-    let duration = 6.0
+    let duration = 10.0
     let frameCount = Int(duration) * fps
 
     let masterURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 01.30.00.mp4")
@@ -1821,7 +2348,7 @@ private func testEndToEndAutoZoomExport(screenshotDir: URL?) async throws {
     // Click #1 at t=1.2s right on the top-left crimson target card (center ~0.19, 0.21)
     let click1X = Double(width) * 0.19
     let click1Y = Double(height) * 0.21
-    // Click #2 at t=4.6s right on the bottom-right indigo target card (center ~0.81, 0.75)
+    // Click #2 at t=8.0s right on the bottom-right indigo target card (center ~0.81, 0.75)
     let click2X = Double(width) * 0.81
     let click2Y = Double(height) * 0.75
 
@@ -1837,11 +2364,11 @@ private func testEndToEndAutoZoomExport(screenshotDir: URL?) async throws {
             let u = (t - 0.6) / 0.6
             x = Double(width) * 0.5 + (click1X - Double(width) * 0.5) * u
             y = Double(height) * 0.5 + (click1Y - Double(height) * 0.5) * u
-        } else if t < 4.0 {
+        } else if t < 7.4 {
             x = click1X
             y = click1Y
-        } else if t < 4.6 {
-            let u = (t - 4.0) / 0.6
+        } else if t < 8.0 {
+            let u = (t - 7.4) / 0.6
             x = click1X + (click2X - click1X) * u
             y = click1Y + (click2Y - click1Y) * u
         } else {
@@ -1854,8 +2381,8 @@ private func testEndToEndAutoZoomExport(screenshotDir: URL?) async throws {
     let events: [RecordingEventLog.InputEvent] = [
         .mouseDown(t: 1.2, x: click1X, y: click1Y, button: .left, clickCount: 1, inside: true),
         .mouseUp(t: 1.32, x: click1X, y: click1Y, button: .left, inside: true),
-        .mouseDown(t: 4.6, x: click2X, y: click2Y, button: .left, clickCount: 1, inside: true),
-        .mouseUp(t: 4.72, x: click2X, y: click2Y, button: .left, inside: true),
+        .mouseDown(t: 8.0, x: click2X, y: click2Y, button: .left, clickCount: 1, inside: true),
+        .mouseUp(t: 8.12, x: click2X, y: click2Y, button: .left, inside: true),
     ]
 
     let log = makeTestLog(
@@ -1915,7 +2442,7 @@ private func testEndToEndAutoZoomExport(screenshotDir: URL?) async throws {
     let idleFrame = try await generator.image(at: CMTime(seconds: 0.25, preferredTimescale: 600)).image
     let rippleZoomFrame = try await generator.image(at: CMTime(seconds: 1.32, preferredTimescale: 600)).image
     let settledZoomFrame = try await generator.image(at: CMTime(seconds: 2.10, preferredTimescale: 600)).image
-    let zoomedOutFrame = try await generator.image(at: CMTime(seconds: 3.90, preferredTimescale: 600)).image
+    let zoomedOutFrame = try await generator.image(at: CMTime(seconds: 5.50, preferredTimescale: 600)).image
 
     let idleCrimson = crimsonPixelFraction(in: idleFrame)
     let zoomedCrimson = crimsonPixelFraction(in: settledZoomFrame)
@@ -2757,6 +3284,133 @@ private func testEditProjectFileAndVersionMigration() throws {
     check(migrated.autoZoomEnabled == true, "Migrated project defaults autoZoomEnabled to true")
     check(migrated.cursorStyle == .default, "Migrated project fills default cursorStyle")
     check(migrated.gifConfig == .default, "Migrated project fills default gifConfig")
+
+    // Pre-Smart-Zoom-2.0 v1 project payload (explicit schemaVersion=1, no focusKeyframes field on segments)
+    let v1PreKeyframesJSON = """
+    {
+      "autoZoomEnabled": true,
+      "cursorStyle": {
+        "hideWhenIdle": true,
+        "idleHideDelaySeconds": 3.0,
+        "showClickHighlight": true,
+        "size": "large",
+        "smoothingEnabled": true
+      },
+      "exportCodec": "h264",
+      "exportResolution": "source",
+      "frameStyle": {
+        "background": { "solid": { "_0": { "alpha": 1, "blue": 0.14, "green": 0.11, "red": 0.1 } } },
+        "cornerRadius": 18,
+        "isEnabled": false,
+        "paddingFraction": 0.06,
+        "shadowOpacity": 0.35,
+        "shadowRadius": 24
+      },
+      "gifConfig": { "frameRate": 12, "loopCount": 0, "maxWidth": 800 },
+      "schemaVersion": 1,
+      "segments": [
+        {
+          "endTime": 4.2,
+          "focus": { "x": 0.28, "y": 0.35 },
+          "id": "11111111-2222-4333-8444-555555555555",
+          "source": "click",
+          "startTime": 1.1,
+          "zoomLevel": 1.8
+        },
+        {
+          "endTime": 9.0,
+          "focus": { "x": 0.72, "y": 0.65 },
+          "id": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+          "source": "typing",
+          "startTime": 6.4,
+          "zoomLevel": 1.8
+        }
+      ],
+      "trimRange": { "endTime": 12.0, "startTime": 0.0 },
+      "updatedAt": "2026-12-01T12:00:00Z"
+    }
+    """
+    let loadedV1 = try RecordingEditProject.decodeJSON(Data(v1PreKeyframesJSON.utf8))
+    check(loadedV1.schemaVersion == 1, "Pre-Smart-Zoom-2.0 v1 project loads with schemaVersion 1")
+    check(loadedV1.segments.count == 2, "Pre-Smart-Zoom-2.0 v1 project preserves both segments")
+    if loadedV1.segments.count == 2 {
+        check(loadedV1.segments[0].focusKeyframes.isEmpty, "v1 segment without focusKeyframes defaults to empty keyframes")
+        check(loadedV1.segments[1].source == .typing, "v1 typing segment source preserved")
+        let v1Camera = ZoomCameraTimeline(
+            duration: 12.0,
+            videoSize: CGSize(width: 1920, height: 1080),
+            segments: loadedV1.segments,
+            cursorSamples: []
+        )
+        check(v1Camera.cameraRect(at: 2.5).zoomLevel > 1.7, "v1 project renders zoomed camera rect cleanly")
+    }
+
+    // Keyframed segment round-trip and editor manipulation (move, resize, focus lock, zoom clamp)
+    let keyframedSeg = ZoomSegment(
+        id: UUID(),
+        startTime: 2.0,
+        endTime: 8.0,
+        zoomLevel: 1.8,
+        focus: ZoomFocusPoint(x: 0.3, y: 0.3),
+        focusKeyframes: [
+            ZoomFocusKeyframe(time: 2.0, focus: ZoomFocusPoint(x: 0.3, y: 0.3)),
+            ZoomFocusKeyframe(time: 4.5, focus: ZoomFocusPoint(x: 0.5, y: 0.5), zoomLevel: 1.5),
+            ZoomFocusKeyframe(time: 6.0, focus: ZoomFocusPoint(x: 0.7, y: 0.7)),
+        ],
+        source: .dwell
+    )
+    let kfProject = RecordingEditProject(
+        updatedAt: Date(timeIntervalSince1970: 1_796_500_123),
+        segments: [keyframedSeg],
+        trimRange: .full(duration: 15.0)
+    )
+    let kfDecoded = try RecordingEditProject.decodeJSON(try kfProject.encodeJSON())
+    check(kfDecoded == kfProject, "Keyframed ZoomSegment round-trips losslessly through RecordingEditProject JSON")
+
+    let movedProject = RecordingTimelineEditor.moveSegment(
+        id: keyframedSeg.id,
+        toStartTime: 4.0,
+        in: kfProject,
+        totalDuration: 15.0
+    )
+    if let moved = movedProject.segments.first {
+        checkApprox(moved.startTime, 4.0, "Moved keyframed segment starts at 4.0")
+        check(moved.focusKeyframes.count == 3, "Moving keyframed segment keeps all keyframes")
+        checkApprox(moved.focusKeyframes[1].time, 6.5, "Moving keyframed segment shifts keyframe timestamps by delta")
+    }
+
+    let resizedProject = RecordingTimelineEditor.resizeSegmentEnd(
+        id: keyframedSeg.id,
+        to: 5.0,
+        in: kfProject,
+        totalDuration: 15.0
+    )
+    if let resized = resizedProject.segments.first {
+        check(resized.focusKeyframes.allSatisfy { $0.time >= resized.startTime && $0.time <= resized.endTime },
+              "Resizing keyframed segment keeps keyframes clamped within segment bounds")
+    }
+
+    let loweredZoomProject = RecordingTimelineEditor.updateSegmentZoomLevel(
+        id: keyframedSeg.id,
+        zoomLevel: 1.3,
+        in: kfProject
+    )
+    if let lowered = loweredZoomProject.segments.first {
+        checkApprox(lowered.zoomLevel, 1.3, "Zoom level slider updates keyframed segment zoom")
+        check((lowered.focusKeyframes[1].zoomLevel ?? 1.3) <= 1.3 + 1e-9,
+              "Lowering segment zoom clamps keyframe zoom overrides")
+    }
+
+    let manualFocusProject = RecordingTimelineEditor.updateSegmentFocus(
+        id: keyframedSeg.id,
+        focus: ZoomFocusPoint(x: 0.42, y: 0.58),
+        in: kfProject
+    )
+    if let manualSeg = manualFocusProject.segments.first {
+        check(manualSeg.source == .manual, "Setting focus manually switches keyframed segment to .manual")
+        check(manualSeg.focusKeyframes.isEmpty, "Setting focus manually clears auto focusKeyframes so focus stays locked")
+        checkApprox(manualSeg.focus.x, 0.42, "Manual focus X preserved")
+    }
 
     // Future unsupported version throws explicit error
     let futureJSON = """
@@ -4478,6 +5132,7 @@ struct RecordingCoreTestRunner {
             testFileNaming()
             try testZoomPlanner()
             testCameraSpringAndDeadZone()
+            testSmartZoom2EvaluationAndInvariants()
             testCursorTimeline()
             await testSessionBridgeA3AndA4()
             try await testCoordinatorA1A2A4StateMachine()

@@ -3,10 +3,15 @@ import Foundation
 /// A single auto-generated or user-edited zoom span on the video timeline.
 ///
 /// Designed as a stable, `Codable` model shared by F8b auto-zoom planning and F8c timeline editing.
+/// Multi-point sessions store timed `focusKeyframes` inside one segment; legacy v1 project files
+/// without `focusKeyframes` decode cleanly with an empty array.
 nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
     nonisolated enum Source: String, Codable, Equatable, Sendable {
         case click
         case typing
+        case dwell
+        case scroll
+        case drag
         case manual
     }
 
@@ -15,7 +20,18 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
     var endTime: Double
     var zoomLevel: Double
     var focus: ZoomFocusPoint
+    var focusKeyframes: [ZoomFocusKeyframe]
     var source: Source
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case startTime
+        case endTime
+        case zoomLevel
+        case focus
+        case focusKeyframes
+        case source
+    }
 
     init(
         id: UUID = UUID(),
@@ -23,17 +39,83 @@ nonisolated struct ZoomSegment: Codable, Equatable, Identifiable, Sendable {
         endTime: Double,
         zoomLevel: Double,
         focus: ZoomFocusPoint,
+        focusKeyframes: [ZoomFocusKeyframe] = [],
         source: Source = .click
     ) {
+        let safeStart = startTime.isFinite ? startTime : 0.0
+        let safeEnd = endTime.isFinite ? max(safeStart, endTime) : safeStart
+        let safeZoom = zoomLevel.isFinite ? max(1.0, zoomLevel) : 1.0
         self.id = id
-        self.startTime = startTime
-        self.endTime = max(startTime, endTime)
-        self.zoomLevel = max(1.0, zoomLevel)
+        self.startTime = safeStart
+        self.endTime = safeEnd
+        self.zoomLevel = safeZoom
         self.focus = focus
+        self.focusKeyframes = focusKeyframes
         self.source = source
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let startTime = try container.decode(Double.self, forKey: .startTime)
+        let endTime = try container.decode(Double.self, forKey: .endTime)
+        let zoomLevel = try container.decode(Double.self, forKey: .zoomLevel)
+        let focus = try container.decode(ZoomFocusPoint.self, forKey: .focus)
+        let focusKeyframes = try container.decodeIfPresent([ZoomFocusKeyframe].self, forKey: .focusKeyframes) ?? []
+        let source = try container.decode(Source.self, forKey: .source)
+        self.init(
+            id: id,
+            startTime: startTime,
+            endTime: endTime,
+            zoomLevel: zoomLevel,
+            focus: focus,
+            focusKeyframes: focusKeyframes,
+            source: source
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(startTime, forKey: .startTime)
+        try container.encode(endTime, forKey: .endTime)
+        try container.encode(zoomLevel, forKey: .zoomLevel)
+        try container.encode(focus, forKey: .focus)
+        if !focusKeyframes.isEmpty {
+            try container.encode(focusKeyframes, forKey: .focusKeyframes)
+        }
+        try container.encode(source, forKey: .source)
     }
 
     func contains(time: Double) -> Bool {
         time >= startTime && time <= endTime
+    }
+
+    /// Returns the active keyframe index at `time`, or `nil` when `focusKeyframes` is empty.
+    func activeKeyframeIndex(at time: Double) -> Int? {
+        guard !focusKeyframes.isEmpty else { return nil }
+        var active = 0
+        for index in 1..<focusKeyframes.count where focusKeyframes[index].time <= time {
+            active = index
+        }
+        return active
+    }
+
+    /// Returns the planned focal target at `time`, falling back to `focus` for single-point segments.
+    func focus(at time: Double) -> ZoomFocusPoint {
+        guard let index = activeKeyframeIndex(at: time) else {
+            return focus
+        }
+        return focusKeyframes[index].focus
+    }
+
+    /// Returns the planned zoom level at `time`, respecting any keyframe-level ease-out override.
+    func targetZoomLevel(at time: Double) -> Double {
+        guard let index = activeKeyframeIndex(at: time),
+              let overrideZoom = focusKeyframes[index].zoomLevel,
+              overrideZoom.isFinite else {
+            return zoomLevel
+        }
+        return max(1.0, min(overrideZoom, zoomLevel))
     }
 }

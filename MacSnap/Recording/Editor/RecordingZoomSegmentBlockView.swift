@@ -35,6 +35,9 @@ struct RecordingZoomSegmentBlockView: View {
         switch segment.source {
         case .click: "cursorarrow.click.2"
         case .typing: "keyboard"
+        case .dwell: "cursorarrow.motionlines"
+        case .scroll: "arrow.up.and.down"
+        case .drag: "hand.draw"
         case .manual: "plus.magnifyingglass"
         }
     }
@@ -43,6 +46,9 @@ struct RecordingZoomSegmentBlockView: View {
         switch segment.source {
         case .click: "Click zoom"
         case .typing: "Typing zoom"
+        case .dwell: "Hover zoom"
+        case .scroll: "Scroll zoom"
+        case .drag: "Drag zoom"
         case .manual: "Manual zoom"
         }
     }
