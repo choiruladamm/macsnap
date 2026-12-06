@@ -8,10 +8,9 @@ struct RecordingHUDDiscardConfirmation: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Image(systemName: "trash.circle.fill")
-                .symbolRenderingMode(.hierarchical)
-                .font(.system(size: 34))
-                .foregroundStyle(.red)
+            Image(systemName: "trash")
+                .font(.system(size: 22, weight: .regular))
+                .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
 
             VStack(spacing: 4) {
