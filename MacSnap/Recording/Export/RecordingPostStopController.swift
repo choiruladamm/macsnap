@@ -156,12 +156,19 @@ final class RecordingPostStopController {
 
     private static func makePanel(for model: RecordingPostStopModel) -> RecordingPostStopPanel {
         let hostingView = NSHostingView(rootView: RecordingPostStopView(model: model))
-        hostingView.sizingOptions = [.intrinsicContentSize]
+        // The card's height follows its phase; the window resizes with it, keeping its bottom edge.
+        hostingView.sizingOptions = [.minSize, .maxSize]
         let fittingSize = hostingView.fittingSize
-        let width = max(410.0, Double(fittingSize.width))
-        let height = max(190.0, Double(fittingSize.height))
+        let width = Double(fittingSize.width)
+        let height = Double(fittingSize.height)
 
-        let screen = NSScreen.main ?? NSScreen.screens.first
+        // Bottom-right of the display that was recorded.
+        let recordedScreen = model.sourceDisplayID.flatMap { displayID in
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+            }
+        }
+        let screen = recordedScreen ?? NSScreen.main ?? NSScreen.screens.first
         let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
         let origin = CGPoint(
             x: Double(visibleFrame.maxX) - width - 20.0,
@@ -179,7 +186,8 @@ final class RecordingPostStopController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
+        // Dragging the preview drags the file out, so the card itself stays put.
+        panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = hostingView
         return panel
