@@ -13,7 +13,7 @@ struct RecordingTimelineView: View {
         self.onFocusWorkspace = onFocusWorkspace
     }
 
-    @State private var tracksWidth = 600.0
+    @State private var tracksWidth = 0.0
     @State private var trimStartDragOrigin: Double?
     @State private var trimEndDragOrigin: Double?
     @State private var snapGuideTime: Double?
@@ -61,21 +61,23 @@ struct RecordingTimelineView: View {
                 .padding(.trailing, 8)
 
                 // Interactive timeline tracks area
-                ZStack(alignment: .topLeading) {
-                    VStack(spacing: 6) {
-                        rulerTrack
-                        videoStripTrack
-                        audioWaveformTrack
-                        zoomSegmentsTrack
+                VStack(spacing: 6) {
+                    rulerTrack
+                    videoStripTrack
+                    audioWaveformTrack
+                    zoomSegmentsTrack
+                }
+                .frame(minWidth: 0, maxWidth: .infinity)
+                .onGeometryChange(for: Double.self) { proxy in
+                    max(0.0, Double(proxy.size.width))
+                } action: { width in
+                    tracksWidth = width
+                }
+                .overlay(alignment: .topLeading) {
+                    if tracksWidth > 1 {
+                        snapGuideOverlay
+                        playheadOverlay
                     }
-                    .onGeometryChange(for: Double.self) { proxy in
-                        max(1.0, Double(proxy.size.width))
-                    } action: { width in
-                        tracksWidth = width
-                    }
-
-                    snapGuideOverlay
-                    playheadOverlay
                 }
             }
         }
@@ -104,35 +106,42 @@ struct RecordingTimelineView: View {
     // MARK: - Ruler
 
     private var rulerTrack: some View {
-        let tickInterval = Self.tickInterval(for: totalDuration, width: tracksWidth)
+        let tickInterval = Self.tickInterval(for: totalDuration, width: max(1.0, tracksWidth))
         let tickCount = max(1, Int(floor(totalDuration / tickInterval)))
 
-        return ZStack(alignment: .bottomLeading) {
-            Canvas { context, size in
-                var seconds = 0.0
-                while seconds <= totalDuration + 0.001 {
-                    let x = (seconds / totalDuration) * Double(size.width)
-                    let rect = CGRect(x: x, y: Double(size.height) - 7, width: 1, height: 7)
-                    context.fill(Path(rect), with: .color(.secondary.opacity(0.45)))
-                    seconds += tickInterval
-                }
-            }
-
-            ForEach(0...tickCount, id: \.self) { index in
-                let seconds = Double(index) * tickInterval
-                if seconds <= totalDuration + 0.01 {
-                    let x = (seconds / totalDuration) * tracksWidth
-                    if x < tracksWidth - 30 {
-                        Text(RecordingTransportBarView.formatTimecode(seconds))
-                            .font(.caption2)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .offset(x: x + 3, y: -8)
-                    }
-                }
+        return Canvas { context, size in
+            guard size.width > 1 else { return }
+            var seconds = 0.0
+            while seconds <= totalDuration + 0.001 {
+                let x = (seconds / totalDuration) * Double(size.width)
+                let rect = CGRect(x: x, y: Double(size.height) - 7, width: 1, height: 7)
+                context.fill(Path(rect), with: .color(.secondary.opacity(0.45)))
+                seconds += tickInterval
             }
         }
-        .frame(height: Self.rulerHeight)
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: Self.rulerHeight, maxHeight: Self.rulerHeight)
+        .overlay(alignment: .bottomLeading) {
+            if tracksWidth > 1 {
+                ZStack(alignment: .bottomLeading) {
+                    ForEach(0...tickCount, id: \.self) { index in
+                        let seconds = Double(index) * tickInterval
+                        if seconds <= totalDuration + 0.01 {
+                            let x = (seconds / totalDuration) * tracksWidth
+                            if x < tracksWidth - 36 {
+                                Text(RecordingTransportBarView.formatTimecode(seconds))
+                                    .font(.caption2)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .offset(x: x + 3, y: -8)
+                            }
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .clipped()
         .contentShape(.rect)
         .gesture(scrubGesture)
         .accessibilityLabel("Timeline scrubber")
@@ -142,68 +151,73 @@ struct RecordingTimelineView: View {
     // MARK: - Video Strip + Trim Handles
 
     private var videoStripTrack: some View {
-        ZStack(alignment: .leading) {
-            // Thumbnail filmstrip (overlay on Color.clear prevents image aspect ratio from expanding track width)
-            HStack(spacing: 0) {
-                if model.thumbnails.isEmpty {
-                    Rectangle()
-                        .fill(.quaternary)
-                        .overlay {
-                            if model.isLoadingMedia {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
+        // Thumbnail filmstrip drives layout width flexibly; trim dims, active border, and handles live in
+        // an overlay so their tracksWidth-derived frames never feed back and prevent shrinking at min size.
+        HStack(spacing: 0) {
+            if model.thumbnails.isEmpty {
+                Rectangle()
+                    .fill(.quaternary)
+                    .overlay {
+                        if model.isLoadingMedia {
+                            ProgressView()
+                                .controlSize(.small)
                         }
-                } else {
-                    ForEach(Array(model.thumbnails.enumerated()), id: \.offset) { _, image in
-                        Color.clear
-                            .overlay {
-                                Image(decorative: image, scale: 1.0)
-                                    .resizable()
-                                    .scaledToFill()
-                            }
-                            .clipped()
                     }
+            } else {
+                ForEach(Array(model.thumbnails.enumerated()), id: \.offset) { _, image in
+                    Color.clear
+                        .overlay {
+                            Image(decorative: image, scale: 1.0)
+                                .resizable()
+                                .scaledToFill()
+                        }
+                        .clipped()
                 }
             }
-            .frame(height: Self.videoTrackHeight)
-            .clipShape(.rect(cornerRadius: 6))
-            .contentShape(.rect)
-            .gesture(scrubGesture)
-
-            // Dimmed regions outside trim range
-            if trimStartX > 1 {
-                Rectangle()
-                    .fill(.black.opacity(0.58))
-                    .frame(width: max(0, trimStartX), height: Self.videoTrackHeight)
-                    .clipShape(.rect(topLeadingRadius: 6, bottomLeadingRadius: 6))
-                    .allowsHitTesting(false)
-            }
-            if tracksWidth - trimEndX > 1 {
-                Rectangle()
-                    .fill(.black.opacity(0.58))
-                    .frame(width: max(0, tracksWidth - trimEndX), height: Self.videoTrackHeight)
-                    .clipShape(.rect(bottomTrailingRadius: 6, topTrailingRadius: 6))
-                    .offset(x: trimEndX)
-                    .allowsHitTesting(false)
-            }
-
-            // Active trim window frame
-            RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(.yellow, lineWidth: 3)
-                .frame(width: max(24, trimEndX - trimStartX), height: Self.videoTrackHeight)
-                .offset(x: trimStartX)
-                .allowsHitTesting(false)
-
-            // Leading trim handle
-            trimHandle(isStart: true)
-                .offset(x: min(max(0, trimStartX), max(0, tracksWidth - 24)))
-
-            // Trailing trim handle
-            trimHandle(isStart: false)
-                .offset(x: min(max(12, trimEndX - 12), max(12, tracksWidth - 12)))
         }
-        .frame(height: Self.videoTrackHeight)
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: Self.videoTrackHeight, maxHeight: Self.videoTrackHeight)
+        .clipShape(.rect(cornerRadius: 6))
+        .contentShape(.rect)
+        .gesture(scrubGesture)
+        .overlay(alignment: .leading) {
+            if tracksWidth > 1 {
+                ZStack(alignment: .leading) {
+                    // Dimmed regions outside trim range
+                    if trimStartX > 1 {
+                        Rectangle()
+                            .fill(.black.opacity(0.58))
+                            .frame(width: min(tracksWidth, max(0, trimStartX)), height: Self.videoTrackHeight)
+                            .clipShape(.rect(topLeadingRadius: 6, bottomLeadingRadius: 6))
+                            .allowsHitTesting(false)
+                    }
+                    if tracksWidth - trimEndX > 1 {
+                        Rectangle()
+                            .fill(.black.opacity(0.58))
+                            .frame(width: min(tracksWidth, max(0, tracksWidth - trimEndX)), height: Self.videoTrackHeight)
+                            .clipShape(.rect(bottomTrailingRadius: 6, topTrailingRadius: 6))
+                            .padding(.leading, min(tracksWidth, max(0, trimEndX)))
+                            .allowsHitTesting(false)
+                    }
+
+                    // Active trim window frame
+                    let frameWidth = min(tracksWidth, max(24, trimEndX - trimStartX))
+                    let frameMinX = min(max(0, trimStartX), max(0, tracksWidth - frameWidth))
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(.yellow, lineWidth: 3)
+                        .frame(width: frameWidth, height: Self.videoTrackHeight)
+                        .padding(.leading, frameMinX)
+                        .allowsHitTesting(false)
+
+                    // Leading trim handle (positioned via leading padding so hit area stays aligned)
+                    trimHandle(isStart: true)
+                        .padding(.leading, min(max(0, trimStartX), max(0, tracksWidth - 24)))
+
+                    // Trailing trim handle
+                    trimHandle(isStart: false)
+                        .padding(.leading, min(max(12, trimEndX - 12), max(12, tracksWidth - 12)))
+                }
+            }
+        }
     }
 
     private func trimHandle(isStart: Bool) -> some View {
@@ -350,9 +364,12 @@ struct RecordingTimelineView: View {
             .gesture(zoomTrackScrubGesture)
             .overlay(alignment: .leading) {
                 if model.project.segments.isEmpty {
-                    Text("No zoom segments yet — press Add Zoom or Auto-Detect")
+                    Text("No zoom segments yet — press Add Zoom or \(RecordingEditorModel.autoDetectTitle)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 8)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .allowsHitTesting(false)
                 } else {
