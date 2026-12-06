@@ -224,7 +224,8 @@ struct RecordingTimelineView: View {
         .help(isStart ? "Trim start · I sets in at playhead" : "Trim end · O sets out at playhead")
             .contentShape(.rect)
             .gesture(
-                DragGesture(minimumDistance: 1)
+                // Global space: the handle moves with the drag, so local translation would feed back and jitter.
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
                         guard tracksWidth > 1 else { return }
                         let delta = (Double(value.translation.width) / tracksWidth) * totalDuration

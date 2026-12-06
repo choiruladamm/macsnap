@@ -156,7 +156,7 @@ final class RecordingPostStopController {
 
     private static func makePanel(for model: RecordingPostStopModel) -> RecordingPostStopPanel {
         let hostingView = NSHostingView(rootView: RecordingPostStopView(model: model))
-        // The card's height follows its phase; the window resizes with it, keeping its bottom edge.
+        // The card's size follows its phase; the panel keeps its bottom-right corner (see `RecordingPostStopPanel`).
         hostingView.sizingOptions = [.minSize, .maxSize]
         let fittingSize = hostingView.fittingSize
         let width = Double(fittingSize.width)
@@ -189,7 +189,10 @@ final class RecordingPostStopController {
         // Dragging the preview drags the file out, so the card itself stays put.
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.bottomRightAnchor = CGPoint(x: Double(visibleFrame.maxX) - 20.0, y: Double(visibleFrame.minY) + 20.0)
+        panel.anchorBounds = visibleFrame.insetBy(dx: 12, dy: 12)
         panel.contentView = hostingView
+        panel.setFrame(panel.frame, display: false)
         return panel
     }
 
