@@ -9,7 +9,8 @@ final class LibraryStore {
     private nonisolated static let maxConcurrentBarcodeScans = 4
     private nonisolated static let barcodeFlushBatchSize = 8
 
-    private let folderURL: URL
+    private let tracksActiveSaveFolder: Bool
+    private(set) var folderURL: URL
     let thumbnailCache = ThumbnailCache()
     @ObservationIgnored private let barcodeCache = BarcodeCache.shared
 
@@ -53,8 +54,14 @@ final class LibraryStore {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    init(folderURL: URL = SaveFolder.url) {
-        self.folderURL = folderURL
+    init(folderURL: URL? = nil) {
+        if let folderURL {
+            self.tracksActiveSaveFolder = false
+            self.folderURL = folderURL
+        } else {
+            self.tracksActiveSaveFolder = true
+            self.folderURL = SaveFolderStore.shared.url
+        }
     }
 
     func isPinned(_ item: CaptureItem) -> Bool {
@@ -70,12 +77,24 @@ final class LibraryStore {
         }
     }
 
-    func reload() async {
+    func reload(force: Bool = false) async {
+        var didChangeFolder = false
+        if tracksActiveSaveFolder {
+            SaveFolderStore.shared.refresh(postNotification: true)
+            let activeFolder = SaveFolderStore.shared.url
+            if activeFolder != folderURL {
+                switchFolder(to: activeFolder)
+                didChangeFolder = true
+            }
+        }
+
         if let activeReloadTask {
             await activeReloadTask.value
             return
         }
-        if let lastReloadFinishedAt,
+        if !force,
+           !didChangeFolder,
+           let lastReloadFinishedAt,
            lastReloadFinishedAt.duration(to: .now) < Self.reloadCoalesceInterval {
             return
         }
@@ -83,15 +102,18 @@ final class LibraryStore {
         let folder = folderURL
         let task = Task { @concurrent [weak self] in
             let scanned = await LibraryScanner.scan(folder: folder)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self else { return }
-                self.applyScannedItems(scanned)
+                guard let self, !Task.isCancelled, self.folderURL == folder else { return }
+                self.applyScannedItems(scanned, for: folder)
                 self.lastReloadFinishedAt = .now
             }
         }
         activeReloadTask = task
-        defer { activeReloadTask = nil }
         await task.value
+        if activeReloadTask == task {
+            activeReloadTask = nil
+        }
     }
 
     func cancelBackgroundWork() {
@@ -161,10 +183,26 @@ final class LibraryStore {
     }
 
     func revealSaveFolder() {
-        NSWorkspace.shared.activateFileViewerSelecting([folderURL])
+        let target = tracksActiveSaveFolder ? SaveFolder.resolveURL() : folderURL
+        NSWorkspace.shared.activateFileViewerSelecting([target])
     }
 
-    private func applyScannedItems(_ scanned: [CaptureItem]) {
+    private func switchFolder(to newFolder: URL) {
+        folderURL = newFolder
+        activeReloadTask?.cancel()
+        activeReloadTask = nil
+        cancelBackgroundWork()
+        thumbnailCache.removeAll()
+        selectedItemID = nil
+        lastReloadFinishedAt = nil
+        // Don't keep showing the previous folder's captures while the new scan runs.
+        items = []
+        hasLoaded = false
+        updateCounts()
+        updateFilteredItems()
+    }
+
+    private func applyScannedItems(_ scanned: [CaptureItem], for folder: URL) {
         barcodeCache.prune(keeping: Set(scanned.map(\.cacheKey)))
 
         var enriched: [CaptureItem] = []
@@ -185,10 +223,10 @@ final class LibraryStore {
         updateCounts()
         updateFilteredItems()
 
-        startBarcodeEnrichment(for: uncached)
+        startBarcodeEnrichment(for: uncached, in: folder)
     }
 
-    private func startBarcodeEnrichment(for pendingItems: [CaptureItem]) {
+    private func startBarcodeEnrichment(for pendingItems: [CaptureItem], in folder: URL) {
         let pendingKeys = Set(pendingItems.map(\.cacheKey))
         // A reload with the same unscanned files keeps the running scan instead of restarting it.
         if barcodeScanTask != nil, pendingKeys == barcodeScanKeys { return }
@@ -223,7 +261,10 @@ final class LibraryStore {
                     if results.count >= Self.barcodeFlushBatchSize {
                         let batch = results
                         results.removeAll(keepingCapacity: true)
-                        await MainActor.run { self?.applyBarcodeResults(batch) }
+                        await MainActor.run {
+                            guard let self, self.folderURL == folder else { return }
+                            self.applyBarcodeResults(batch)
+                        }
                     }
                     if let nextItem = iterator.next() {
                         group.addTask {
@@ -237,9 +278,10 @@ final class LibraryStore {
             guard !Task.isCancelled else { return }
             let finalResults = results
             await MainActor.run {
-                self?.applyBarcodeResults(finalResults)
-                self?.barcodeScanTask = nil
-                self?.barcodeScanKeys = []
+                guard let self, self.folderURL == folder else { return }
+                self.applyBarcodeResults(finalResults)
+                self.barcodeScanTask = nil
+                self.barcodeScanKeys = []
             }
         }
     }

@@ -4,6 +4,7 @@ import SwiftUI
 /// Main Library window combining a floating filter sidebar, toolbar controls, search, and capture views.
 struct LibraryView: View {
     let pinStore: PinStore
+    let saveFolder: SaveFolderStore
 
     @State private var store = LibraryStore()
     @State private var quickLookURL: URL?
@@ -11,8 +12,9 @@ struct LibraryView: View {
     @AppStorage(LibraryLayout.layoutModeStorageKey) private var layoutMode = LibraryLayoutMode.grid
     @AppStorage(LibraryLayout.thumbnailSizeStorageKey) private var thumbnailSize = LibraryLayout.defaultThumbnailSize
 
-    init(pinStore: PinStore = .shared) {
+    init(pinStore: PinStore = .shared, saveFolder: SaveFolderStore = .shared) {
         self.pinStore = pinStore
+        self.saveFolder = saveFolder
     }
 
     var body: some View {
@@ -20,6 +22,7 @@ struct LibraryView: View {
             LibrarySidebarView(
                 selectedFilter: $store.selectedFilter,
                 countsByFilter: store.countsByFilter,
+                saveFolderDisplayPath: saveFolder.displayPath,
                 onRevealSaveFolder: store.revealSaveFolder
             )
         } detail: {
@@ -81,6 +84,9 @@ struct LibraryView: View {
         }
         .onChange(of: pinStore.pinnedURLs, initial: true) { _, newURLs in
             store.updatePinnedURLs(newURLs)
+        }
+        .onChange(of: saveFolder.url) { _, _ in
+            Task { await store.reload(force: true) }
         }
         .onChange(of: quickLookURL) { _, newURL in
             if let newURL, store.selectedItemID != newURL {

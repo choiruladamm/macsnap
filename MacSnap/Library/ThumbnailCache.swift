@@ -18,6 +18,10 @@ final class ThumbnailCache {
         cache.object(forKey: item.cacheKey as NSString)
     }
 
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+
     func image(for item: CaptureItem) async -> CGImage? {
         let key = item.cacheKey as NSString
         if let cached = cache.object(forKey: key) {
