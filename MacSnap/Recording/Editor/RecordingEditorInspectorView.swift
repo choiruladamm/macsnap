@@ -108,6 +108,36 @@ struct RecordingEditorInspectorView: View {
             .toggleStyle(.switch)
         }
 
+        Section {
+            Toggle("Show keyboard shortcuts", isOn: binding(\.showKeyboardShortcuts) {
+                model.setShowKeyboardShortcuts($0, undoManager: undoManager)
+            })
+            .toggleStyle(.switch)
+            .disabled(!model.hasRecordedShortcuts)
+            .accessibilityLabel("Show keyboard shortcuts in export")
+            .accessibilityHint(
+                model.hasRecordedShortcuts
+                    ? "Shows or hides recorded keyboard shortcut overlays in the preview and export."
+                    : "No keyboard shortcuts were recorded in this clip."
+            )
+
+            if model.hasRecordedShortcuts {
+                LabeledContent("Recorded") {
+                    Text(model.recordedShortcutCount, format: .number)
+                        .monospacedDigit()
+                }
+            }
+        } header: {
+            Text("Keyboard Shortcuts")
+        } footer: {
+            Text(model.hasRecordedShortcuts
+                 ? "Drawn near the bottom center in output space, unaffected by auto-zoom."
+                 : "No keyboard shortcuts were recorded. Enable “Show keyboard shortcuts in recordings” in Settings → Recording.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
         frameSection
 
         Section("Trim") {

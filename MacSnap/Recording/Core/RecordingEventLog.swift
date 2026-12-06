@@ -27,8 +27,11 @@ nonisolated enum RecordingEventLogError: LocalizedError, Equatable, Sendable {
 ///   and display bounds in global CoreGraphics display points (top-left primary origin)
 ///   plus the display's backing `scaleFactor`. Window recordings emit additional snapshots whenever
 ///   the recorded window moves or resizes.
-/// - **Privacy guarantee**: Keyboard events (`InputEvent.keyDown(t:)`) store **only** the video-timeline
-///   timestamp `t`. Typed characters, key codes, and modifier flags are never captured or persisted.
+/// - **Privacy guarantee**: Keyboard timing events (`InputEvent.keyDown(t:)`) store **only** the
+///   video-timeline timestamp `t`. When the user explicitly enables "Show keyboard shortcuts in
+///   recordings", `shortcutEvents` stores display-only glyphs for `⌘`/`⌃` combos, navigation/F-keys,
+///   and modified Delete keys; plain typing, `⌥`-only character keys, bare Delete, raw key codes,
+///   and Secure Event Input are never captured or persisted.
 nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
     static let currentSchemaVersion = 1
 
@@ -42,6 +45,8 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
     let cursorSamples: [CursorSample]
     let events: [InputEvent]
     let geometryUpdates: [SourceGeometrySnapshot]
+    /// Optional display-only keyboard shortcuts (`nil` and omitted from JSON when the setting is off).
+    let shortcutEvents: [ShortcutEvent]?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
@@ -54,6 +59,7 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         case cursorSamples
         case events
         case geometryUpdates
+        case shortcutEvents
     }
 
     init(
@@ -66,7 +72,8 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         keyTimingEnabled: Bool,
         cursorSamples: [CursorSample],
         events: [InputEvent],
-        geometryUpdates: [SourceGeometrySnapshot]
+        geometryUpdates: [SourceGeometrySnapshot],
+        shortcutEvents: [ShortcutEvent]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.createdAt = createdAt
@@ -78,6 +85,7 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         self.cursorSamples = cursorSamples
         self.events = events
         self.geometryUpdates = geometryUpdates
+        self.shortcutEvents = shortcutEvents
     }
 
     init(from decoder: Decoder) throws {
@@ -99,6 +107,7 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         self.cursorSamples = try container.decode([CursorSample].self, forKey: .cursorSamples)
         self.events = try container.decode([InputEvent].self, forKey: .events)
         self.geometryUpdates = try container.decode([SourceGeometrySnapshot].self, forKey: .geometryUpdates)
+        self.shortcutEvents = try container.decodeIfPresent([ShortcutEvent].self, forKey: .shortcutEvents)
     }
 
     static func makeEncoder() -> JSONEncoder {
@@ -188,6 +197,13 @@ extension RecordingEventLog {
         let x: Double
         let y: Double
         let inside: Bool
+    }
+
+    /// Opt-in display-only keyboard shortcut recorded on the video timeline (e.g. `"⌘C"`, `"⇧⌘4"`).
+    /// Never stores raw key codes or plain typing.
+    nonisolated struct ShortcutEvent: Codable, Equatable, Sendable {
+        let t: Double
+        let display: String
     }
 
     nonisolated enum MouseButton: String, Codable, Equatable, Sendable {

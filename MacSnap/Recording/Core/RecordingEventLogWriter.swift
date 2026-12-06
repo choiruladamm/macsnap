@@ -35,10 +35,16 @@ nonisolated final class RecordingEventLogWriter {
         let scaleFactor: Double
     }
 
+    struct RawShortcutEvent: Equatable, Sendable {
+        let hostTime: Double
+        let display: String
+    }
+
     private(set) var clock = RecordingTimelineClock()
     private var rawCursorSamples: [RawCursorSample] = []
     private var rawEvents: [RawInputEvent] = []
     private var rawGeometryUpdates: [RawGeometrySnapshot] = []
+    private var rawShortcutEvents: [RawShortcutEvent] = []
     /// Host-time spans where writing was paused. Fallback mapping for sessions that can't report segments:
     /// samples inside are dropped and everything after is shifted back by the paused time.
     private(set) var pauses: [ClosedRange<Double>] = []
@@ -186,6 +192,12 @@ nonisolated final class RecordingEventLogWriter {
         rawEvents.append(.keyDown(hostTime: hostTime))
     }
 
+    /// Records an opt-in display-only shortcut glyph (e.g. `"⌘C"`), never raw key codes.
+    func appendShortcut(hostTime: Double, display: String) {
+        guard !display.isEmpty else { return }
+        rawShortcutEvents.append(RawShortcutEvent(hostTime: hostTime, display: display))
+    }
+
     func appendGeometryUpdate(
         hostTime: Double,
         sourceRectCG: CGRect,
@@ -281,6 +293,14 @@ nonisolated final class RecordingEventLogWriter {
             geometryUpdates.append(snapshot)
         }
 
+        let mappedShortcuts: [RecordingEventLog.ShortcutEvent] = rawShortcutEvents.compactMap { shortcut in
+            guard let t = alignedTimestamp(for: shortcut.hostTime, anchor: anchor, maxDuration: duration) else {
+                return nil
+            }
+            return RecordingEventLog.ShortcutEvent(t: t, display: shortcut.display)
+        }
+        let shortcutEvents: [RecordingEventLog.ShortcutEvent]? = mappedShortcuts.isEmpty ? nil : mappedShortcuts
+
         return RecordingEventLog(
             schemaVersion: RecordingEventLog.currentSchemaVersion,
             createdAt: createdAt,
@@ -298,7 +318,8 @@ nonisolated final class RecordingEventLogWriter {
             keyTimingEnabled: keyTimingEnabled,
             cursorSamples: cursorSamples,
             events: events,
-            geometryUpdates: geometryUpdates
+            geometryUpdates: geometryUpdates,
+            shortcutEvents: shortcutEvents
         )
     }
 

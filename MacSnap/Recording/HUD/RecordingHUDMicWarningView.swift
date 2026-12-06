@@ -65,7 +65,7 @@ struct RecordingHUDMicWarningView: View {
             .menuIndicator(.visible)
             .fixedSize()
             .help("Choose another microphone input device")
-            .accessibilityLabel("Switch microphone")
+            .accessibilityLabel("Switch Mic")
             .accessibilityHint("Choose another microphone input device")
         }
         .padding(.horizontal, 11)

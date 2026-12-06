@@ -3,10 +3,14 @@ import CoreGraphics
 import Foundation
 
 /// Captures ~60 Hz cursor positions, mouse clicks, scroll events, optional key-down timing,
-/// and live window geometry updates into a `RecordingEventLogWriter`.
+/// optional display-only keyboard shortcuts, and live window geometry updates into a `RecordingEventLogWriter`.
 ///
 /// Privacy: key-down monitoring is strictly optional (only enabled if Input Monitoring
-/// is already granted, never prompting automatically) and records ONLY timestamps — never characters or key codes.
+/// is already granted, never prompting automatically). When `recordShortcuts` is `false` (default),
+/// ONLY timestamps are recorded — never characters, key codes, or modifier flags. When `recordShortcuts`
+/// is `true`, only `⌘`/`⌃` combos, navigation/F-keys, and modified Delete keys are stored as display
+/// glyphs (never plain typing, `⌥`-only character keys, or bare Delete), and nothing is recorded while
+/// Secure Event Input is active.
 final class RecordingEventMonitor {
     private static let cursorSampleInterval: Duration = .microseconds(16_667)
     private static let windowGeometryPollStride = 6
@@ -16,6 +20,9 @@ final class RecordingEventMonitor {
     private let trackedWindowID: CGWindowID?
     private let displayBoundsCG: CGRect
     private let scaleFactor: Double
+    private nonisolated let recordShortcuts: Bool
+    private let isSecureInputEnabled: () -> Bool
+    private let keyCapResolver: (UInt16) -> String?
 
     private(set) var keyTimingEnabled = false
 
@@ -31,13 +38,19 @@ final class RecordingEventMonitor {
         writer: RecordingEventLogWriter,
         trackedWindowID: CGWindowID?,
         displayBoundsCG: CGRect,
-        scaleFactor: Double
+        scaleFactor: Double,
+        recordShortcuts: Bool = false,
+        isSecureInputEnabled: @escaping () -> Bool = { RecordingShortcutFormatter.isSecureInputEnabled },
+        keyCapResolver: @escaping (UInt16) -> String? = { RecordingShortcutFormatter.currentLayoutKeyCap(for: $0) }
     ) {
         self.mapper = mapper
         self.writer = writer
         self.trackedWindowID = trackedWindowID
         self.displayBoundsCG = displayBoundsCG
         self.scaleFactor = scaleFactor
+        self.recordShortcuts = recordShortcuts
+        self.isSecureInputEnabled = isSecureInputEnabled
+        self.keyCapResolver = keyCapResolver
     }
 
     func start() {
@@ -171,18 +184,36 @@ final class RecordingEventMonitor {
 
     /// Runs on the main run loop. The tap is removed in `stop()` before the monitor goes away,
     /// so the unretained `userInfo` is valid whenever this fires.
-    /// Privacy: only the event type is inspected — never characters, key codes or modifier flags.
+    /// Privacy: when `recordShortcuts` is `false`, `event` is never inspected at all.
     private nonisolated static let keyTimingTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
         if let userInfo {
             let monitor = Unmanaged<RecordingEventMonitor>.fromOpaque(userInfo).takeUnretainedValue()
+            var keyCode: UInt16?
+            var modifiers: RecordingShortcutModifiers = []
+            var isAutoRepeat = false
+            if type == .keyDown, monitor.recordShortcuts {
+                keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+                modifiers = RecordingShortcutModifiers(cgEventFlags: event.flags)
+                isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            }
             MainActor.assumeIsolated {
-                monitor.handleKeyTimingTap(type: type)
+                monitor.handleKeyTimingTap(
+                    type: type,
+                    keyCode: keyCode,
+                    modifiers: modifiers,
+                    isAutoRepeat: isAutoRepeat
+                )
             }
         }
         return Unmanaged.passUnretained(event)
     }
 
-    private func handleKeyTimingTap(type: CGEventType) {
+    private func handleKeyTimingTap(
+        type: CGEventType,
+        keyCode: UInt16?,
+        modifiers: RecordingShortcutModifiers,
+        isAutoRepeat: Bool
+    ) {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if isRunning, let tap = keyTimingTap {
@@ -190,9 +221,51 @@ final class RecordingEventMonitor {
             }
         case .keyDown:
             guard isRunning else { return }
-            writer.appendKeyDownTiming(hostTime: RecordingTimelineClock.currentHostTimeSeconds())
+            let hostTime = RecordingTimelineClock.currentHostTimeSeconds()
+            writer.appendKeyDownTiming(hostTime: hostTime)
+            guard recordShortcuts, !isSecureInputEnabled(), let keyCode else { return }
+            recordShortcutIfEligible(
+                keyCode: keyCode,
+                modifiers: modifiers,
+                isAutoRepeat: isAutoRepeat,
+                hostTime: hostTime
+            )
         default:
             break
+        }
+    }
+
+    /// Processes a synthetic key-down event through the exact same privacy filter used by the live tap.
+    func handleKeyDownForTesting(
+        keyCode: UInt16,
+        modifiers: RecordingShortcutModifiers,
+        isAutoRepeat: Bool = false,
+        hostTime: Double
+    ) {
+        writer.appendKeyDownTiming(hostTime: hostTime)
+        guard recordShortcuts, !isSecureInputEnabled() else { return }
+        recordShortcutIfEligible(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            isAutoRepeat: isAutoRepeat,
+            hostTime: hostTime
+        )
+    }
+
+    private func recordShortcutIfEligible(
+        keyCode: UInt16,
+        modifiers: RecordingShortcutModifiers,
+        isAutoRepeat: Bool,
+        hostTime: Double
+    ) {
+        if let display = RecordingShortcutFormatter.format(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            isSecureInputEnabled: false,
+            isAutoRepeat: isAutoRepeat,
+            keyCapResolver: keyCapResolver
+        ) {
+            writer.appendShortcut(hostTime: hostTime, display: display)
         }
     }
 

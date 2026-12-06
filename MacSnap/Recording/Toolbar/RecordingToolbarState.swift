@@ -14,5 +14,6 @@ nonisolated struct RecordingToolbarState: Equatable, Sendable {
     var showRecordingControls = true
     var hideNotifications = true
     var hideDesktopIcons = false
+    var showKeyboardShortcuts = false
     var diskSpaceStatus: RecordingDiskSpaceStatus = .sufficient
 }

@@ -12,9 +12,9 @@ nonisolated enum RecordingCaptureFilterPlanner {
     static let desktopIconWindowLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
     static let normalWindowLevel = Int(CGWindowLevelForKey(.normalWindow))
 
-    /// Returns true for Finder's below-normal desktop icon window(s), leaving regular Finder windows untouched.
+    /// Returns true for Finder's desktop icon window(s), leaving regular Finder windows untouched.
     static func isFinderDesktopWindow(_ window: RecordingCaptureWindowDescriptor) -> Bool {
-        window.ownerBundleIdentifier == finderBundleID && window.windowLayer < normalWindowLevel
+        window.ownerBundleIdentifier == finderBundleID && window.windowLayer == desktopIconWindowLevel
     }
 
     /// Computes which applications and individual windows to exclude for a display or area capture.

@@ -59,6 +59,7 @@ final class RecordingCoordinator {
         var beginAreaBorderDimming: () -> Void = {}
         var hideAreaBorder: () -> Void = {}
         var availableDiskSpaceBytes: @Sendable (URL) -> Int64? = { _ in nil }
+        var probeSaveFolderURL: (() -> URL)? = nil
         var diskSpacePollInterval: Duration = RecordingDiskSpacePolicy.recordingPollInterval
         var availableMicrophones: () -> [RecordingAudioInputDevice] = { [] }
         var selectedMicrophoneDeviceID: () -> String? = { nil }
@@ -95,7 +96,8 @@ final class RecordingCoordinator {
                         writer: writer,
                         trackedWindowID: target.trackedWindowID,
                         displayBoundsCG: target.displayBoundsCG,
-                        scaleFactor: target.scaleFactor
+                        scaleFactor: target.scaleFactor,
+                        recordShortcuts: AppPreferences.recordingShowKeyboardShortcuts
                     )
                     monitor.start()
                     return EventMonitorHandle(
@@ -144,6 +146,7 @@ final class RecordingCoordinator {
                 availableDiskSpaceBytes: { folderURL in
                     RecordingDiskSpacePolicy.availableCapacityBytes(for: folderURL)
                 },
+                probeSaveFolderURL: { SaveFolder.url },
                 diskSpacePollInterval: RecordingDiskSpacePolicy.recordingPollInterval,
                 availableMicrophones: {
                     RecordingAudioInputDevice.availableDevices()
@@ -182,6 +185,9 @@ final class RecordingCoordinator {
             if state.isIdle {
                 currentTarget = nil
                 diskSpaceStatus = .sufficient
+                seenWarningKindsForTake = []
+                dismissedWarningKindsForTake = []
+                lastObservedWarningKinds = []
             }
         }
     }
@@ -213,6 +219,9 @@ final class RecordingCoordinator {
     @ObservationIgnored private var micDeviceObserverTask: Task<Void, Never>?
     @ObservationIgnored private var stopMicLevelMonitoring: (() -> Void)?
     @ObservationIgnored private var micWarningState = RecordingMicWarningState()
+    @ObservationIgnored private var seenWarningKindsForTake: RecordingHUDWarningKinds = []
+    @ObservationIgnored private var dismissedWarningKindsForTake: RecordingHUDWarningKinds = []
+    @ObservationIgnored private var lastObservedWarningKinds: RecordingHUDWarningKinds = []
     @ObservationIgnored private var lastMuteCheckTimestamp = -Double.infinity
     @ObservationIgnored private var nextAttemptID: UInt64 = 0
     @ObservationIgnored private var activeAttemptID: UInt64?
@@ -304,6 +313,15 @@ final class RecordingCoordinator {
 
         guard dependencies.hasScreenPermission() else {
             dependencies.requestScreenPermission()
+            return
+        }
+
+        let probeURL = dependencies.probeSaveFolderURL?() ?? dependencies.prepareSaveFolder()
+        let preStartDiskSpace = RecordingDiskSpacePolicy.evaluate(
+            availableBytes: dependencies.availableDiskSpaceBytes(probeURL)
+        )
+        if preStartDiskSpace.shouldStopRecording {
+            notifyNotEnoughDiskSpace(status: preStartDiskSpace)
             return
         }
 
@@ -497,6 +515,7 @@ final class RecordingCoordinator {
     /// Hides the floating controls for the rest of this take; recording continues.
     func hideControls() {
         guard currentTarget != nil, state.isStarting || state.isCapturing else { return }
+        dismissedWarningKindsForTake.formUnion(seenWarningKindsForTake.union(activeWarningKinds))
         areControlsHidden = true
         dismissControlsIfPresented()
     }
@@ -667,6 +686,9 @@ final class RecordingCoordinator {
         activeAttemptID = nextAttemptID
         pendingUnexpectedFailure = nil
         areControlsHidden = false
+        seenWarningKindsForTake = []
+        dismissedWarningKindsForTake = []
+        lastObservedWarningKinds = []
         return nextAttemptID
     }
 
@@ -767,9 +789,20 @@ final class RecordingCoordinator {
         currentTarget = target
 
         let folderURL = dependencies.prepareSaveFolder()
-        diskSpaceStatus = RecordingDiskSpacePolicy.evaluate(
+        let initialDiskSpace = RecordingDiskSpacePolicy.evaluate(
             availableBytes: dependencies.availableDiskSpaceBytes(folderURL)
         )
+        if initialDiskSpace.shouldStopRecording {
+            clearAttemptIfActive(attemptID)
+            elapsedSeconds = 0
+            state = .idle
+            notifyNotEnoughDiskSpace(status: initialDiskSpace)
+            return
+        }
+        diskSpaceStatus = initialDiskSpace
+        let initialWarnings = activeWarningKinds
+        lastObservedWarningKinds = initialWarnings
+        seenWarningKindsForTake.formUnion(initialWarnings)
         presentControlsIfNeeded()
         presentAreaBorderIfNeeded()
 
@@ -952,6 +985,9 @@ final class RecordingCoordinator {
         elapsedBase = .zero
         stopDiskSpaceMonitor()
         stopMicrophoneMonitoring()
+        seenWarningKindsForTake = []
+        dismissedWarningKindsForTake = []
+        lastObservedWarningKinds = []
         context.eventMonitor.stop()
     }
 
@@ -1121,6 +1157,7 @@ final class RecordingCoordinator {
                         return false
                     }
                     self.diskSpaceStatus = status
+                    self.syncWarningVisibilityAndHUD()
                     if status.shouldStopRecording {
                         Task { await self.handleCriticalDiskSpace(status: status, attemptID: attemptID) }
                         return false
@@ -1216,8 +1253,46 @@ final class RecordingCoordinator {
         syncMicrophoneWarningVisibility()
     }
 
+    private var activeWarningKinds: RecordingHUDWarningKinds {
+        var kinds: RecordingHUDWarningKinds = []
+        if micWarningState.isMonitoring {
+            if micWarningState.silenceDetector.isSilent { kinds.insert(.micSilence) }
+            if micWarningState.isMuted { kinds.insert(.micMuted) }
+            if micWarningState.isDisconnected { kinds.insert(.micDisconnected) }
+        }
+        if diskSpaceStatus.showsWarning {
+            kinds.insert(.lowDiskSpace)
+        }
+        return kinds
+    }
+
     private func syncMicrophoneWarningVisibility() {
+        syncWarningVisibilityAndHUD()
+    }
+
+    private func syncWarningVisibilityAndHUD() {
         showsMicrophoneWarning = micWarningState.isWarningActive
+        let currentKinds = activeWarningKinds
+        let newlyTriggered = currentKinds.subtracting(lastObservedWarningKinds)
+        lastObservedWarningKinds = currentKinds
+        seenWarningKindsForTake.formUnion(currentKinds)
+
+        guard areControlsHidden, state.isStarting || state.isCapturing else { return }
+        let undismissedNew = newlyTriggered.subtracting(dismissedWarningKindsForTake)
+        guard !undismissedNew.isEmpty else { return }
+
+        dismissedWarningKindsForTake.formUnion(undismissedNew)
+        showControls()
+    }
+
+    private func notifyNotEnoughDiskSpace(status: RecordingDiskSpaceStatus) {
+        let body: String = if let formatted = status.formattedAvailableSpace {
+            "At least 500 MB of free space is needed to start recording (\(formatted) available)."
+        } else {
+            "At least 500 MB of free space is needed to start recording."
+        }
+        Self.logger.error("Refusing to start recording due to low disk space: \(body, privacy: .public)")
+        dependencies.postNotification("Not enough disk space", body)
     }
 
     @concurrent

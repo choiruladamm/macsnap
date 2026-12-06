@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Full configuration bundle for auto-zoom planning, cursor redraw, frame styling, and export encoding.
+/// Full configuration bundle for auto-zoom planning, cursor redraw, frame styling, shortcut overlay, and export encoding.
 nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
     var codec: RecordingExportCodec
     var resolution: RecordingExportResolution
@@ -9,6 +9,8 @@ nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
     var plannerConfig: ZoomPlannerConfig
     var cursorStyle: RecordingCursorStyle
     var frameStyle: RecordingFrameStyle
+    /// Whether to draw recorded keyboard shortcuts in the exported output (no-op when `.events.json` has none).
+    var showKeyboardShortcuts: Bool
 
     static let `default` = RecordingExportConfig(
         codec: .h264,
@@ -16,8 +18,38 @@ nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
         autoZoomEnabled: true,
         plannerConfig: .default,
         cursorStyle: .default,
-        frameStyle: .none
+        frameStyle: .none,
+        showKeyboardShortcuts: true
     )
+
+    init(
+        codec: RecordingExportCodec,
+        resolution: RecordingExportResolution,
+        autoZoomEnabled: Bool,
+        plannerConfig: ZoomPlannerConfig,
+        cursorStyle: RecordingCursorStyle,
+        frameStyle: RecordingFrameStyle,
+        showKeyboardShortcuts: Bool = true
+    ) {
+        self.codec = codec
+        self.resolution = resolution
+        self.autoZoomEnabled = autoZoomEnabled
+        self.plannerConfig = plannerConfig
+        self.cursorStyle = cursorStyle
+        self.frameStyle = frameStyle
+        self.showKeyboardShortcuts = showKeyboardShortcuts
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.codec = try container.decode(RecordingExportCodec.self, forKey: .codec)
+        self.resolution = try container.decode(RecordingExportResolution.self, forKey: .resolution)
+        self.autoZoomEnabled = try container.decode(Bool.self, forKey: .autoZoomEnabled)
+        self.plannerConfig = try container.decode(ZoomPlannerConfig.self, forKey: .plannerConfig)
+        self.cursorStyle = try container.decode(RecordingCursorStyle.self, forKey: .cursorStyle)
+        self.frameStyle = try container.decode(RecordingFrameStyle.self, forKey: .frameStyle)
+        self.showKeyboardShortcuts = try container.decodeIfPresent(Bool.self, forKey: .showKeyboardShortcuts) ?? true
+    }
 
     func resolvedOutputSize(for sourceSize: CGSize) -> CGSize {
         resolution.outputSize(for: sourceSize)

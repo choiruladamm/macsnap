@@ -21,6 +21,8 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
     var zoomStyle: ZoomStyle?
     /// Per-recording Clicks only sensitivity; `nil` follows the global Settings value.
     var zoomSensitivity: ZoomSensitivity?
+    /// Per-recording toggle to show or hide recorded keyboard shortcuts on export and preview.
+    var showKeyboardShortcuts: Bool
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
@@ -35,6 +37,7 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         case gifConfig
         case zoomStyle
         case zoomSensitivity
+        case showKeyboardShortcuts
     }
 
     init(
@@ -49,7 +52,8 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         exportResolution: RecordingExportResolution = .source,
         gifConfig: RecordingGIFExportConfig = .default,
         zoomStyle: ZoomStyle? = nil,
-        zoomSensitivity: ZoomSensitivity? = nil
+        zoomSensitivity: ZoomSensitivity? = nil,
+        showKeyboardShortcuts: Bool = true
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
@@ -63,6 +67,7 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         self.gifConfig = gifConfig
         self.zoomStyle = zoomStyle
         self.zoomSensitivity = zoomSensitivity
+        self.showKeyboardShortcuts = showKeyboardShortcuts
     }
 
     /// Creates an initial edit project from an optional F8a event log and default export config.
@@ -89,7 +94,8 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
             frameStyle: defaultConfig.frameStyle,
             exportCodec: defaultConfig.codec,
             exportResolution: defaultConfig.resolution,
-            gifConfig: .default
+            gifConfig: .default,
+            showKeyboardShortcuts: defaultConfig.showKeyboardShortcuts
         )
     }
 
@@ -116,6 +122,7 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         self.gifConfig = try container.decodeIfPresent(RecordingGIFExportConfig.self, forKey: .gifConfig) ?? .default
         self.zoomStyle = try container.decodeIfPresent(ZoomStyle.self, forKey: .zoomStyle)
         self.zoomSensitivity = try container.decodeIfPresent(ZoomSensitivity.self, forKey: .zoomSensitivity)
+        self.showKeyboardShortcuts = try container.decodeIfPresent(Bool.self, forKey: .showKeyboardShortcuts) ?? true
     }
 
     /// Resolves the planner config for this recording: per-project style/sensitivity override the global `base`.
@@ -148,7 +155,8 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
             autoZoomEnabled: autoZoomEnabled,
             plannerConfig: plannerConfig,
             cursorStyle: cursorStyle,
-            frameStyle: frameStyle
+            frameStyle: frameStyle,
+            showKeyboardShortcuts: showKeyboardShortcuts
         )
     }
 

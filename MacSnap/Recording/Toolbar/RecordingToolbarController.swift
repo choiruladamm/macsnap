@@ -151,6 +151,11 @@ final class RecordingToolbarController {
     }
 
     private func triggerRecord(mode: RecordingSourceMode) {
+        sessionModel.refreshDiskSpace()
+        if sessionModel.diskSpaceStatus.shouldStopRecording {
+            NSSound.beep()
+            return
+        }
         let handler = onStartRecording
         hideImmediately()
         handler?(mode)

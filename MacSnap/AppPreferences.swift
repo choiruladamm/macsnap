@@ -26,6 +26,7 @@ enum AppPreferences {
     static let recordingShowControlsKey = "recordingShowControls"
     static let recordingHideNotificationsKey = "recordingHideNotifications"
     static let recordingHideDesktopIconsKey = "recordingHideDesktopIcons"
+    static let recordingShowKeyboardShortcutsKey = "recordingShowKeyboardShortcuts"
 
     static let defaultCopyToClipboard = true
     static let defaultPlayCaptureSound = true
@@ -49,6 +50,7 @@ enum AppPreferences {
     static let defaultRecordingShowControls = true
     static let defaultRecordingHideNotifications = true
     static let defaultRecordingHideDesktopIcons = false
+    static let defaultRecordingShowKeyboardShortcuts = false
 
     static var copyToClipboard: Bool {
         bool(forKey: copyToClipboardKey, default: defaultCopyToClipboard)
@@ -182,6 +184,10 @@ enum AppPreferences {
 
     static var recordingHideDesktopIcons: Bool {
         bool(forKey: recordingHideDesktopIconsKey, default: defaultRecordingHideDesktopIcons)
+    }
+
+    static var recordingShowKeyboardShortcuts: Bool {
+        bool(forKey: recordingShowKeyboardShortcutsKey, default: defaultRecordingShowKeyboardShortcuts)
     }
 
     static var recordingCaptureFilterOptions: RecordingCaptureFilterOptions {
