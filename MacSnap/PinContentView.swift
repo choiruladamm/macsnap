@@ -1,7 +1,7 @@
 import AppKit
 
 /// Hosts the pinned image, semantic hairline border, hover glass close button, HUD pill, and context menu.
-final class PinContentView: NSView {
+final class PinContentView: NSView, NSDraggingSource {
     private static let cornerRadius = LibraryLayout.thumbnailCornerRadius
     private static let closeButtonInset = 8.0
     private static let hudHorizontalMargin = 12.0
@@ -121,6 +121,7 @@ final class PinContentView: NSView {
         menu.autoenablesItems = false
 
         menu.addItem(makeMenuItem("Copy", systemImage: "doc.on.doc", action: #selector(copyImage)))
+        menu.addItem(makeMenuItem("Add to Shelf", systemImage: "tray.and.arrow.down", action: #selector(addToShelf)))
         menu.addItem(makeMenuItem("Reveal in Finder", systemImage: "folder", action: #selector(revealInFinder)))
         menu.addItem(.separator())
 
@@ -151,6 +152,34 @@ final class PinContentView: NSView {
 
     func hideHUD() {
         hudView.hide()
+    }
+
+    /// Starts a file-URL drag session so Option-dragging a pin drops the capture onto the shelf or another app.
+    func beginFileDrag(with event: NSEvent, fileURL: URL) {
+        let draggingItem = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
+        let localPoint = convert(event.locationInWindow, from: nil)
+        let previewMaxSide = 96.0
+        let imageSize = imageView.image?.size ?? NSSize(width: previewMaxSide, height: previewMaxSide)
+        let scale = min(1.0, previewMaxSide / max(1.0, max(Double(imageSize.width), Double(imageSize.height))))
+        let previewSize = NSSize(
+            width: max(32.0, (Double(imageSize.width) * scale).rounded()),
+            height: max(32.0, (Double(imageSize.height) * scale).rounded())
+        )
+        let dragFrame = NSRect(
+            x: Double(localPoint.x) - Double(previewSize.width) / 2.0,
+            y: Double(localPoint.y) - Double(previewSize.height) / 2.0,
+            width: Double(previewSize.width),
+            height: Double(previewSize.height)
+        )
+        draggingItem.setDraggingFrame(dragFrame, contents: imageView.image)
+        beginDraggingSession(with: [draggingItem], event: event, source: self)
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        [.copy, .link]
     }
 
     @objc private func accessibilityDisplayOptionsDidChange() {
@@ -201,6 +230,10 @@ final class PinContentView: NSView {
 
     @objc private func copyImage() {
         panel?.copyImage()
+    }
+
+    @objc private func addToShelf() {
+        panel?.addToShelf()
     }
 
     @objc private func revealInFinder() {

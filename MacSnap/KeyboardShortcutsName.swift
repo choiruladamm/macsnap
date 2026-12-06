@@ -8,4 +8,5 @@ extension KeyboardShortcuts.Name {
     static let grabTextFromClipboard = Self("grabTextFromClipboard")
     static let pinLastCapture = Self("pinLastCapture", initial: .init(.p, modifiers: [.option, .shift]))
     static let closeAllPins = Self("closeAllPins")
+    static let toggleShelf = Self("toggleShelf", initial: .init(.s, modifiers: [.option, .shift]))
 }

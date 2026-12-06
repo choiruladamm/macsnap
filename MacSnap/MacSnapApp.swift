@@ -14,6 +14,7 @@ struct MacSnapApp: App {
         MenuBarExtra("MacSnap", image: "MenuBarIcon") {
             MenuContent(
                 pinStore: PinStore.shared,
+                shelfStore: ShelfStore.shared,
                 recentCaptures: RecentCapturesStore.shared,
                 onOpenLibrary: openLibrary
             )
