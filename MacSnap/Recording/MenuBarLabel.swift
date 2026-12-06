@@ -49,6 +49,14 @@ struct MenuBarLabel: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label)
+        case .paused:
+            HStack(spacing: 4) {
+                Image(systemName: "pause.circle.fill")
+                Text(recordingStore.formattedElapsedTime)
+                    .monospacedDigit()
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
         case .stopping:
             HStack(spacing: 4) {
                 Image(systemName: "record.circle")
@@ -72,6 +80,8 @@ struct MenuBarLabel: View {
             "Starting recording"
         case .recording:
             "Recording, \(formattedElapsedTime)"
+        case .paused:
+            "Recording paused, \(formattedElapsedTime)"
         case .stopping:
             "Saving recording"
         }

@@ -20,6 +20,18 @@ struct MenuContent: View {
             Button(stopRecordingTitle, systemImage: "stop.circle.fill", action: stopRecording)
                 .globalKeyboardShortcut(.stopRecording)
                 .disabled(recordingStore.state == .stopping)
+            if recordingStore.state.isCapturing {
+                Button(
+                    recordingStore.state.isPaused ? "Resume Recording" : "Pause Recording",
+                    systemImage: recordingStore.state.isPaused ? "record.circle" : "pause.circle",
+                    action: togglePause
+                )
+                .disabled(recordingStore.isPauseTransitioning)
+            }
+            if recordingStore.areControlsHidden {
+                Button("Show Recording Controls", systemImage: "rectangle.on.rectangle", action: recordingStore.showControls)
+                    .globalKeyboardShortcut(.toggleRecordingControls)
+            }
             Divider()
         }
 
@@ -81,7 +93,7 @@ struct MenuContent: View {
 
     private var stopRecordingTitle: String {
         switch recordingStore.state {
-        case .recording:
+        case .recording, .paused:
             "Stop Recording (\(recordingStore.formattedElapsedTime))"
         case .countdown:
             "Cancel Countdown"
@@ -129,6 +141,10 @@ struct MenuContent: View {
 
     private func stopRecording() {
         Task { await recordingStore.stop() }
+    }
+
+    private func togglePause() {
+        Task { await recordingStore.togglePause() }
     }
 
     private func grabText() {
