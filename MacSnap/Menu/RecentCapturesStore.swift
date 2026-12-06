@@ -46,6 +46,12 @@ final class RecentCapturesStore {
                 }
             },
             Task { [weak self] in
+                for await _ in NotificationCenter.default.notifications(named: RecordingCoordinator.didFinishRecordingNotification) {
+                    self?.referenceDate = .now
+                    self?.scheduleRefresh()
+                }
+            },
+            Task { [weak self] in
                 for await _ in NotificationCenter.default.notifications(named: SaveFolder.didChangeNotification) {
                     self?.referenceDate = .now
                     self?.scheduleRefresh()
@@ -94,9 +100,15 @@ final class RecentCapturesStore {
             cachedAppearanceStyle = appearanceStyle
         }
         let existingThumbnailKeys = Set(thumbnailCache.keys)
+        let excludedURLs: Set<URL> = if let activeURL = RecordingCoordinator.shared.activeRecordingURL {
+            [activeURL]
+        } else {
+            []
+        }
 
         let (scanned, newThumbnails) = await Self.scanAndRender(
             folder: folder,
+            excludedURLs: excludedURLs,
             existingThumbnailKeys: existingThumbnailKeys,
             borderColor: borderColor,
             increaseContrast: appearanceStyle.increaseContrast
@@ -117,7 +129,9 @@ final class RecentCapturesStore {
         var uncachedBarcodes: [CaptureItem] = []
         let initialEntries: [RecentCaptureEntry] = scanned.map { item in
             let enriched: CaptureItem
-            if let cached = barcodeCache.cachedBarcode(for: item) {
+            if item.isVideo {
+                enriched = item
+            } else if let cached = barcodeCache.cachedBarcode(for: item) {
                 enriched = item.withBarcode(cached)
             } else {
                 enriched = item
@@ -157,17 +171,18 @@ final class RecentCapturesStore {
     }
 
     func copy(_ entry: RecentCaptureEntry) {
-        Clipboard.copyPNG(at: entry.item.url)
+        Clipboard.copyCaptures(at: [entry.item.url])
     }
 
     @concurrent
     private static func scanAndRender(
         folder: URL,
+        excludedURLs: Set<URL>,
         existingThumbnailKeys: Set<String>,
         borderColor: CGColor,
         increaseContrast: Bool
     ) async -> ([CaptureItem], [String: CGImage]) {
-        let scanned = await LibraryScanner.scan(folder: folder, limit: maxItems)
+        let scanned = await LibraryScanner.scan(folder: folder, limit: maxItems, excluding: excludedURLs)
         guard !Task.isCancelled else { return ([], [:]) }
 
         var rendered: [String: CGImage] = [:]

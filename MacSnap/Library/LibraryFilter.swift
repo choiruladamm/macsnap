@@ -5,13 +5,14 @@ nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
     case all
     case today
     case thisWeek
+    case recordings
     case withText
     case qrAndBarcodes
     case pinned
     case tag(String)
 
     static let dateFilters: [LibraryFilter] = [.all, .today, .thisWeek]
-    static let kindFilters: [LibraryFilter] = [.withText, .qrAndBarcodes, .pinned]
+    static let kindFilters: [LibraryFilter] = [.recordings, .withText, .qrAndBarcodes, .pinned]
     static let builtInFilters: [LibraryFilter] = dateFilters + kindFilters
 
     var id: Self { self }
@@ -21,6 +22,7 @@ nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
         case .all: "All Captures"
         case .today: "Today"
         case .thisWeek: "This Week"
+        case .recordings: "Recordings"
         case .withText: "With Text"
         case .qrAndBarcodes: "QR & Barcodes"
         case .pinned: "Pinned"
@@ -33,6 +35,7 @@ nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
         case .all: "photo.on.rectangle.angled"
         case .today: "sun.max"
         case .thisWeek: "calendar"
+        case .recordings: "video"
         case .withText: "text.viewfinder"
         case .qrAndBarcodes: "qrcode"
         case .pinned: "pin"
@@ -45,6 +48,7 @@ nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
         case .all: "No Captures Yet"
         case .today: "No Captures Today"
         case .thisWeek: "No Captures This Week"
+        case .recordings: "No Recordings Yet"
         case .withText: "No Captures With Text"
         case .qrAndBarcodes: "No QR Codes or Barcodes"
         case .pinned: "No Pinned Captures"
@@ -54,9 +58,10 @@ nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
 
     var emptyDescription: String {
         switch self {
-        case .all: "Screenshots you take will appear here."
+        case .all: "Screenshots and recordings you capture will appear here."
         case .today: "Captures taken today will appear here."
         case .thisWeek: "Captures from the past seven days will appear here."
+        case .recordings: "Screen recordings you capture will appear here."
         case .withText: "Use Grab Text to capture images with searchable text."
         case .qrAndBarcodes: "Captures containing QR codes or barcodes will appear here."
         case .pinned: "Pin any capture to keep it floating on screen."
@@ -77,6 +82,8 @@ nonisolated enum LibraryFilter: Identifiable, Hashable, Sendable {
             calendar.isDateInToday(item.modificationDate)
         case .thisWeek:
             Self.isWithinPastWeek(item.modificationDate, now: now, calendar: calendar)
+        case .recordings:
+            item.isVideo
         case .withText:
             item.hasOCRSidecar
         case .qrAndBarcodes:

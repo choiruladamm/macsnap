@@ -99,6 +99,9 @@ struct LibraryView: View {
         .task {
             await observeAppActivation()
         }
+        .task {
+            await observeFinishedRecordings()
+        }
         .onChange(of: sortOrder, initial: true) { _, newOrder in
             store.sortOrder = newOrder
         }
@@ -159,6 +162,12 @@ struct LibraryView: View {
         for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
             hasScreenPermission = ScreenPermission.isGranted
             await store.reload()
+        }
+    }
+
+    private func observeFinishedRecordings() async {
+        for await _ in NotificationCenter.default.notifications(named: RecordingCoordinator.didFinishRecordingNotification) {
+            await store.reload(force: true)
         }
     }
 }

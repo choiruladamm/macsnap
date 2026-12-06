@@ -15,6 +15,14 @@ struct LibraryItemContextMenu: View {
 
     private var count: Int { items.count }
     private var isBulk: Bool { count > 1 }
+    private var hasPinnableItems: Bool { items.contains { !$0.isVideo } }
+    private var copyTitle: String {
+        if isBulk {
+            items.allSatisfy(\.isVideo) ? "Copy \(count) Files" : "Copy \(count) Items"
+        } else {
+            "Copy"
+        }
+    }
 
     var body: some View {
         if !items.isEmpty {
@@ -25,16 +33,18 @@ struct LibraryItemContextMenu: View {
                 onOpen(items)
             }
             Button(
-                isBulk ? "Copy \(count) Images" : "Copy",
+                copyTitle,
                 systemImage: "doc.on.doc"
             ) {
                 onCopy(items)
             }
-            Button(
-                isBulk ? "Pin \(count) Captures" : "Pin",
-                systemImage: "pin"
-            ) {
-                onPin(items)
+            if hasPinnableItems {
+                Button(
+                    isBulk ? "Pin Captures" : "Pin",
+                    systemImage: "pin"
+                ) {
+                    onPin(items)
+                }
             }
             if !isBulk, let single = items.first {
                 Button("Rename", systemImage: "pencil") {

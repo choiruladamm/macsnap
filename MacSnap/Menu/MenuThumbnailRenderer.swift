@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -48,18 +49,36 @@ enum MenuThumbnailRenderer {
 
         let pixelWidth = Int(pointWidth * scale)
         let pixelHeight = Int(pointHeight * scale)
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
-            return nil
+        let maxDimension = max(pixelWidth, pixelHeight) * 2
+
+        let sourceImage: CGImage?
+        if RecordingFileNaming.isRecordingFile(url) {
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
+            let targetTime = CMTime(seconds: 0.1, preferredTimescale: 600)
+            if let result = try? await generator.image(at: targetTime) {
+                sourceImage = result.image
+            } else {
+                sourceImage = (try? await generator.image(at: .zero))?.image
+            }
+        } else {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
+                let thumbOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+                ]
+                sourceImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+            } else {
+                sourceImage = nil
+            }
         }
 
-        let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(pixelWidth, pixelHeight) * 2,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary),
+        guard let image = sourceImage,
               let context = CGContext(
                   data: nil,
                   width: pixelWidth,
