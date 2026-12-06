@@ -10,6 +10,8 @@ struct LibraryHoverActionBar: View {
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     var body: some View {
         if #available(macOS 26, *) {
             actionButtons
