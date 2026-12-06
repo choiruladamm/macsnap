@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MenuContent: View {
     let pinStore: PinStore
+    let shelfStore: ShelfStore
     let recentCaptures: RecentCapturesStore
     let recordingStore: RecordingCoordinator
     let onOpenLibrary: () -> Void
@@ -62,6 +63,11 @@ struct MenuContent: View {
 
         Divider()
 
+        Button(shelfTitle, systemImage: shelfStore.count > 0 ? "tray.full" : "tray", action: ShelfPanel.toggle)
+            .globalKeyboardShortcut(.toggleShelf)
+
+        Divider()
+
         Button("Library…", systemImage: "photo.on.rectangle", action: onOpenLibrary)
         Button("Open Save Folder", systemImage: "folder", action: openSaveFolder)
         Button("Settings…", systemImage: "gearshape", action: openSettingsWindow)
@@ -90,6 +96,11 @@ struct MenuContent: View {
 
     private var closeAllPinsTitle: String {
         pinStore.count > 0 ? "Close All Pins (\(pinStore.count))" : "Close All Pins"
+    }
+
+    private var shelfTitle: String {
+        let base = shelfStore.isVisible ? "Hide Shelf" : "Show Shelf"
+        return shelfStore.count > 0 ? "\(base) (\(shelfStore.count))" : base
     }
 
     private func captureArea() {
