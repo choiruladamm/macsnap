@@ -59,6 +59,7 @@ struct LibraryGridItem: View {
                     LibraryHoverActionBar(
                         isPinned: isPinned,
                         allowsPin: !item.isVideo,
+                        targetCount: actionTargets.count,
                         onCopy: { onCopy(actionTargets) },
                         onPin: { onPin(actionTargets) },
                         onReveal: { onReveal(actionTargets) },
@@ -167,7 +168,7 @@ struct LibraryGridItem: View {
         .accessibilityAction(named: "Pin") { onPin(actionTargets) }
         .accessibilityAction(named: "Rename") { onRename(item) }
         .accessibilityAction(named: "Reveal in Finder") { onReveal(actionTargets) }
-        .accessibilityAction(named: "Move to Trash") { onTrash(actionTargets) }
+        .accessibilityAction(named: LibraryHoverActionBar.trashLabel(for: actionTargets.count)) { onTrash(actionTargets) }
     }
 
     @ViewBuilder

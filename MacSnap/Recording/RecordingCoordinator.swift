@@ -12,7 +12,6 @@ final class RecordingCoordinator {
     static let didFinishRecordingNotification = Notification.Name("com.choiruladamm.macsnap.didFinishRecording")
 
     private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "recording")
-    private static let countdownDurationSeconds = 3
 
     struct EventMonitorHandle {
         let stop: () -> Void
@@ -26,7 +25,7 @@ final class RecordingCoordinator {
         var recordSystemAudio: () -> Bool
         var recordMicrophone: () -> Bool
         var requestMicrophoneAccess: () async -> Bool
-        var isCountdownEnabled: () -> Bool
+        var countdownDuration: () -> RecordingCountdownDuration
         var recordingFrameRate: () -> RecordingFrameRate
         var showCaptureNotification: () -> Bool
         var prepareSaveFolder: () -> URL
@@ -52,6 +51,9 @@ final class RecordingCoordinator {
         var showsRecordingControls: () -> Bool = { false }
         var showControls: (RecordingSourceTarget) -> Void = { _ in }
         var hideControls: () -> Void = {}
+        var isToolbarVisible: () -> Bool = { false }
+        var showToolbar: (@escaping (RecordingSourceMode) -> Void) -> Void = { _ in }
+        var hideToolbar: () -> Void = {}
 
         static var live: Dependencies {
             Dependencies(
@@ -61,7 +63,7 @@ final class RecordingCoordinator {
                 recordSystemAudio: { AppPreferences.recordSystemAudio },
                 recordMicrophone: { AppPreferences.recordMicrophone },
                 requestMicrophoneAccess: { await MicrophonePermission.requestAccessIfNeeded() },
-                isCountdownEnabled: { AppPreferences.recordingCountdownEnabled },
+                countdownDuration: { AppPreferences.recordingCountdownDuration },
                 recordingFrameRate: { AppPreferences.recordingFrameRate },
                 showCaptureNotification: { AppPreferences.showCaptureNotification },
                 prepareSaveFolder: { SaveFolder.prepareForCapture() },
@@ -72,6 +74,7 @@ final class RecordingCoordinator {
                         frameRate: frameRate,
                         captureSystemAudio: captureSystemAudio,
                         captureMicrophone: captureMicrophone,
+                        microphoneDeviceID: AppPreferences.recordMicrophoneDeviceID,
                         onUnexpectedFailure: onUnexpectedFailure
                     )
                 },
@@ -109,6 +112,13 @@ final class RecordingCoordinator {
                 },
                 hideControls: {
                     RecordingHUDController.shared.hide()
+                },
+                isToolbarVisible: { RecordingToolbarController.shared.isVisible },
+                showToolbar: { onRecord in
+                    RecordingToolbarController.shared.show(onRecord: onRecord)
+                },
+                hideToolbar: {
+                    RecordingToolbarController.shared.hideImmediately()
                 }
             )
         }
@@ -208,7 +218,23 @@ final class RecordingCoordinator {
         return Duration.seconds(clamped).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1)))
     }
 
+    func openToolbar() {
+        guard state.isIdle else { return }
+        dependencies.showToolbar { [weak self] mode in
+            Task { await self?.start(mode) }
+        }
+    }
+
+    func toggleToolbar() {
+        if dependencies.isToolbarVisible() {
+            dependencies.hideToolbar()
+        } else {
+            openToolbar()
+        }
+    }
+
     func start(_ mode: RecordingSourceMode) async {
+        dependencies.hideToolbar()
         guard state.isIdle else {
             Self.logger.debug("Ignoring start(\(mode.rawValue, privacy: .public)) while state is active")
             return
@@ -254,11 +280,12 @@ final class RecordingCoordinator {
 
         guard isAttemptActive(attemptID) else { return }
 
-        if dependencies.isCountdownEnabled() {
+        let countdownSeconds = dependencies.countdownDuration().seconds
+        if countdownSeconds > 0 {
             let countdown = RecordingCountdownController()
             countdownController = countdown
             let completed = await countdown.run(
-                seconds: Self.countdownDurationSeconds,
+                seconds: countdownSeconds,
                 centeredIn: target.overlayAnchorRectAppKit
             ) { [weak self] remaining in
                 guard let self, self.isAttemptActive(attemptID) else { return }
@@ -465,6 +492,7 @@ final class RecordingCoordinator {
     }
 
     func stopImmediatelyForTermination() {
+        dependencies.hideToolbar()
         activeAttemptID = nil
         pendingUnexpectedFailure = nil
         areaOverlay?.cancel()

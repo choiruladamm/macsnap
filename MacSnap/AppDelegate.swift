@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "capture-area": Task { await Screenshot.capture(.area) }
             case "capture-window": Task { await Screenshot.capture(.window) }
             case "capture-screen": Task { await Screenshot.capture(.screen) }
+            case "record": RecordingCoordinator.shared.openToolbar()
             case "record-area": Task { await RecordingCoordinator.shared.start(.area) }
             case "record-window": Task { await RecordingCoordinator.shared.start(.window) }
             case "record-screen": Task { await RecordingCoordinator.shared.start(.screen) }

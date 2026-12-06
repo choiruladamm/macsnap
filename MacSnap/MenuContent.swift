@@ -48,13 +48,16 @@ struct MenuContent: View {
 
         Divider()
 
+        Button("Record…", systemImage: "record.circle", action: recordingStore.openToolbar)
+            .globalKeyboardShortcut(.openRecordingToolbar)
+            .disabled(recordingStore.state.isActive)
         Button("Record Area", systemImage: "rectangle.dashed", action: recordArea)
             .globalKeyboardShortcut(.recordArea)
             .disabled(recordingStore.state.isActive)
         Button("Record Window", systemImage: "macwindow", action: recordWindow)
             .globalKeyboardShortcut(.recordWindow)
             .disabled(recordingStore.state.isActive)
-        Button("Record Screen", systemImage: "record.circle", action: recordScreen)
+        Button("Record Screen", systemImage: "display", action: recordScreen)
             .globalKeyboardShortcut(.recordScreen)
             .disabled(recordingStore.state.isActive)
 

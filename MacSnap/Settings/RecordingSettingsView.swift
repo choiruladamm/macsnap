@@ -9,8 +9,8 @@ struct RecordingSettingsView: View {
     @AppStorage(AppPreferences.recordMicrophoneKey)
     private var recordMicrophone = AppPreferences.defaultRecordMicrophone
 
-    @AppStorage(AppPreferences.recordingCountdownKey)
-    private var countdownEnabled = AppPreferences.defaultRecordingCountdown
+    @AppStorage(AppPreferences.recordingCountdownSecondsKey)
+    private var countdownSecondsRawValue = AppPreferences.defaultRecordingCountdownDuration.rawValue
 
     @AppStorage(AppPreferences.recordingShowControlsKey)
     private var showRecordingControls = AppPreferences.defaultRecordingShowControls
@@ -88,9 +88,15 @@ struct RecordingSettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Toggle(isOn: $countdownEnabled) {
-                    Text("3-second countdown")
-                    Text("Show 3-2-1 before recording starts")
+                Picker("Countdown", selection: $countdownSecondsRawValue) {
+                    ForEach(RecordingCountdownDuration.allCases) { duration in
+                        Text(duration.shortTitle).tag(duration.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: countdownSecondsRawValue) { _, newValue in
+                    let duration = RecordingCountdownDuration(rawValue: newValue) ?? AppPreferences.defaultRecordingCountdownDuration
+                    AppPreferences.setCountdownDuration(duration)
                 }
 
                 Toggle(isOn: $showRecordingControls) {
@@ -212,6 +218,8 @@ struct RecordingSettingsView: View {
         .formStyle(.grouped)
         .frame(width: SettingsLayout.windowWidth, height: 560)
         .task {
+            AppPreferences.syncCountdownPreferenceIfNeeded()
+            countdownSecondsRawValue = AppPreferences.recordingCountdownDuration.rawValue
             refreshPermissions()
             await observeAppActivation()
         }

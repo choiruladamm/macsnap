@@ -4,12 +4,17 @@ import SwiftUI
 struct LibraryHoverActionBar: View {
     let isPinned: Bool
     var allowsPin = true
+    var targetCount = 1
     let onCopy: () -> Void
     let onPin: () -> Void
     let onReveal: () -> Void
     let onTrash: () -> Void
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    nonisolated static func trashLabel(for targetCount: Int) -> String {
+        targetCount > 1 ? "Move \(targetCount) Items to Trash" : "Move to Trash"
+    }
 
     var body: some View {
         if #available(macOS 26, *) {
@@ -55,8 +60,10 @@ struct LibraryHoverActionBar: View {
                 .frame(width: 26, height: 26)
                 .contentShape(.circle)
 
-            Button("Move to Trash", systemImage: "trash", role: .destructive, action: onTrash)
-                .help("Move to Trash")
+            let trashTitle = Self.trashLabel(for: targetCount)
+            Button(trashTitle, systemImage: "trash", role: .destructive, action: onTrash)
+                .help(trashTitle)
+                .accessibilityLabel(trashTitle)
                 .frame(width: 26, height: 26)
                 .contentShape(.circle)
         }

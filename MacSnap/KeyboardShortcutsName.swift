@@ -1,17 +1,29 @@
 import KeyboardShortcuts
 
 extension KeyboardShortcuts.Name {
-    static let captureArea = Self("captureArea", initial: .init(.one, modifiers: [.option, .shift]))
-    static let captureWindow = Self("captureWindow", initial: .init(.two, modifiers: [.option, .shift]))
-    static let captureScreen = Self("captureScreen", initial: .init(.three, modifiers: [.option, .shift]))
-    static let grabText = Self("grabText", initial: .init(.t, modifiers: [.option, .shift]))
-    static let grabTextFromClipboard = Self("grabTextFromClipboard")
-    static let pinLastCapture = Self("pinLastCapture", initial: .init(.p, modifiers: [.option, .shift]))
-    static let closeAllPins = Self("closeAllPins")
-    static let recordArea = Self("recordArea", initial: .init(.five, modifiers: [.option, .shift]))
-    static let recordWindow = Self("recordWindow", initial: .init(.six, modifiers: [.option, .shift]))
-    static let recordScreen = Self("recordScreen", initial: .init(.seven, modifiers: [.option, .shift]))
-    static let stopRecording = Self("stopRecording", initial: .init(.x, modifiers: [.option, .shift]))
-    static let toggleRecordingControls = Self("toggleRecordingControls", initial: .init(.h, modifiers: [.option, .shift]))
-    static let toggleShelf = Self("toggleShelf", initial: .init(.s, modifiers: [.option, .shift]))
+    static let captureArea = Self(spec: DefaultShortcutCatalog.captureArea)
+    static let captureWindow = Self(spec: DefaultShortcutCatalog.captureWindow)
+    static let captureScreen = Self(spec: DefaultShortcutCatalog.captureScreen)
+    static let grabText = Self(spec: DefaultShortcutCatalog.grabText)
+    static let grabTextFromClipboard = Self(spec: DefaultShortcutCatalog.grabTextFromClipboard)
+    static let pinLastCapture = Self(spec: DefaultShortcutCatalog.pinLastCapture)
+    static let closeAllPins = Self(spec: DefaultShortcutCatalog.closeAllPins)
+    static let openRecordingToolbar = Self(spec: DefaultShortcutCatalog.openRecordingToolbar)
+    static let recordArea = Self(spec: DefaultShortcutCatalog.recordArea)
+    static let recordWindow = Self(spec: DefaultShortcutCatalog.recordWindow)
+    static let recordScreen = Self(spec: DefaultShortcutCatalog.recordScreen)
+    static let stopRecording = Self(spec: DefaultShortcutCatalog.stopRecording)
+    static let toggleRecordingControls = Self(spec: DefaultShortcutCatalog.toggleRecordingControls)
+    static let toggleShelf = Self(spec: DefaultShortcutCatalog.toggleShelf)
+
+    private init(spec: DefaultShortcutSpec) {
+        if let keyCode = spec.keyCode {
+            self.init(
+                spec.name,
+                initial: .init(KeyboardShortcuts.Key(rawValue: keyCode), modifiers: spec.modifiers)
+            )
+        } else {
+            self.init(spec.name)
+        }
+    }
 }
