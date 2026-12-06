@@ -7,9 +7,25 @@ final class RecordingPostStopPanel: NSPanel {
     /// off the right edge (it is created before SwiftUI reports its real width).
     var bottomRightAnchor: CGPoint?
     var anchorBounds: CGRect?
+    /// Returns true when Escape should close an open popover or inline confirmation instead of
+    /// propagating to the card's close shortcut.
+    var shouldInterceptEscape: (() -> Bool)?
+    var onEscape: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if Self.isPlainEscapeEvent(event), shouldInterceptEscape?() == true {
+            onEscape?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         guard let bottomRightAnchor else {
@@ -18,6 +34,13 @@ final class RecordingPostStopPanel: NSPanel {
         }
         let origin = Self.pinnedOrigin(size: frameRect.size, bottomRight: bottomRightAnchor, bounds: anchorBounds)
         super.setFrame(NSRect(origin: origin, size: frameRect.size), display: flag)
+    }
+
+    /// True for an unmodified Escape keyDown event (keyCode 53).
+    nonisolated static func isPlainEscapeEvent(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, event.keyCode == 53 else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        return modifiers.isEmpty
     }
 
     /// Origin that keeps `bottomRight` fixed, clamped so the whole card stays inside `bounds`.

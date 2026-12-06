@@ -1,21 +1,28 @@
 import SwiftUI
 
-/// Bottom-right "recording saved" card: preview, title and meta line, then one row whose content
-/// follows the export phase (ready → exporting → done, or an error with a retry).
+/// Bottom-right "recording saved" card: fixed-height preview, readable title and meta line, then a
+/// fixed-height status and action footer so the card never jumps between export phases.
 struct RecordingPostStopView: View {
     @Bindable var model: RecordingPostStopModel
     /// Off only for static renders (screenshots), where AppKit tracking views can't be drawn.
     var tracksPointer = true
+    /// Off only for static renders so offscreen snapshots don't spawn media tasks.
+    var loadsMediaOnAppear = true
 
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var isHovering: Bool
-    @State private var isShowingExportOptions = false
 
-    static let cardWidth = 340.0
+    static let cardWidth = 360.0
 
-    init(model: RecordingPostStopModel, tracksPointer: Bool = true, isHovering: Bool = false) {
+    init(
+        model: RecordingPostStopModel,
+        tracksPointer: Bool = true,
+        isHovering: Bool = false,
+        loadsMediaOnAppear: Bool = true
+    ) {
         self.model = model
         self.tracksPointer = tracksPointer
+        self.loadsMediaOnAppear = loadsMediaOnAppear
         _isHovering = State(initialValue: isHovering)
     }
 
@@ -26,19 +33,17 @@ struct RecordingPostStopView: View {
                 showsCloseButton: isHovering || voiceOverEnabled,
                 tracksPointer: tracksPointer
             )
-                .padding(6)
+            .padding(6)
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 header
-                phaseContent
+                RecordingPostStopPhaseFooter(model: model)
             }
             .padding(.horizontal, 12)
             .padding(.top, 4)
             .padding(.bottom, 12)
         }
         .frame(width: Self.cardWidth)
-        // Ideal height is the minimum, so the panel grows to show the whole preview instead of
-        // letting the aspect-fit preview collapse (it was clipped to a sliver at the top).
         .fixedSize(horizontal: false, vertical: true)
         .background {
             if tracksPointer {
@@ -51,6 +56,7 @@ struct RecordingPostStopView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Recording saved")
         .task {
+            guard loadsMediaOnAppear else { return }
             model.prepareMetadata()
             model.loadThumbnail()
         }
@@ -62,13 +68,14 @@ struct RecordingPostStopView: View {
                 Text(model.recordingTitle)
                     .font(.headline)
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .truncationMode(.tail)
                     .help(model.masterVideoURL.lastPathComponent)
                 Text(model.metaText)
                     .font(.subheadline)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
             Spacer(minLength: 0)
             moreMenu
@@ -77,6 +84,9 @@ struct RecordingPostStopView: View {
 
     private var moreMenu: some View {
         Menu {
+            if model.phase.isExporting {
+                Button("Open in Editor", systemImage: "slider.horizontal.3", action: model.openInEditor)
+            }
             Button("Keep Original", systemImage: "checkmark.circle", action: model.keepOriginal)
             Button("Show in Finder", systemImage: "folder", action: model.revealOriginal)
             Button("Copy", systemImage: "doc.on.doc", action: model.copyOriginal)
@@ -85,132 +95,14 @@ struct RecordingPostStopView: View {
         } label: {
             Label("More", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)
-                .font(.system(size: 15))
+                .font(.body)
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .fixedSize()
         .foregroundStyle(.secondary)
-        .help("More")
+        .help("More actions")
         .accessibilityLabel("More actions")
-    }
-
-    @ViewBuilder
-    private var phaseContent: some View {
-        switch model.phase {
-        case .ready:
-            VStack(alignment: .leading, spacing: 10) {
-                if let warning = model.eventLogWarning {
-                    RecordingPostStopNotice(title: warning)
-                }
-                HStack(spacing: 8) {
-                    exportOptionsButton
-                    Spacer(minLength: 4)
-                    Button("Edit", action: model.openInEditor)
-                        .help("Open in the editor to trim and adjust zoom")
-                    Button("Export") {
-                        model.startExport()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .help(model.eventLogWarning == nil ? "Export with auto-zoom" : "Export without cursor or auto-zoom")
-                }
-            }
-
-        case let .exporting(progress):
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Exporting…")
-                    Spacer()
-                    Text(progress, format: .percent.precision(.fractionLength(0)))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                .font(.callout)
-                HStack(spacing: 10) {
-                    ProgressView(value: progress, total: 1.0)
-                        .accessibilityLabel("Export progress")
-                    Button("Cancel", action: model.cancelExport)
-                        .keyboardShortcut(.cancelAction)
-                }
-            }
-
-        case let .completed(result):
-            VStack(alignment: .leading, spacing: 10) {
-                Label {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Exported")
-                            .font(.callout.weight(.medium))
-                        Text(result.outputURL.lastPathComponent)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                } icon: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                }
-                if let warning = result.warning {
-                    RecordingPostStopNotice(title: warning)
-                }
-                HStack(spacing: 8) {
-                    Button("Show in Finder", action: model.revealExported)
-                    Button("Copy", action: model.copyExported)
-                    Spacer(minLength: 4)
-                    Button("Open", action: model.openExported)
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                }
-            }
-
-        case let .eventLogError(message):
-            VStack(alignment: .leading, spacing: 10) {
-                RecordingPostStopNotice(
-                    title: message,
-                    detail: "Export without them to get the video without cursor and auto-zoom."
-                )
-                HStack {
-                    Spacer()
-                    Button("Export Without Them") {
-                        model.startExport(allowWithoutEventLog: true)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                }
-            }
-
-        case let .failed(message):
-            VStack(alignment: .leading, spacing: 10) {
-                RecordingPostStopNotice(title: message)
-                HStack {
-                    exportOptionsButton
-                    Spacer()
-                    Button("Retry") {
-                        model.startExport()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                }
-            }
-        }
-    }
-
-    private var exportOptionsButton: some View {
-        Button {
-            isShowingExportOptions = true
-        } label: {
-            Label(model.exportSummaryText, systemImage: "gearshape")
-                .lineLimit(1)
-        }
-        .buttonStyle(.borderless)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .help("Export options")
-        .accessibilityLabel("Export options, \(model.exportSummaryText)")
-        .popover(isPresented: $isShowingExportOptions, arrowEdge: .bottom) {
-            RecordingPostStopExportOptions(model: model)
-        }
     }
 }

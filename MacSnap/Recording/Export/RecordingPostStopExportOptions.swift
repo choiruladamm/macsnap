@@ -51,5 +51,8 @@ struct RecordingPostStopExportOptions: View {
         }
         .padding(14)
         .fixedSize()
+        .onExitCommand {
+            model.isShowingExportOptions = false
+        }
     }
 }
