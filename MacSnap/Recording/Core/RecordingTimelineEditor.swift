@@ -380,22 +380,6 @@ nonisolated enum RecordingTimelineEditor {
         return updated
     }
 
-    static func resetAutoSegments(
-        eventLog: RecordingEventLog?,
-        plannerConfig: ZoomPlannerConfig,
-        in project: RecordingEditProject,
-        totalDuration: Double
-    ) -> RecordingEditProject {
-        var updated = project
-        let planned: [ZoomSegment] = if let eventLog {
-            ZoomPlanner.plan(log: eventLog, config: plannerConfig)
-        } else {
-            []
-        }
-        updated.segments = sanitizedSegments(planned, totalDuration: totalDuration)
-        return updated
-    }
-
     /// Re-plans auto segments with `plannerConfig` (e.g. after a zoom-style change) while keeping every
     /// manual or user-edited segment; planned segments are clipped to the gaps around kept ones.
     static func replanAutoSegments(

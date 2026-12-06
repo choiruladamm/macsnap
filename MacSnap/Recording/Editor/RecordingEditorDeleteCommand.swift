@@ -4,7 +4,7 @@ extension FocusedValues {
     @Entry var recordingEditorDeleteContext: RecordingEditorDeleteContext?
 }
 
-/// Edit-menu-style Delete command targeting the active Recording Editor's selected zoom segment.
+/// Edit-menu Delete command (no key equivalent: ⌫/⌦ are handled inside the editor window only, so AppKit panels never delete a segment) targeting the active Recording Editor's selected zoom segment.
 struct RecordingEditorDeleteCommand: View {
     @FocusedValue(\.recordingEditorDeleteContext) private var deleteContext
 
@@ -12,7 +12,6 @@ struct RecordingEditorDeleteCommand: View {
         Button("Delete Zoom Segment") {
             deleteContext?.deleteSelectedSegment()
         }
-        .keyboardShortcut(.delete, modifiers: [])
         .disabled(deleteContext == nil)
     }
 }
