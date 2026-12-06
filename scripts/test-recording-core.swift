@@ -6708,6 +6708,414 @@ private func testEditorPolishIssue50(screenshotDir: URL?) throws {
     print("  Saved #50 editor screenshots to \(screenshotDir.path(percentEncoded: false))")
 }
 
+// MARK: - Issue #47: pause, restart, discard, recording controls
+
+private func testPauseTimeShiftingIssue47() {
+    print("Running testPauseTimeShiftingIssue47...")
+
+    let writer = RecordingEventLogWriter()
+    writer.setFallbackStart(hostTime: 100.0)
+    writer.recordVideoFrame(ptsSeconds: 100.0)
+    let point = RecordingCoordinateMapper.MappedPoint(x: 10, y: 10, insideFrame: true)
+
+    writer.appendMouseDown(hostTime: 101.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendCursorSample(hostTime: 101.5, mappedPoint: point)
+    // Paused from t1 = 102 to t2 = 105.
+    writer.appendMouseDown(hostTime: 103.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendKeyDownTiming(hostTime: 104.0)
+    writer.appendCursorSample(hostTime: 103.5, mappedPoint: point)
+    writer.appendGeometryUpdate(
+        hostTime: 104.5,
+        sourceRectCG: CGRect(x: 50, y: 50, width: 640, height: 360),
+        displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    writer.appendMouseDown(hostTime: 106.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendCursorSample(hostTime: 106.5, mappedPoint: point)
+    writer.recordPause(fromHostTime: 102.0, toHostTime: 105.0)
+
+    checkApprox(writer.totalPausedSeconds, 3.0, "#47: paused duration is t2 - t1")
+    check(writer.unpausedHostTime(103.0) == nil, "#47: host time inside a pause has no output time")
+    checkApprox(writer.unpausedHostTime(103.0, clampInsidePause: true) ?? -1, 102.0, "#47: clamped pause time maps to the resume point")
+    checkApprox(writer.unpausedHostTime(106.0) ?? -1, 103.0, "#47: host time after a pause shifts back by t2 - t1")
+
+    let log = writer.buildLog(
+        videoFileName: "paused.mp4",
+        source: .init(
+            mode: .screen,
+            displayID: 1,
+            windowID: nil,
+            windowTitle: nil,
+            applicationName: nil,
+            initialGeometry: .init(
+                t: 0,
+                sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+                displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+                scaleFactor: 2.0
+            )
+        ),
+        videoWidth: 1280,
+        videoHeight: 720,
+        targetFrameRate: 60,
+        scaleFactor: 2.0,
+        audio: .init(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false),
+        keyTimingEnabled: true,
+        encodedDuration: nil,
+        stopHostTime: 108.0
+    )
+
+    check(log.events.count == 2, "#47: events inside the pause are dropped (got \(log.events.count))")
+    checkApprox(log.events.first?.timestamp ?? -1, 1.0, "#47: event before the pause keeps its time")
+    checkApprox(log.events.last?.timestamp ?? -1, 3.0, "#47: event after the pause shifts by t2 - t1 (106 - 100 - 3)")
+    check(log.cursorSamples.count == 2, "#47: cursor samples inside the pause are dropped (got \(log.cursorSamples.count))")
+    checkApprox(log.cursorSamples.last?.t ?? -1, 3.5, "#47: cursor sample after the pause shifts back")
+    check(log.geometryUpdates.count == 2, "#47: geometry change during the pause is kept")
+    checkApprox(log.geometryUpdates.last?.t ?? -1, 2.0, "#47: geometry change during the pause applies at the resume point")
+    checkApprox(log.video.duration, 5.0, "#47: host-time duration fallback excludes paused time")
+
+    // Encoded duration of the joined file already excludes the pause and is used as is.
+    let encodedLog = writer.buildLog(
+        videoFileName: "paused.mp4",
+        source: log.source,
+        videoWidth: 1280,
+        videoHeight: 720,
+        targetFrameRate: 60,
+        scaleFactor: 2.0,
+        audio: log.audio,
+        keyTimingEnabled: true,
+        encodedDuration: 4.9,
+        stopHostTime: 108.0
+    )
+    checkApprox(encodedLog.video.duration, 4.9, "#47: encoded duration of the joined file is not shifted again")
+}
+
+private final class PausableStubSession: RecordingSession {
+    let outputURL: URL
+    var pauseCount = 0
+    var resumeCount = 0
+    var stopCount = 0
+    var discardCount = 0
+    var startHostTime: Double?
+
+    init(outputURL: URL) {
+        self.outputURL = outputURL
+    }
+
+    func start() async throws {
+        try Data("frames".utf8).write(to: outputURL)
+        startHostTime = RecordingTimelineClock.currentHostTimeSeconds()
+    }
+
+    func pause() async throws {
+        pauseCount += 1
+    }
+
+    func resume() async throws {
+        resumeCount += 1
+    }
+
+    func stop() async -> RecordingSessionStopResult {
+        stopCount += 1
+        return RecordingSessionStopResult(timing: .init(
+            firstVideoFramePTS: nil,
+            fallbackStartHostTime: startHostTime,
+            lastVideoFramePTS: nil,
+            recordedDuration: nil
+        ))
+    }
+
+    func discard() async {
+        discardCount += 1
+    }
+}
+
+/// Coordinator wired to `PausableStubSession`s with counters for every side effect the tests check.
+private final class Issue47Harness {
+    var sessions: [PausableStubSession] = []
+    var selectTargetCount = 0
+    var presentedPostStop: [(URL, RecordingEventLog)] = []
+    var notifications: [(String, String)] = []
+    var showControlsCount = 0
+    var hideControlsCount = 0
+    var writer: RecordingEventLogWriter?
+    var targetExcludesOwnApp = true
+    var showsControls = true
+    var countdownEnabled = false
+    let coordinator: RecordingCoordinator
+
+    init(folder: URL) {
+        weak var weakSelf: Issue47Harness?
+        var deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in
+                weakSelf?.selectTargetCount += 1
+                var target = makeStubTarget(mode: mode)
+                target.excludesOwnApplication = weakSelf?.targetExcludesOwnApp ?? true
+                return target
+            },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { weakSelf?.countdownEnabled ?? false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { folder },
+            makeSession: { _, outputURL, _, _, _, _ in
+                let session = PausableStubSession(outputURL: outputURL)
+                weakSelf?.sessions.append(session)
+                return session
+            },
+            startEventMonitor: { _, writer, _ in
+                weakSelf?.writer = writer
+                return .init(stop: {}, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in weakSelf?.notifications.append((title, body)) }
+        )
+        deps.presentPostStop = { url, log, _ in weakSelf?.presentedPostStop.append((url, log)) }
+        deps.showsRecordingControls = { weakSelf?.showsControls ?? false }
+        deps.showControls = { _ in weakSelf?.showControlsCount += 1 }
+        deps.hideControls = { weakSelf?.hideControlsCount += 1 }
+        coordinator = RecordingCoordinator(dependencies: deps)
+        weakSelf = self
+    }
+}
+
+private func testCoordinatorPauseRestartDiscardIssue47() async throws {
+    print("Running testCoordinatorPauseRestartDiscardIssue47...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue47-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+    let point = RecordingCoordinateMapper.MappedPoint(x: 1, y: 1, insideFrame: true)
+
+    // --- record → pause → resume → stop ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        check(coordinator.state.isRecording, "#47: start reaches .recording")
+
+        try await Task.sleep(for: .milliseconds(30))
+        harness.writer?.appendMouseDown(hostTime: RecordingTimelineClock.currentHostTimeSeconds(), mappedPoint: point, button: .left, clickCount: 1)
+
+        await coordinator.pause()
+        check(coordinator.state.isPaused, "#47: pause() moves to .paused")
+        check(coordinator.state.acceptsStopHotkey, "#47: stop hotkey stays live while paused")
+        check(harness.sessions.first?.pauseCount == 1, "#47: pause() pauses the capture session")
+        let elapsedAtPause = coordinator.elapsedSeconds
+
+        try await Task.sleep(for: .milliseconds(150))
+        harness.writer?.appendMouseDown(hostTime: RecordingTimelineClock.currentHostTimeSeconds(), mappedPoint: point, button: .left, clickCount: 1)
+        await coordinator.pause()
+        check(harness.sessions.first?.pauseCount == 1, "#47: pause() while paused is ignored")
+
+        await coordinator.resume()
+        check(coordinator.state.isRecording, "#47: resume() returns to .recording")
+        check(harness.sessions.first?.resumeCount == 1, "#47: resume() resumes the capture session")
+        check(coordinator.elapsedSeconds == elapsedAtPause, "#47: elapsed time does not count paused time")
+
+        try await Task.sleep(for: .milliseconds(30))
+        harness.writer?.appendMouseDown(hostTime: RecordingTimelineClock.currentHostTimeSeconds(), mappedPoint: point, button: .left, clickCount: 1)
+        await coordinator.stop()
+
+        check(coordinator.state == .idle, "#47: stop after resume returns to .idle")
+        check(harness.sessions.first?.stopCount == 1, "#47: stop finalizes the session once")
+        check(harness.presentedPostStop.count == 1, "#47: stop after a pause still shows the post-stop card")
+        if let log = harness.presentedPostStop.first?.1 {
+            check(log.events.count == 2, "#47: click during the pause is dropped from the timeline (got \(log.events.count))")
+            if log.events.count == 2 {
+                let gap = log.events[1].timestamp - log.events[0].timestamp
+                check(gap < 0.12, "#47: no gap in the timeline across the pause (gap \(gap)s, paused ≥ 0.15s)")
+            }
+            check(log.video.duration < 0.2, "#47: duration excludes paused time (got \(log.video.duration))")
+        }
+    }
+
+    // --- stop while paused closes the open pause ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        await coordinator.pause()
+        try await Task.sleep(for: .milliseconds(100))
+        await coordinator.stop()
+        check(coordinator.state == .idle, "#47: stop while paused returns to .idle")
+        check(harness.presentedPostStop.count == 1, "#47: stop while paused shows the post-stop card")
+        if let log = harness.presentedPostStop.first?.1 {
+            check(log.video.duration < 0.08, "#47: open pause at stop is excluded from duration (got \(log.video.duration))")
+        }
+    }
+
+    // --- record → restart ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.area)
+        let firstURL = harness.sessions.first?.outputURL
+        await coordinator.restart()
+
+        check(coordinator.state.isRecording, "#47: restart ends in a new .recording take")
+        if case let .recording(_, mode) = coordinator.state {
+            check(mode == .area, "#47: restart keeps the source mode")
+        }
+        check(harness.selectTargetCount == 1, "#47: restart reuses the source without the picker")
+        check(harness.sessions.count == 2, "#47: restart starts a second capture session")
+        check(harness.sessions.first?.discardCount == 1, "#47: restart discards the first take")
+        check(harness.sessions.first?.stopCount == 0, "#47: discarded take is not finalized")
+        check(harness.presentedPostStop.isEmpty, "#47: restart shows no post-stop card")
+        check(coordinator.activeRecordingURL == harness.sessions.last?.outputURL, "#47: active URL is the new take")
+        if let firstURL, firstURL != harness.sessions.last?.outputURL {
+            check(!fm.fileExists(atPath: firstURL.path(percentEncoded: false)), "#47: first take's file is deleted")
+        }
+        await coordinator.stop()
+        check(harness.presentedPostStop.count == 1, "#47: stopping the restarted take shows the card once")
+    }
+
+    // --- restart runs the countdown again ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        harness.countdownEnabled = true
+        let restartTask = Task { await coordinator.restart() }
+        var sawCountdown = false
+        for _ in 0..<2000 {
+            if case .countdown = coordinator.state {
+                sawCountdown = true
+                break
+            }
+            await Task.yield()
+        }
+        check(sawCountdown, "#47: restart runs the countdown again")
+        check(harness.showControlsCount == 1, "#47: controls stay hidden during the restart countdown")
+        await coordinator.stop()
+        await restartTask.value
+        check(coordinator.state == .idle, "#47: stop during the restart countdown cancels it")
+    }
+
+    // --- record → discard deletes files ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        await coordinator.pause()
+        guard let videoURL = harness.sessions.first?.outputURL else {
+            check(false, "#47: discard test needs a session")
+            return
+        }
+        let editSidecar = RecordingFileNaming.allSidecarURLs(for: videoURL).last!
+        try Data("{}".utf8).write(to: editSidecar)
+        check(fm.fileExists(atPath: videoURL.path(percentEncoded: false)), "#47: take exists before discard")
+
+        await coordinator.discard()
+
+        check(coordinator.state == .idle, "#47: discard returns to .idle")
+        check(harness.sessions.first?.discardCount == 1, "#47: discard tears down the session without finalizing")
+        check(!fm.fileExists(atPath: videoURL.path(percentEncoded: false)), "#47: discard deletes the video")
+        for sidecar in RecordingFileNaming.allSidecarURLs(for: videoURL) {
+            check(!fm.fileExists(atPath: sidecar.path(percentEncoded: false)), "#47: discard deletes \(sidecar.lastPathComponent)")
+        }
+        check(harness.presentedPostStop.isEmpty, "#47: discard shows no post-stop card")
+        check(harness.notifications.isEmpty, "#47: discard posts no notification")
+        check(coordinator.activeRecordingURL == nil, "#47: discard clears the active URL")
+        check(harness.hideControlsCount == harness.showControlsCount, "#47: discard closes the controls")
+    }
+
+    // --- hide → show keeps recording ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        check(harness.showControlsCount == 1, "#47: controls appear when recording starts")
+
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden, "#47: hideControls() marks controls hidden")
+        check(harness.hideControlsCount == 1, "#47: hideControls() hides the HUD")
+        check(coordinator.state.isRecording, "#47: hiding controls keeps recording")
+
+        coordinator.toggleControls()
+        check(!coordinator.areControlsHidden, "#47: toggle brings controls back")
+        check(harness.showControlsCount == 2, "#47: showing again presents the HUD")
+        check(coordinator.state.isRecording, "#47: showing controls keeps recording")
+        check(harness.sessions.count == 1 && harness.sessions[0].stopCount == 0, "#47: hide/show never touches the session")
+
+        coordinator.hideControls()
+        await coordinator.stop()
+        check(harness.hideControlsCount == 2, "#47: controls already hidden are not hidden twice on stop")
+
+        await coordinator.start(.screen)
+        check(!coordinator.areControlsHidden, "#47: next recording shows controls again")
+        check(harness.showControlsCount == 3, "#47: next recording presents the HUD")
+        await coordinator.stop()
+        check(harness.hideControlsCount == 3, "#47: stop closes the controls")
+        coordinator.showControls()
+        check(harness.showControlsCount == 3, "#47: showControls() while idle does nothing")
+    }
+
+    // --- setting off, or a filter that would capture MacSnap: no HUD ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        harness.showsControls = false
+        await harness.coordinator.start(.screen)
+        harness.coordinator.showControls()
+        check(harness.showControlsCount == 0, "#47: no controls when the setting is off")
+        await harness.coordinator.stop()
+
+        let unsafe = Issue47Harness(folder: tempDir)
+        unsafe.targetExcludesOwnApp = false
+        await unsafe.coordinator.start(.screen)
+        check(unsafe.showControlsCount == 0, "#47: no controls when the capture filter does not exclude MacSnap")
+        check(unsafe.coordinator.state.isRecording, "#47: recording still runs without controls")
+        await unsafe.coordinator.stop()
+    }
+
+    // --- HUD placement ---
+    do {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 875)
+        let size = CGSize(width: 260, height: 40)
+        let top = RecordingHUDController.origin(panelSize: size, mode: .screen, sourceRect: visible, visibleFrame: visible, savedOffset: nil)
+        checkApprox(top.x, 590, "#47: HUD defaults to top center")
+        checkApprox(top.y, 875 - 12 - 40, "#47: HUD sits just below the menu bar")
+
+        let area = CGRect(x: 400, y: 300, width: 600, height: 300)
+        let aboveArea = RecordingHUDController.origin(panelSize: size, mode: .area, sourceRect: area, visibleFrame: visible, savedOffset: nil)
+        check(aboveArea.y >= area.maxY, "#47: area HUD sits outside (above) the selection")
+        let tallArea = CGRect(x: 400, y: 100, width: 600, height: 760)
+        let belowArea = RecordingHUDController.origin(panelSize: size, mode: .area, sourceRect: tallArea, visibleFrame: visible, savedOffset: nil)
+        check(belowArea.y + size.height <= tallArea.minY, "#47: area HUD falls back below the selection")
+
+        let saved = RecordingHUDController.origin(panelSize: size, mode: .window, sourceRect: visible, visibleFrame: visible, savedOffset: CGPoint(x: 5000, y: -50))
+        check(visible.insetBy(dx: 11, dy: 11).contains(CGRect(origin: saved, size: size)), "#47: remembered position is clamped to the visible frame")
+    }
+}
+
+private func testJoinPausedSegmentsIssue47() async throws {
+    print("Running testJoinPausedSegmentsIssue47...")
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appending(path: "macsnap-join-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+
+    let first = dir.appending(path: "Recording.mp4")
+    let second = dir.appending(path: "segment-1.mp4")
+    let empty = dir.appending(path: "segment-2.mp4")
+    try await generateSyntheticMP4(at: first, width: 320, height: 180, fps: 30, frameCount: 30)
+    try await generateSyntheticMP4(at: second, width: 320, height: 180, fps: 30, frameCount: 45)
+    try Data().write(to: empty)
+
+    try await ScreenRecordingSession.joinSegments([first, second, empty], into: first)
+
+    let asset = AVURLAsset(url: first)
+    let duration = try await asset.load(.duration).seconds
+    checkApprox(duration, 2.5, tolerance: 0.1, "#47: joined file plays both segments back to back")
+    let videoTracks = try await asset.loadTracks(withMediaType: .video)
+    check(videoTracks.count == 1, "#47: joined file keeps a single video track")
+    let leftovers = try fm.contentsOfDirectory(atPath: dir.path(percentEncoded: false)).filter { $0.contains("joining") }
+    check(leftovers.isEmpty, "#47: no temporary join file is left behind")
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -6731,6 +7139,7 @@ struct RecordingCoreTestRunner {
             try testEventLogSchemaVersionValidation()
             testCoordinateMapping()
             testTimestampAlignmentAndWriter()
+            testPauseTimeShiftingIssue47()
             testFileNaming()
             try testZoomPlanner()
             testCameraSpringAndDeadZone()
@@ -6745,6 +7154,8 @@ struct RecordingCoreTestRunner {
             testCursorTimeline()
             await testSessionBridgeA3AndA4()
             try await testCoordinatorA1A2A4StateMachine()
+            try await testCoordinatorPauseRestartDiscardIssue47()
+            try await testJoinPausedSegmentsIssue47()
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
             try await testExporterMoveFailureCleanupAndRetry()
