@@ -5,7 +5,13 @@ import SwiftUI
 /// audio waveform track, interactive zoom segment track, and draggable playhead.
 struct RecordingTimelineView: View {
     let model: RecordingEditorModel
+    let onFocusWorkspace: () -> Void
     @Environment(\.undoManager) private var undoManager
+
+    init(model: RecordingEditorModel, onFocusWorkspace: @escaping () -> Void = {}) {
+        self.model = model
+        self.onFocusWorkspace = onFocusWorkspace
+    }
 
     @State private var tracksWidth = 600.0
     @State private var trimStartDragOrigin: Double?
@@ -230,6 +236,7 @@ struct RecordingTimelineView: View {
                         guard tracksWidth > 1 else { return }
                         let delta = (Double(value.translation.width) / tracksWidth) * totalDuration
                         if trimStartDragOrigin == nil && trimEndDragOrigin == nil {
+                            onFocusWorkspace()
                             // Trim edges snap to the playhead and zoom segment edges, captured before the drag moves the playhead.
                             trimSnapTargets = [model.currentTime] + model.project.segments.flatMap { [$0.startTime, $0.endTime] }
                             model.selectTrim()
@@ -259,7 +266,10 @@ struct RecordingTimelineView: View {
                         }
                     }
             )
-            .onTapGesture { model.selectTrim() }
+            .onTapGesture {
+                onFocusWorkspace()
+                model.selectTrim()
+            }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(isStart ? "Trim start handle" : "Trim end handle")
             .accessibilityValue(
@@ -333,72 +343,74 @@ struct RecordingTimelineView: View {
     // MARK: - Zoom Segment Track
 
     private var zoomSegmentsTrack: some View {
-        ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(.quaternary.opacity(0.55))
-                .contentShape(.rect)
-                .onTapGesture(coordinateSpace: .local) { location in
-                    model.clearSelection()
-                    seekToX(Double(location.x))
-                }
-
-            if model.project.segments.isEmpty {
-                Text("No zoom segments yet — press Add Zoom or Auto-Detect")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .allowsHitTesting(false)
-            } else {
-                ForEach(model.project.segments) { segment in
-                    RecordingZoomSegmentBlockView(
-                        segment: segment,
-                        isSelected: model.selectedSegmentID == segment.id,
-                        isGlobalZoomEnabled: model.project.autoZoomEnabled,
-                        trackWidth: tracksWidth,
-                        totalDuration: totalDuration,
-                        onSelect: {
-                            model.selectSegment(segment.id)
-                            if !segment.contains(time: model.currentTime) {
-                                let segmentLength = max(0.0, segment.endTime - segment.startTime)
-                                model.seek(to: segment.startTime + min(0.3, segmentLength * 0.5), exact: true)
-                            }
-                        },
-                        onBeginDrag: {
-                            model.beginInteractiveEdit()
-                        },
-                        onMove: { newStart in
-                            let snapped = RecordingTimelineEditor.snapMove(
-                                start: newStart,
-                                length: segment.endTime - segment.startTime,
-                                to: segmentSnapTargets(excluding: segment.id),
-                                threshold: snapThresholdSeconds
+        RoundedRectangle(cornerRadius: 6)
+            .fill(.quaternary.opacity(0.55))
+            .frame(height: Self.zoomTrackHeight)
+            .contentShape(.rect)
+            .gesture(zoomTrackScrubGesture)
+            .overlay(alignment: .leading) {
+                if model.project.segments.isEmpty {
+                    Text("No zoom segments yet — press Add Zoom or Auto-Detect")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .allowsHitTesting(false)
+                } else {
+                    ZStack(alignment: .leading) {
+                        ForEach(model.project.segments) { segment in
+                            RecordingZoomSegmentBlockView(
+                                segment: segment,
+                                isSelected: model.selectedSegmentID == segment.id,
+                                isGlobalZoomEnabled: model.project.autoZoomEnabled,
+                                trackWidth: tracksWidth,
+                                totalDuration: totalDuration,
+                                onSelect: {
+                                    onFocusWorkspace()
+                                    model.selectSegment(segment.id)
+                                    if !segment.contains(time: model.currentTime) {
+                                        let segmentLength = max(0.0, segment.endTime - segment.startTime)
+                                        model.seek(to: segment.startTime + min(0.3, segmentLength * 0.5), exact: true)
+                                    }
+                                },
+                                onBeginDrag: {
+                                    onFocusWorkspace()
+                                    model.beginInteractiveEdit()
+                                },
+                                onMove: { newStart in
+                                    let snapped = RecordingTimelineEditor.snapMove(
+                                        start: newStart,
+                                        length: segment.endTime - segment.startTime,
+                                        to: segmentSnapTargets(excluding: segment.id),
+                                        threshold: snapThresholdSeconds
+                                    )
+                                    updateSnapGuide(snapped.target)
+                                    model.previewMoveSegment(id: segment.id, toStartTime: snapped.start)
+                                },
+                                onResizeStart: { newStart in
+                                    let snapped = applySnap(newStart, targets: segmentSnapTargets(excluding: segment.id))
+                                    model.previewResizeSegmentStart(id: segment.id, to: snapped)
+                                },
+                                onResizeEnd: { newEnd in
+                                    let snapped = applySnap(newEnd, targets: segmentSnapTargets(excluding: segment.id))
+                                    model.previewResizeSegmentEnd(id: segment.id, to: snapped)
+                                },
+                                onCommitDrag: { actionName in
+                                    snapGuideTime = nil
+                                    model.commitInteractiveEdit(actionName: actionName, undoManager: undoManager)
+                                },
+                                onDelete: {
+                                    onFocusWorkspace()
+                                    model.deleteSegment(id: segment.id, undoManager: undoManager)
+                                },
+                                onResetFocus: {
+                                    onFocusWorkspace()
+                                    model.setSegmentFocus(.center, for: segment.id, undoManager: undoManager)
+                                }
                             )
-                            updateSnapGuide(snapped.target)
-                            model.previewMoveSegment(id: segment.id, toStartTime: snapped.start)
-                        },
-                        onResizeStart: { newStart in
-                            let snapped = applySnap(newStart, targets: segmentSnapTargets(excluding: segment.id))
-                            model.previewResizeSegmentStart(id: segment.id, to: snapped)
-                        },
-                        onResizeEnd: { newEnd in
-                            let snapped = applySnap(newEnd, targets: segmentSnapTargets(excluding: segment.id))
-                            model.previewResizeSegmentEnd(id: segment.id, to: snapped)
-                        },
-                        onCommitDrag: { actionName in
-                            snapGuideTime = nil
-                            model.commitInteractiveEdit(actionName: actionName, undoManager: undoManager)
-                        },
-                        onDelete: {
-                            model.deleteSegment(id: segment.id, undoManager: undoManager)
-                        },
-                        onResetFocus: {
-                            model.setSegmentFocus(.center, for: segment.id, undoManager: undoManager)
                         }
-                    )
+                    }
                 }
             }
-        }
-        .frame(height: Self.zoomTrackHeight)
     }
 
     // MARK: - Playhead
@@ -466,10 +478,29 @@ struct RecordingTimelineView: View {
     private var scrubGesture: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
+                onFocusWorkspace()
                 model.pause()
                 seekToX(Double(value.location.x))
             }
             .onEnded { value in
+                seekToX(Double(value.location.x), exact: true)
+            }
+    }
+
+    private var zoomTrackScrubGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                onFocusWorkspace()
+                if model.selectedSegmentID != nil || model.isTrimSelected {
+                    model.clearSelection()
+                }
+                model.pause()
+                seekToX(Double(value.location.x))
+            }
+            .onEnded { value in
+                if model.selectedSegmentID != nil || model.isTrimSelected {
+                    model.clearSelection()
+                }
                 seekToX(Double(value.location.x), exact: true)
             }
     }

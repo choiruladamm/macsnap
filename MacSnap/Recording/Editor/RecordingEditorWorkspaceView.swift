@@ -18,139 +18,185 @@ struct RecordingEditorWorkspaceView: View {
     }
 
     var body: some View {
+        workspaceWithKeyboardHandlers
+            .toolbar {
+                ToolbarItemGroup(placement: .navigation) {
+                    Button("Undo", systemImage: "arrow.uturn.backward") {
+                        model.performUndo(using: undoManager)
+                    }
+                    .disabled(!model.canUndo)
+                    .help("Undo (⌘Z)")
+
+                    Button("Redo", systemImage: "arrow.uturn.forward") {
+                        model.performRedo(using: undoManager)
+                    }
+                    .disabled(!model.canRedo)
+                    .help("Redo (⇧⌘Z)")
+                }
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button("Keyboard Shortcuts", systemImage: "keyboard") {
+                        isShortcutsPresented.toggle()
+                    }
+                    .help("Keyboard Shortcuts")
+                    .popover(isPresented: $isShortcutsPresented, arrowEdge: .bottom) {
+                        RecordingEditorShortcutsView()
+                    }
+
+                    Button {
+                        model.resetExportPhase()
+                        model.isExportSheetPresented = true
+                    } label: {
+                        Label("Export…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.isLoaded)
+                    .help("Export MP4 or GIF (⌘E)")
+                    .keyboardShortcut("e", modifiers: .command)
+
+                    Button(
+                        isInspectorVisible ? "Hide Inspector" : "Show Inspector",
+                        systemImage: "sidebar.trailing"
+                    ) {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            isInspectorVisible.toggle()
+                        }
+                    }
+                    .help(isInspectorVisible ? "Hide Inspector (⌥⌘I)" : "Show Inspector (⌥⌘I)")
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                }
+            }
+            .navigationTitle(model.recordingTitle)
+            .navigationSubtitle(subtitleText)
+            .sheet(isPresented: $model.isExportSheetPresented) {
+                RecordingExportSheetView(model: model)
+            }
+            .alert("Couldn’t Save Project", isPresented: $model.isSaveErrorPresented) {
+                Button("OK", role: .cancel) {
+                    model.dismissSaveError()
+                }
+            } message: {
+                Text(model.saveErrorMessage ?? "")
+            }
+    }
+
+    private var workspaceLayout: some View {
         HStack(spacing: 0) {
             VStack(spacing: 12) {
                 warningBanners
 
-                RecordingPreviewStageView(model: model, snapshotImage: previewSnapshotImage)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                RecordingPreviewStageView(
+                    model: model,
+                    snapshotImage: previewSnapshotImage,
+                    onFocusWorkspace: focusWorkspace
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                RecordingTransportBarView(model: model)
+                RecordingTransportBarView(model: model, onFocusWorkspace: focusWorkspace)
 
-                RecordingTimelineView(model: model)
+                RecordingTimelineView(model: model, onFocusWorkspace: focusWorkspace)
             }
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .padding(14)
 
             if isInspectorVisible {
                 Divider()
-                RecordingEditorInspectorView(model: model)
+                RecordingEditorInspectorView(model: model, onFocusWorkspace: focusWorkspace)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .focusable()
-        .focused($isWorkspaceFocused)
-        .focusEffectDisabled()
-        .onAppear {
-            isWorkspaceFocused = true
-            model.observeUndoManager(undoManager)
+        .background {
+            deleteShortcutButtons
         }
-        .onChange(of: undoManager) { _, nextUndoManager in
-            model.observeUndoManager(nextUndoManager)
-        }
-        .onKeyPress(.space, phases: .down) { _ in
-            model.togglePlayPause()
-            return .handled
-        }
-        .onKeyPress(characters: CharacterSet(charactersIn: "jJkKlL"), phases: .down) { press in
-            handleShuttleKey(press)
-        }
-        .onKeyPress(.leftArrow, phases: [.down, .repeat]) { press in
-            if press.modifiers.contains(.shift) {
-                model.step(bySeconds: -1.0)
-            } else {
-                model.step(byFrames: -1)
-            }
-            return .handled
-        }
-        .onKeyPress(.rightArrow, phases: [.down, .repeat]) { press in
-            if press.modifiers.contains(.shift) {
-                model.step(bySeconds: 1.0)
-            } else {
-                model.step(byFrames: 1)
-            }
-            return .handled
-        }
-        .onKeyPress(characters: CharacterSet(charactersIn: "iIoO"), phases: .down) { press in
-            handleTrimKey(press)
-        }
-        .onKeyPress(.escape, phases: .down) { _ in
-            guard model.selectedSegmentID != nil || model.isTrimSelected else { return .ignored }
-            model.clearSelection()
-            return .handled
-        }
-        .onKeyPress(.delete, phases: .down) { _ in
-            guard model.selectedSegmentID != nil else { return .ignored }
-            model.deleteSelectedSegment(undoManager: undoManager)
-            return .handled
-        }
-        .onKeyPress(.deleteForward, phases: .down) { _ in
-            guard model.selectedSegmentID != nil else { return .ignored }
-            model.deleteSelectedSegment(undoManager: undoManager)
-            return .handled
-        }
-        .onKeyPress(characters: CharacterSet(charactersIn: "zZ"), phases: .down) { press in
-            handleZKey(press)
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .navigation) {
-                Button("Undo", systemImage: "arrow.uturn.backward") {
-                    model.performUndo(using: undoManager)
-                }
-                .disabled(!model.canUndo)
-                .help("Undo (⌘Z)")
+    }
 
-                Button("Redo", systemImage: "arrow.uturn.forward") {
-                    model.performRedo(using: undoManager)
-                }
-                .disabled(!model.canRedo)
-                .help("Redo (⇧⌘Z)")
-            }
+    private var deleteShortcutButtons: some View {
+        // Window-scoped shortcuts catch unmodified Delete / Forward Delete even when an
+        // AppKit control inside the inspector Form or transport bar holds first responder.
+        ZStack {
+            Button("Delete Zoom Segment", action: deleteSelectedSegmentIfPossible)
+                .keyboardShortcut(.delete, modifiers: [])
+                .disabled(!canDeleteSelectedSegment)
 
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button("Keyboard Shortcuts", systemImage: "keyboard") {
-                    isShortcutsPresented.toggle()
-                }
-                .help("Keyboard Shortcuts")
-                .popover(isPresented: $isShortcutsPresented, arrowEdge: .bottom) {
-                    RecordingEditorShortcutsView()
-                }
+            Button("Forward Delete Zoom Segment", action: deleteSelectedSegmentIfPossible)
+                .keyboardShortcut(.deleteForward, modifiers: [])
+                .disabled(!canDeleteSelectedSegment)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
 
-                Button {
-                    model.resetExportPhase()
-                    model.isExportSheetPresented = true
-                } label: {
-                    Label("Export…", systemImage: "square.and.arrow.up")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.isLoaded)
-                .help("Export MP4 or GIF (⌘E)")
-                .keyboardShortcut("e", modifiers: .command)
-
-                Button(
-                    isInspectorVisible ? "Hide Inspector" : "Show Inspector",
-                    systemImage: "sidebar.trailing"
-                ) {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        isInspectorVisible.toggle()
-                    }
-                }
-                .help(isInspectorVisible ? "Hide Inspector (⌥⌘I)" : "Show Inspector (⌥⌘I)")
-                .keyboardShortcut("i", modifiers: [.command, .option])
+    private var workspaceWithKeyboardHandlers: some View {
+        workspaceLayout
+            .focusable()
+            .focused($isWorkspaceFocused)
+            .focusEffectDisabled()
+            .focusedSceneValue(
+                \.recordingEditorDeleteContext,
+                canDeleteSelectedSegment
+                    ? RecordingEditorDeleteContext(model: model, undoManager: undoManager)
+                    : nil
+            )
+            .onDeleteCommand(perform: deleteSelectedSegmentIfPossible)
+            .onAppear {
+                focusWorkspace()
+                Task { focusWorkspace() }
+                model.observeUndoManager(undoManager)
             }
-        }
-        .navigationTitle(model.recordingTitle)
-        .navigationSubtitle(subtitleText)
-        .sheet(isPresented: $model.isExportSheetPresented) {
-            RecordingExportSheetView(model: model)
-        }
-        .alert("Couldn’t Save Project", isPresented: $model.isSaveErrorPresented) {
-            Button("OK", role: .cancel) {
-                model.dismissSaveError()
+            .onChange(of: model.selectedSegmentID) { _, nextSegmentID in
+                if nextSegmentID != nil {
+                    focusWorkspace()
+                }
             }
-        } message: {
-            Text(model.saveErrorMessage ?? "")
-        }
+            .onChange(of: undoManager) { _, nextUndoManager in
+                model.observeUndoManager(nextUndoManager)
+            }
+            .onKeyPress(.space, phases: .down) { _ in
+                model.togglePlayPause()
+                return .handled
+            }
+            .onKeyPress(characters: CharacterSet(charactersIn: "jJkKlL"), phases: .down) { press in
+                handleShuttleKey(press)
+            }
+            .onKeyPress(.leftArrow, phases: [.down, .repeat]) { press in
+                if press.modifiers.contains(.shift) {
+                    model.step(bySeconds: -1.0)
+                } else {
+                    model.step(byFrames: -1)
+                }
+                return .handled
+            }
+            .onKeyPress(.rightArrow, phases: [.down, .repeat]) { press in
+                if press.modifiers.contains(.shift) {
+                    model.step(bySeconds: 1.0)
+                } else {
+                    model.step(byFrames: 1)
+                }
+                return .handled
+            }
+            .onKeyPress(characters: CharacterSet(charactersIn: "iIoO"), phases: .down) { press in
+                handleTrimKey(press)
+            }
+            .onKeyPress(.escape, phases: .down) { _ in
+                guard model.selectedSegmentID != nil || model.isTrimSelected else { return .ignored }
+                model.clearSelection()
+                return .handled
+            }
+            .onKeyPress(.delete, phases: .down) { _ in
+                guard canDeleteSelectedSegment else { return .ignored }
+                deleteSelectedSegmentIfPossible()
+                return .handled
+            }
+            .onKeyPress(.deleteForward, phases: .down) { _ in
+                guard canDeleteSelectedSegment else { return .ignored }
+                deleteSelectedSegmentIfPossible()
+                return .handled
+            }
+            .onKeyPress(characters: CharacterSet(charactersIn: "zZ"), phases: .down) { press in
+                handleZKey(press)
+            }
     }
 
     @ViewBuilder
@@ -212,6 +258,23 @@ struct RecordingEditorWorkspaceView: View {
                     .strokeBorder(.orange.opacity(0.35), lineWidth: 1)
             }
         }
+    }
+
+    private var canDeleteSelectedSegment: Bool {
+        model.selectedSegmentID != nil
+            && !model.isExportSheetPresented
+            && !model.isSaveErrorPresented
+    }
+
+    private func focusWorkspace() {
+        if !isWorkspaceFocused {
+            isWorkspaceFocused = true
+        }
+    }
+
+    private func deleteSelectedSegmentIfPossible() {
+        guard canDeleteSelectedSegment else { return }
+        model.deleteSelectedSegment(undoManager: undoManager)
     }
 
     private var subtitleText: String {

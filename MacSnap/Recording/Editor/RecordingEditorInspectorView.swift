@@ -4,7 +4,13 @@ import SwiftUI
 /// segment's controls when a block is selected, and trim fields when a trim handle is selected.
 struct RecordingEditorInspectorView: View {
     let model: RecordingEditorModel
+    let onFocusWorkspace: () -> Void
     @Environment(\.undoManager) private var undoManager
+
+    init(model: RecordingEditorModel, onFocusWorkspace: @escaping () -> Void = {}) {
+        self.model = model
+        self.onFocusWorkspace = onFocusWorkspace
+    }
 
     @State private var zoomLevelDraft = RecordingTimelineEditor.defaultNewSegmentZoomLevel
     @State private var paddingDraft = 0.06
@@ -165,13 +171,16 @@ struct RecordingEditorInspectorView: View {
             HStack(spacing: 8) {
                 Button("Add Zoom") {
                     model.addSegmentAtPlayhead(undoManager: undoManager)
+                    onFocusWorkspace()
                 }
-                .help("Add a zoom segment at the playhead (Z)")
+                .disabled(!model.canAddZoomSegment)
+                .help(model.addZoomHelpText)
                 if model.eventLog != nil {
                     Button("Auto-Detect") {
-                        model.resetAutoSegments(undoManager: undoManager)
+                        model.autoDetectSegments(undoManager: undoManager)
+                        onFocusWorkspace()
                     }
-                    .help("Re-plan zoom segments from recorded activity")
+                    .help("Re-detect auto zoom segments from recorded activity, keeping manual and edited ones")
                 }
             }
             .padding(.top, 2)
@@ -284,6 +293,7 @@ struct RecordingEditorInspectorView: View {
             }
             Button("Center Focus", systemImage: "scope") {
                 model.setSegmentFocus(.center, for: segment.id, undoManager: undoManager)
+                onFocusWorkspace()
             }
         } header: {
             Text("Focus")
@@ -296,6 +306,7 @@ struct RecordingEditorInspectorView: View {
         Section {
             Button("Delete Segment", systemImage: "trash", role: .destructive) {
                 model.deleteSegment(id: segment.id, undoManager: undoManager)
+                onFocusWorkspace()
             }
             .help("Delete the selected zoom segment (Delete)")
         } footer: {
@@ -441,6 +452,7 @@ struct RecordingEditorInspectorView: View {
                 } else {
                     onPreviewChange(value.wrappedValue)
                     model.commitInteractiveEdit(actionName: actionName, undoManager: undoManager)
+                    onFocusWorkspace()
                 }
             }
             .labelsHidden()

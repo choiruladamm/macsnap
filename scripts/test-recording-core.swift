@@ -5118,6 +5118,7 @@ private func testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: URL?) async 
 
         // Build clean visual snapshot model with real thumbnails, waveform, 2 segments, trim, and Ocean frame style
         let snapModel = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { snapModel.tearDown() }
         let seg1 = ZoomSegment(startTime: 1.4, endTime: 3.3, zoomLevel: 2.2, focus: ZoomFocusPoint(x: 0.20, y: 0.25), source: .manual)
         let seg2 = ZoomSegment(startTime: 3.9, endTime: 5.1, zoomLevel: 1.8, focus: ZoomFocusPoint(x: 0.72, y: 0.68), source: .click)
         var snapProject = RecordingEditProject(
@@ -5169,7 +5170,41 @@ private func testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: URL?) async 
             appearance: .darkAqua,
             to: editorScreenshotDir.appending(path: "03-export-sheet-gif-dark.png")
         )
-        print("  Saved 3 F8c editor screenshots to \(editorScreenshotDir.path(percentEncoded: false))")
+
+        // Variant showing selection on a non-first (middle) segment across a 3-segment zoom track.
+        let multiSegModel = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { multiSegModel.tearDown() }
+        let segA = ZoomSegment(startTime: 0.6, endTime: 1.7, zoomLevel: 1.6, focus: ZoomFocusPoint(x: 0.25, y: 0.30), source: .click)
+        let segB = ZoomSegment(startTime: 2.2, endTime: 3.6, zoomLevel: 2.2, focus: ZoomFocusPoint(x: 0.56, y: 0.44), source: .manual)
+        let segC = ZoomSegment(startTime: 4.1, endTime: 5.2, zoomLevel: 1.8, focus: ZoomFocusPoint(x: 0.78, y: 0.66), source: .typing)
+        var multiSegProject = snapProject
+        multiSegProject.segments = [segA, segB, segC]
+        multiSegProject = multiSegProject.clamped(to: duration)
+        multiSegModel.configureForTesting(
+            duration: duration,
+            sourceSize: CGSize(width: 960, height: 540),
+            eventLog: log,
+            project: multiSegProject,
+            thumbnails: thumbs,
+            waveformSamples: waveform
+        )
+        multiSegModel.selectSegment(segB.id)
+        multiSegModel.seek(to: 2.9)
+
+        let multiSegView = RecordingEditorWorkspaceView(model: multiSegModel, previewSnapshotImage: previewCGImage)
+        try renderOffscreenView(
+            multiSegView,
+            size: CGSize(width: 1120, height: 700),
+            appearance: .aqua,
+            to: editorScreenshotDir.appending(path: "04-editor-selected-second-segment-light.png")
+        )
+        try renderOffscreenView(
+            multiSegView,
+            size: CGSize(width: 1120, height: 700),
+            appearance: .darkAqua,
+            to: editorScreenshotDir.appending(path: "05-editor-selected-second-segment-dark.png")
+        )
+        print("  Saved 5 editor screenshots to \(editorScreenshotDir.path(percentEncoded: false))")
     }
 
     editor.tearDown()
@@ -11538,6 +11573,222 @@ private func testPostStopCardIssue79(screenshotDir: URL?) async throws {
     }
 }
 
+private func testZoomSegmentEditingIssue77() throws {
+    print("Running testZoomSegmentEditingIssue77...")
+
+    // 1. Hit-testing across 3 segments at distinct offsets along the track.
+    do {
+        let trackWidth = 600.0
+        let totalDuration = 12.0
+        let segA = ZoomSegment(startTime: 1.0, endTime: 2.5, zoomLevel: 1.8, focus: .center, source: .click)
+        let segB = ZoomSegment(startTime: 4.5, endTime: 7.0, zoomLevel: 2.0, focus: .center, source: .manual)
+        let segC = ZoomSegment(startTime: 9.0, endTime: 11.0, zoomLevel: 1.7, focus: .center, source: .typing)
+        let segments = [segA, segB, segC]
+
+        let frameA = RecordingZoomTrackGeometry.blockFrame(for: segA, trackWidth: trackWidth, totalDuration: totalDuration)
+        let frameB = RecordingZoomTrackGeometry.blockFrame(for: segB, trackWidth: trackWidth, totalDuration: totalDuration)
+        let frameC = RecordingZoomTrackGeometry.blockFrame(for: segC, trackWidth: trackWidth, totalDuration: totalDuration)
+
+        checkApprox(frameA.minX, 50.0, "#77: segment A starts at x=50")
+        checkApprox(frameA.width, 75.0, "#77: segment A width is 75")
+        checkApprox(frameB.minX, 225.0, "#77: segment B starts at x=225")
+        checkApprox(frameB.width, 125.0, "#77: segment B width is 125")
+        checkApprox(frameC.minX, 450.0, "#77: segment C starts at x=450")
+        checkApprox(frameC.width, 100.0, "#77: segment C width is 100")
+
+        // Empty track start must never hit a later segment.
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 10.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == nil,
+            "#77: tap at empty track start hits no segment"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 49.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == nil,
+            "#77: tap just before segment A hits no segment"
+        )
+
+        // Each segment body and resize edge resolves to the block drawn under the pointer.
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 85.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == .body(segA.id),
+            "#77: tap over segment A hits segment A"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 52.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == .leadingResize(segA.id),
+            "#77: tap on segment A leading edge hits segment A leading resize"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 123.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == .trailingResize(segA.id),
+            "#77: tap on segment A trailing edge hits segment A trailing resize"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 175.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == nil,
+            "#77: tap in gap between A and B hits no segment"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 280.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == .body(segB.id),
+            "#77: tap over segment B hits segment B"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 228.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == .leadingResize(segB.id),
+            "#77: tap on segment B leading edge hits segment B leading resize"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 347.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == .trailingResize(segB.id),
+            "#77: tap on segment B trailing edge hits segment B trailing resize"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 400.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == nil,
+            "#77: tap in gap between B and C hits no segment"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 500.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == .body(segC.id),
+            "#77: tap over segment C hits segment C"
+        )
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: 580.0, segments: segments, trackWidth: trackWidth, totalDuration: totalDuration) == nil,
+            "#77: tap after segment C hits no segment"
+        )
+
+        // Minimum-width block near the end stays clamped inside 0...trackWidth and retains a draggable body.
+        let tailSeg = ZoomSegment(startTime: 59.65, endTime: 60.0, zoomLevel: 1.8, focus: .center, source: .manual)
+        let tailFrame = RecordingZoomTrackGeometry.blockFrame(for: tailSeg, trackWidth: 600.0, totalDuration: 60.0)
+        checkApprox(tailFrame.width, RecordingZoomTrackGeometry.minimumBlockWidth, "#77: short tail block uses minimum width")
+        check(tailFrame.maxX <= 600.0 + 1e-9, "#77: short tail block stays within track bounds")
+        let tailMid = tailFrame.minX + tailFrame.width * 0.5
+        check(
+            RecordingZoomTrackGeometry.hitTest(x: tailMid, segments: [tailSeg], trackWidth: 600.0, totalDuration: 60.0) == .body(tailSeg.id),
+            "#77: minimum-width block keeps a draggable body region"
+        )
+    }
+
+    // 2. Auto-Detect preserves manual and user-edited segments and is undoable.
+    do {
+        let fixturesDir = recordingFixturesDirectory()
+        let logData = try Data(contentsOf: fixturesDir.appending(path: "topbar-hover-nav-26s.events.json"))
+        let log = try RecordingEventLog.decodeJSON(logData)
+        let duration = log.video.duration
+        let sourceSize = CGSize(width: log.video.width, height: log.video.height)
+        let masterURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue77-autodetect-\(UUID().uuidString).mp4")
+
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = RecordingEditorModel(masterVideoURL: masterURL, defaultConfig: .default, persistsToDisk: false)
+        defer { model.tearDown(undoManager: undoManager) }
+        model.configureForTesting(duration: duration, sourceSize: sourceSize, eventLog: log)
+
+        // Add a manual segment and edit one auto segment; delete another unedited auto segment.
+        model.seek(to: duration - 0.6)
+        guard let manual = model.addSegmentAtPlayhead(undoManager: undoManager),
+              let firstAuto = model.project.segments.first(where: { !$0.isKeptOnReplan }) else {
+            check(false, "#77: need manual and auto segments for Auto-Detect test")
+            return
+        }
+        model.setSegmentZoomLevel(2.5, for: firstAuto.id, undoManager: undoManager)
+        guard let editedAuto = model.project.segments.first(where: { $0.id == firstAuto.id }) else {
+            check(false, "#77: edited auto segment should remain present")
+            return
+        }
+        if let removableAuto = model.project.segments.first(where: { !$0.isKeptOnReplan }) {
+            model.deleteSegment(id: removableAuto.id, undoManager: undoManager)
+        }
+        let beforeAutoDetect = model.project
+        model.selectSegment(manual.id)
+
+        model.autoDetectSegments(undoManager: undoManager)
+        let afterAutoDetect = model.project
+        check(afterAutoDetect.segments.contains(manual), "#77: Auto-Detect keeps manually added segment unchanged")
+        check(afterAutoDetect.segments.contains(editedAuto), "#77: Auto-Detect keeps user-edited auto segment unchanged")
+        check(model.selectedSegmentID == manual.id, "#77: Auto-Detect keeps selection on preserved manual segment")
+        check(
+            afterAutoDetect.segments.contains(where: { !$0.isKeptOnReplan }),
+            "#77: Auto-Detect restores fresh auto segments in remaining gaps"
+        )
+        check(
+            !afterAutoDetect.segments.indices.dropFirst().contains { afterAutoDetect.segments[$0].startTime < afterAutoDetect.segments[$0 - 1].endTime - 1e-9 },
+            "#77: Auto-Detect produces non-overlapping segments"
+        )
+        check(undoManager.undoActionName == "Auto-Detect Zoom Segments", "#77: Auto-Detect undo action name describes behavior (got \(undoManager.undoActionName))")
+
+        undoManager.undo()
+        check(model.project == beforeAutoDetect, "#77: Undo reverses Auto-Detect cleanly")
+        undoManager.redo()
+        check(model.project == afterAutoDetect, "#77: Redo re-applies Auto-Detect cleanly")
+    }
+
+    // 3. Deleting the selected (non-first) segment is undoable and restores selection on undo.
+    do {
+        let masterURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue77-delete-\(UUID().uuidString).mp4")
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { model.tearDown(undoManager: undoManager) }
+
+        let segA = ZoomSegment(startTime: 0.5, endTime: 2.0, zoomLevel: 1.6, focus: .center, source: .click)
+        let segB = ZoomSegment(startTime: 3.0, endTime: 5.0, zoomLevel: 2.1, focus: .center, source: .manual)
+        let segC = ZoomSegment(startTime: 6.5, endTime: 8.5, zoomLevel: 1.8, focus: .center, source: .typing)
+        let project = RecordingEditProject(segments: [segA, segB, segC], trimRange: .full(duration: 10.0))
+        model.configureForTesting(duration: 10.0, project: project)
+
+        // No-op when nothing is selected.
+        model.deleteSelectedSegment(undoManager: undoManager)
+        check(model.project.segments.count == 3 && !undoManager.canUndo, "#77: Delete with no selection is a no-op")
+
+        model.selectSegment(segB.id)
+        model.deleteSelectedSegment(undoManager: undoManager)
+        check(model.project.segments.map(\.id) == [segA.id, segC.id], "#77: Delete removes selected non-first segment only")
+        check(model.selectedSegmentID == nil, "#77: Delete clears selection")
+        check(undoManager.undoActionName == "Delete Zoom Segment", "#77: Delete registers undo action name")
+
+        undoManager.undo()
+        check(model.project.segments.map(\.id) == [segA.id, segB.id, segC.id], "#77: Undo restores deleted segment")
+        check(model.selectedSegmentID == segB.id, "#77: Undo restores segment selection")
+
+        undoManager.redo()
+        check(model.project.segments.map(\.id) == [segA.id, segC.id], "#77: Redo deletes segment again")
+    }
+
+    // 4. Add Zoom moves playhead when landing away from playhead and disables when no gap exists.
+    do {
+        let masterURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-issue77-addzoom-\(UUID().uuidString).mp4")
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { model.tearDown(undoManager: undoManager) }
+
+        let existing = ZoomSegment(startTime: 1.0, endTime: 4.0, zoomLevel: 1.8, focus: .center, source: .click)
+        let project = RecordingEditProject(segments: [existing], trimRange: .full(duration: 10.0))
+        model.configureForTesting(duration: 10.0, project: project)
+
+        // Playhead inside existing segment -> new segment lands in next gap [4.0, 6.0] and playhead jumps to 4.0.
+        model.seek(to: 2.0)
+        check(model.canAddZoomSegment, "#77: Add Zoom enabled when gaps exist")
+        let afterSeg = model.addSegmentAtPlayhead(undoManager: undoManager)
+        check(afterSeg != nil, "#77: Add Zoom inserts segment in next available gap")
+        if let afterSeg {
+            checkApprox(afterSeg.startTime, 4.0, "#77: new segment lands at 4.0")
+            checkApprox(model.currentTime, 4.0, "#77: playhead moves to new segment start when landing away from playhead")
+            check(model.selectedSegmentID == afterSeg.id, "#77: new segment is selected")
+        }
+
+        // Playhead inside open gap -> new segment lands at playhead without moving it.
+        model.seek(to: 7.5)
+        let inGapSeg = model.addSegmentAtPlayhead(undoManager: undoManager)
+        if let inGapSeg {
+            checkApprox(inGapSeg.startTime, 7.5, "#77: new segment in open gap starts at playhead")
+            checkApprox(model.currentTime, 7.5, "#77: playhead stays put when new segment covers it")
+        }
+
+        // Timeline completely full -> Add Zoom disabled with descriptive tooltip and returns nil.
+        let fullSeg = ZoomSegment(startTime: 0.0, endTime: 6.0, zoomLevel: 1.8, focus: .center, source: .manual)
+        let fullProject = RecordingEditProject(segments: [fullSeg], trimRange: .full(duration: 6.0))
+        model.configureForTesting(duration: 6.0, project: fullProject)
+        check(!RecordingTimelineEditor.hasAvailableSegmentGap(in: fullProject, totalDuration: 6.0), "#77: full timeline reports no available gap")
+        check(!model.canAddZoomSegment, "#77: canAddZoomSegment is false when no gap exists")
+        check(model.addZoomHelpText.localizedStandardContains("no room"), "#77: disabled Add Zoom tooltip explains why (got \(model.addZoomHelpText))")
+        let noneAdded = model.addSegmentAtPlayhead(undoManager: undoManager)
+        check(noneAdded == nil, "#77: addSegmentAtPlayhead returns nil when no gap exists")
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -11628,6 +11879,7 @@ struct RecordingCoreTestRunner {
             try await testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: editorScreenshotDir)
             try testEditorPolishIssue50(screenshotDir: polishScreenshotDir)
             try testExportSheetIssue81(screenshotDir: exportSheetScreenshotDir)
+            try testZoomSegmentEditingIssue77()
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
