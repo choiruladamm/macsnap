@@ -20,6 +20,7 @@ enum AppPreferences {
     static let recordingExportCodecKey = "recordingExportCodec"
     static let recordingExportResolutionKey = "recordingExportResolution"
     static let recordingFrameStyleEnabledKey = "recordingFrameStyleEnabled"
+    static let recordingShowControlsKey = "recordingShowControls"
 
     static let defaultCopyToClipboard = true
     static let defaultPlayCaptureSound = true
@@ -38,6 +39,7 @@ enum AppPreferences {
     static let defaultRecordingExportCodec = RecordingExportCodec.h264
     static let defaultRecordingExportResolution = RecordingExportResolution.source
     static let defaultRecordingFrameStyleEnabled = false
+    static let defaultRecordingShowControls = true
 
     static var copyToClipboard: Bool {
         bool(forKey: copyToClipboardKey, default: defaultCopyToClipboard)
@@ -112,6 +114,10 @@ enum AppPreferences {
 
     static var recordingFrameStyleEnabled: Bool {
         bool(forKey: recordingFrameStyleEnabledKey, default: defaultRecordingFrameStyleEnabled)
+    }
+
+    static var recordingShowControls: Bool {
+        bool(forKey: recordingShowControlsKey, default: defaultRecordingShowControls)
     }
 
     static var recordingExportConfig: RecordingExportConfig {

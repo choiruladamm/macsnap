@@ -18,6 +18,7 @@ swiftc \
   -parse-as-library \
   "$ROOT_DIR/MacSnap/AppPreferences.swift" \
   "$ROOT_DIR/MacSnap/Notifier.swift" \
+  "$ROOT_DIR/MacSnap/Clipboard.swift" \
   "$ROOT_DIR/MacSnap/SaveFolderValidationError.swift" \
   "$ROOT_DIR/MacSnap/SaveFolder.swift" \
   "$ROOT_DIR/MacSnap/SaveFolderStore.swift" \
@@ -30,6 +31,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCoordinateMapper.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineClock.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLogWriter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineSegment.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomSensitivity.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomStyle.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomFocusPoint.swift" \
@@ -69,6 +71,11 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPhase.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPanel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopModel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopHoverTracker.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopNotice.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopCardBackground.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopExportOptions.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPreview.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopController.swift" \
   "$ROOT_DIR/MacSnap/Recording/InputMonitoringPermission.swift" \
@@ -82,6 +89,15 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/RecordingEventMonitor.swift" \
   "$ROOT_DIR/MacSnap/Recording/ScreenRecordingSession.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDPanel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingSurfaceEnvironment.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDButtonStyle.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDBackground.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDStatusView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDDiscardConfirmation.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDHostView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/HUD/RecordingHUDController.swift" \
   "$ROOT_DIR/MacSnap/Recording/MenuBarLabel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWindow.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorCoordinator.swift" \

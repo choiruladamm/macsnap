@@ -10,7 +10,10 @@ enum Hotkeys {
         .toggleShelf,
     ]
 
-    private static let allNames: [KeyboardShortcuts.Name] = alwaysEnabledNames + [.stopRecording]
+    /// Live only while a recording is active.
+    private static let recordingNames: [KeyboardShortcuts.Name] = [.stopRecording, .toggleRecordingControls]
+
+    private static let allNames: [KeyboardShortcuts.Name] = alwaysEnabledNames + recordingNames
 
     private static var menuGeneration = 0
     private static var isMenuOpen = false
@@ -35,10 +38,20 @@ enum Hotkeys {
         KeyboardShortcuts.onKeyUp(for: .recordScreen) {
             Task { await RecordingCoordinator.shared.start(.screen) }
         }
-        // Keep Stop Recording unregistered globally while idle; enable it only during active recording.
-        KeyboardShortcuts.disable(.stopRecording)
+        // Keep recording hotkeys unregistered globally while idle; enable them only during active recording.
+        KeyboardShortcuts.disable(recordingNames)
         KeyboardShortcuts.onKeyUp(for: .stopRecording) {
             Task { await RecordingCoordinator.shared.stop() }
+        }
+        KeyboardShortcuts.onKeyUp(for: .toggleRecordingControls) {
+            RecordingCoordinator.shared.toggleControls()
+        }
+        RecordingHUDController.shared.shortcutHint = { action in
+            let name: KeyboardShortcuts.Name = switch action {
+            case .stop: .stopRecording
+            case .toggleControls: .toggleRecordingControls
+            }
+            return KeyboardShortcuts.getShortcut(for: name)?.description
         }
         KeyboardShortcuts.onKeyUp(for: .grabText) {
             Task { await GrabText.fromArea() }
@@ -64,9 +77,9 @@ enum Hotkeys {
     static func setStopRecordingEnabled(_ enabled: Bool) {
         isStopRecordingEnabled = enabled
         if enabled, !isMenuOpen {
-            KeyboardShortcuts.enable(.stopRecording)
+            KeyboardShortcuts.enable(recordingNames)
         } else {
-            KeyboardShortcuts.disable(.stopRecording)
+            KeyboardShortcuts.disable(recordingNames)
         }
     }
 
@@ -90,7 +103,7 @@ enum Hotkeys {
                     isMenuOpen = false
                     KeyboardShortcuts.enable(alwaysEnabledNames)
                     if isStopRecordingEnabled {
-                        KeyboardShortcuts.enable(.stopRecording)
+                        KeyboardShortcuts.enable(recordingNames)
                     }
                 }
             }

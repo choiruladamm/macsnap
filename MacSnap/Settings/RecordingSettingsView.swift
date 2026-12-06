@@ -12,6 +12,9 @@ struct RecordingSettingsView: View {
     @AppStorage(AppPreferences.recordingCountdownKey)
     private var countdownEnabled = AppPreferences.defaultRecordingCountdown
 
+    @AppStorage(AppPreferences.recordingShowControlsKey)
+    private var showRecordingControls = AppPreferences.defaultRecordingShowControls
+
     @AppStorage(AppPreferences.recordingFrameRateKey)
     private var frameRateRawValue = AppPreferences.defaultRecordingFrameRate.rawValue
 
@@ -88,6 +91,11 @@ struct RecordingSettingsView: View {
                 Toggle(isOn: $countdownEnabled) {
                     Text("3-second countdown")
                     Text("Show 3-2-1 before recording starts")
+                }
+
+                Toggle(isOn: $showRecordingControls) {
+                    Text("Show recording controls")
+                    Text("Floating timer with pause, restart, discard, and stop. Never appears in the video.")
                 }
             }
 

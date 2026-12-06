@@ -161,89 +161,111 @@ private func generateSyntheticMP4(
 
     var nextVideoFrame = 0
     var nextAudioSample = 0
+    var didFinishVideo = false
+    var didFinishAudio = audioInput == nil
+    let stallClock = ContinuousClock()
+    var lastProgress = stallClock.now
 
     // Interleave video and audio appends so AVAssetWriter never stalls waiting on one track.
-    while nextVideoFrame < frameCount || (audioInput != nil && nextAudioSample < totalAudioSamples) {
+    while !didFinishVideo || !didFinishAudio {
         var didWork = false
+        if writer.status == .failed {
+            throw writer.error ?? NSError(domain: "SyntheticVideo", code: 11, userInfo: [NSLocalizedDescriptionKey: "Writer failed"])
+        }
 
-        if nextVideoFrame < frameCount && videoInput.isReadyForMoreMediaData {
-            autoreleasepool {
-                var pixelBufferOut: CVPixelBuffer?
-                let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
-                if status == kCVReturnSuccess, let pixelBuffer = pixelBufferOut {
-                    CVPixelBufferLockBaseAddress(pixelBuffer, [])
-                    if let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) {
-                        let dstBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-                        let dst = baseAddress.assumingMemoryBound(to: UInt8.self)
-                        if renderWorkspacePattern {
-                            baseImageBytes.withUnsafeBytes { srcRaw in
-                                guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        if !didFinishVideo && videoInput.isReadyForMoreMediaData {
+            if nextVideoFrame < frameCount {
+                autoreleasepool {
+                    var pixelBufferOut: CVPixelBuffer?
+                    let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
+                    if status == kCVReturnSuccess, let pixelBuffer = pixelBufferOut {
+                        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+                        if let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                            let dstBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                            let dst = baseAddress.assumingMemoryBound(to: UInt8.self)
+                            if renderWorkspacePattern {
+                                baseImageBytes.withUnsafeBytes { srcRaw in
+                                    guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                                    for y in 0..<height {
+                                        memcpy(dst.advanced(by: y * dstBytesPerRow), src.advanced(by: y * baseBytesPerRow), baseBytesPerRow)
+                                    }
+                                }
+                                // Draw a crisp animated progress indicator bar along the bottom edge.
+                                let barHeight = max(6, height / 60)
+                                let barYStart = height - barHeight - max(8, height / 45)
+                                let progressW = Int(Double(width - 80) * (Double(nextVideoFrame) / Double(max(1, frameCount - 1))))
+                                for y in barYStart..<(barYStart + barHeight) {
+                                    let row = y * dstBytesPerRow
+                                    for x in 40..<(40 + progressW) {
+                                        let off = row + x * 4
+                                        dst[off + 0] = 245 // B
+                                        dst[off + 1] = 175 // G
+                                        dst[off + 2] = 65  // R
+                                        dst[off + 3] = 255 // A
+                                    }
+                                }
+                            } else {
+                                let shade = UInt8((nextVideoFrame * 7) % 255)
                                 for y in 0..<height {
-                                    memcpy(dst.advanced(by: y * dstBytesPerRow), src.advanced(by: y * baseBytesPerRow), baseBytesPerRow)
-                                }
-                            }
-                            // Draw a crisp animated progress indicator bar along the bottom edge.
-                            let barHeight = max(6, height / 60)
-                            let barYStart = height - barHeight - max(8, height / 45)
-                            let progressW = Int(Double(width - 80) * (Double(nextVideoFrame) / Double(max(1, frameCount - 1))))
-                            for y in barYStart..<(barYStart + barHeight) {
-                                let row = y * dstBytesPerRow
-                                for x in 40..<(40 + progressW) {
-                                    let off = row + x * 4
-                                    dst[off + 0] = 245 // B
-                                    dst[off + 1] = 175 // G
-                                    dst[off + 2] = 65  // R
-                                    dst[off + 3] = 255 // A
-                                }
-                            }
-                        } else {
-                            let shade = UInt8((nextVideoFrame * 7) % 255)
-                            for y in 0..<height {
-                                let rowStart = y * dstBytesPerRow
-                                for x in 0..<width {
-                                    let offset = rowStart + x * 4
-                                    dst[offset + 0] = shade
-                                    dst[offset + 1] = 120
-                                    dst[offset + 2] = 200
-                                    dst[offset + 3] = 255
+                                    let rowStart = y * dstBytesPerRow
+                                    for x in 0..<width {
+                                        let offset = rowStart + x * 4
+                                        dst[offset + 0] = shade
+                                        dst[offset + 1] = 120
+                                        dst[offset + 2] = 200
+                                        dst[offset + 3] = 255
+                                    }
                                 }
                             }
                         }
+                        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+                        let pts = CMTime(value: CMTimeValue(nextVideoFrame), timescale: CMTimeScale(fps))
+                        _ = adaptor.append(pixelBuffer, withPresentationTime: pts)
                     }
-                    CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-                    let pts = CMTime(value: CMTimeValue(nextVideoFrame), timescale: CMTimeScale(fps))
-                    _ = adaptor.append(pixelBuffer, withPresentationTime: pts)
                 }
+                nextVideoFrame += 1
+            } else {
+                videoInput.markAsFinished()
+                didFinishVideo = true
             }
-            nextVideoFrame += 1
             didWork = true
         }
 
-        if let audioInput,
-           let formatDesc = audioFormatDesc,
-           nextAudioSample < totalAudioSamples,
+        if !didFinishAudio,
+           let audioInput,
            audioInput.isReadyForMoreMediaData {
-            let chunkCount = min(audioSamplesPerChunk, totalAudioSamples - nextAudioSample)
-            if let sampleBuffer = makeToneSampleBuffer(
-                startSample: nextAudioSample,
-                sampleCount: chunkCount,
-                sampleRate: sampleRate,
-                frequencyHz: 440.0,
-                formatDescription: formatDesc
-            ) {
-                _ = audioInput.append(sampleBuffer)
+            if nextAudioSample < totalAudioSamples, let formatDesc = audioFormatDesc {
+                let chunkCount = min(audioSamplesPerChunk, totalAudioSamples - nextAudioSample)
+                if let sampleBuffer = makeToneSampleBuffer(
+                    startSample: nextAudioSample,
+                    sampleCount: chunkCount,
+                    sampleRate: sampleRate,
+                    frequencyHz: 440.0,
+                    formatDescription: formatDesc
+                ) {
+                    _ = audioInput.append(sampleBuffer)
+                }
+                nextAudioSample += chunkCount
+            } else {
+                audioInput.markAsFinished()
+                didFinishAudio = true
             }
-            nextAudioSample += chunkCount
             didWork = true
         }
 
-        if !didWork {
+        if didWork {
+            lastProgress = stallClock.now
+        } else {
+            // Fail instead of hanging the whole run when the writer stops accepting data.
+            if stallClock.now - lastProgress > .seconds(15) {
+                writer.cancelWriting()
+                throw NSError(domain: "SyntheticVideo", code: 12, userInfo: [NSLocalizedDescriptionKey:
+                    "Synthetic MP4 writer stalled for 15 s (video \(nextVideoFrame)/\(frameCount), audio \(nextAudioSample)/\(totalAudioSamples)) at \(url.lastPathComponent)"])
+            }
             try await Task.sleep(for: .milliseconds(2))
         }
     }
 
-    videoInput.markAsFinished()
-    audioInput?.markAsFinished()
     let endTime = CMTime(value: CMTimeValue(frameCount), timescale: CMTimeScale(fps))
     writer.endSession(atSourceTime: endTime)
     await writer.finishWriting()
@@ -5804,9 +5826,14 @@ private func generateSyntheticVFRMP4(
     var nextAudioSample = 0
     var didFinishVideo = false
     var didFinishAudio = audioInput == nil
+    let stallClock = ContinuousClock()
+    var lastProgress = stallClock.now
 
     while !didFinishVideo || !didFinishAudio {
         var didWork = false
+        if writer.status == .failed {
+            throw writer.error ?? NSError(domain: "SyntheticVFR", code: 5, userInfo: [NSLocalizedDescriptionKey: "VFR writer failed"])
+        }
 
         if !didFinishVideo, videoInput.isReadyForMoreMediaData {
             if nextVideoIdx < frameTimestamps.count {
@@ -5903,7 +5930,14 @@ private func generateSyntheticVFRMP4(
             }
         }
 
-        if !didWork {
+        if didWork {
+            lastProgress = stallClock.now
+        } else {
+            if stallClock.now - lastProgress > .seconds(15) {
+                writer.cancelWriting()
+                throw NSError(domain: "SyntheticVFR", code: 6, userInfo: [NSLocalizedDescriptionKey:
+                    "Synthetic VFR writer stalled for 15 s (video \(nextVideoIdx)/\(frameTimestamps.count), audio \(nextAudioSample)/\(totalAudioSamples)) at \(url.lastPathComponent)"])
+            }
             try await Task.sleep(for: .milliseconds(2))
         }
     }
@@ -6708,6 +6742,1152 @@ private func testEditorPolishIssue50(screenshotDir: URL?) throws {
     print("  Saved #50 editor screenshots to \(screenshotDir.path(percentEncoded: false))")
 }
 
+// MARK: - Issue #47: pause, restart, discard, recording controls
+
+private func testPauseTimeShiftingIssue47() {
+    print("Running testPauseTimeShiftingIssue47...")
+
+    let writer = RecordingEventLogWriter()
+    writer.setFallbackStart(hostTime: 100.0)
+    writer.recordVideoFrame(ptsSeconds: 100.0)
+    let point = RecordingCoordinateMapper.MappedPoint(x: 10, y: 10, insideFrame: true)
+
+    writer.appendMouseDown(hostTime: 101.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendCursorSample(hostTime: 101.5, mappedPoint: point)
+    // Paused from t1 = 102 to t2 = 105.
+    writer.appendMouseDown(hostTime: 103.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendKeyDownTiming(hostTime: 104.0)
+    writer.appendCursorSample(hostTime: 103.5, mappedPoint: point)
+    writer.appendGeometryUpdate(
+        hostTime: 104.5,
+        sourceRectCG: CGRect(x: 50, y: 50, width: 640, height: 360),
+        displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    writer.appendMouseDown(hostTime: 106.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendCursorSample(hostTime: 106.5, mappedPoint: point)
+    writer.recordPause(fromHostTime: 102.0, toHostTime: 105.0)
+
+    checkApprox(writer.totalPausedSeconds, 3.0, "#47: paused duration is t2 - t1")
+    check(writer.unpausedHostTime(103.0) == nil, "#47: host time inside a pause has no output time")
+    checkApprox(writer.unpausedHostTime(103.0, clampInsidePause: true) ?? -1, 102.0, "#47: clamped pause time maps to the resume point")
+    checkApprox(writer.unpausedHostTime(106.0) ?? -1, 103.0, "#47: host time after a pause shifts back by t2 - t1")
+
+    let log = writer.buildLog(
+        videoFileName: "paused.mp4",
+        source: .init(
+            mode: .screen,
+            displayID: 1,
+            windowID: nil,
+            windowTitle: nil,
+            applicationName: nil,
+            initialGeometry: .init(
+                t: 0,
+                sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+                displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+                scaleFactor: 2.0
+            )
+        ),
+        videoWidth: 1280,
+        videoHeight: 720,
+        targetFrameRate: 60,
+        scaleFactor: 2.0,
+        audio: .init(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false),
+        keyTimingEnabled: true,
+        encodedDuration: nil,
+        stopHostTime: 108.0
+    )
+
+    check(log.events.count == 2, "#47: events inside the pause are dropped (got \(log.events.count))")
+    checkApprox(log.events.first?.timestamp ?? -1, 1.0, "#47: event before the pause keeps its time")
+    checkApprox(log.events.last?.timestamp ?? -1, 3.0, "#47: event after the pause shifts by t2 - t1 (106 - 100 - 3)")
+    check(log.cursorSamples.count == 2, "#47: cursor samples inside the pause are dropped (got \(log.cursorSamples.count))")
+    checkApprox(log.cursorSamples.last?.t ?? -1, 3.5, "#47: cursor sample after the pause shifts back")
+    check(log.geometryUpdates.count == 2, "#47: geometry change during the pause is kept")
+    checkApprox(log.geometryUpdates.last?.t ?? -1, 2.0, "#47: geometry change during the pause applies at the resume point")
+    checkApprox(log.video.duration, 5.0, "#47: host-time duration fallback excludes paused time")
+
+    // Encoded duration of the joined file already excludes the pause and is used as is.
+    let encodedLog = writer.buildLog(
+        videoFileName: "paused.mp4",
+        source: log.source,
+        videoWidth: 1280,
+        videoHeight: 720,
+        targetFrameRate: 60,
+        scaleFactor: 2.0,
+        audio: log.audio,
+        keyTimingEnabled: true,
+        encodedDuration: 4.9,
+        stopHostTime: 108.0
+    )
+    checkApprox(encodedLog.video.duration, 4.9, "#47: encoded duration of the joined file is not shifted again")
+}
+
+private final class PausableStubSession: RecordingSession {
+    let outputURL: URL
+    var pauseCount = 0
+    var resumeCount = 0
+    var stopCount = 0
+    var discardCount = 0
+    var startHostTime: Double?
+    var segments: [RecordingTimelineSegment] = []
+
+    init(outputURL: URL) {
+        self.outputURL = outputURL
+    }
+
+    func start() async throws {
+        try Data("frames".utf8).write(to: outputURL)
+        startHostTime = RecordingTimelineClock.currentHostTimeSeconds()
+    }
+
+    func pause() async throws {
+        pauseCount += 1
+    }
+
+    func resume() async throws {
+        resumeCount += 1
+    }
+
+    func stop() async -> RecordingSessionStopResult {
+        stopCount += 1
+        return RecordingSessionStopResult(timing: .init(
+            firstVideoFramePTS: nil,
+            fallbackStartHostTime: startHostTime,
+            lastVideoFramePTS: nil,
+            recordedDuration: nil,
+            segments: segments
+        ))
+    }
+
+    func discard() async {
+        discardCount += 1
+    }
+}
+
+/// Coordinator wired to `PausableStubSession`s with counters for every side effect the tests check.
+private final class Issue47Harness {
+    var sessions: [PausableStubSession] = []
+    var selectTargetCount = 0
+    var presentedPostStop: [(URL, RecordingEventLog)] = []
+    var notifications: [(String, String)] = []
+    var showControlsCount = 0
+    var hideControlsCount = 0
+    var writer: RecordingEventLogWriter?
+    var targetExcludesOwnApp = true
+    var showsControls = true
+    var countdownEnabled = false
+    let coordinator: RecordingCoordinator
+
+    init(folder: URL) {
+        weak var weakSelf: Issue47Harness?
+        var deps = RecordingCoordinator.Dependencies(
+            hasScreenPermission: { true },
+            requestScreenPermission: {},
+            selectTarget: { mode in
+                weakSelf?.selectTargetCount += 1
+                var target = makeStubTarget(mode: mode)
+                target.excludesOwnApplication = weakSelf?.targetExcludesOwnApp ?? true
+                return target
+            },
+            recordSystemAudio: { false },
+            recordMicrophone: { false },
+            requestMicrophoneAccess: { false },
+            isCountdownEnabled: { weakSelf?.countdownEnabled ?? false },
+            recordingFrameRate: { .fps30 },
+            showCaptureNotification: { false },
+            prepareSaveFolder: { folder },
+            makeSession: { _, outputURL, _, _, _, _ in
+                let session = PausableStubSession(outputURL: outputURL)
+                weakSelf?.sessions.append(session)
+                return session
+            },
+            startEventMonitor: { _, writer, _ in
+                weakSelf?.writer = writer
+                return .init(stop: {}, isKeyTimingEnabled: { false })
+            },
+            postNotification: { title, body in weakSelf?.notifications.append((title, body)) }
+        )
+        deps.presentPostStop = { url, log, _ in weakSelf?.presentedPostStop.append((url, log)) }
+        deps.showsRecordingControls = { weakSelf?.showsControls ?? false }
+        deps.showControls = { _ in weakSelf?.showControlsCount += 1 }
+        deps.hideControls = { weakSelf?.hideControlsCount += 1 }
+        coordinator = RecordingCoordinator(dependencies: deps)
+        weakSelf = self
+    }
+}
+
+private func testCoordinatorPauseRestartDiscardIssue47() async throws {
+    print("Running testCoordinatorPauseRestartDiscardIssue47...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue47-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+    let point = RecordingCoordinateMapper.MappedPoint(x: 1, y: 1, insideFrame: true)
+
+    // --- record → pause → resume → stop ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        check(coordinator.state.isRecording, "#47: start reaches .recording")
+
+        try await Task.sleep(for: .milliseconds(30))
+        harness.writer?.appendMouseDown(hostTime: RecordingTimelineClock.currentHostTimeSeconds(), mappedPoint: point, button: .left, clickCount: 1)
+
+        await coordinator.pause()
+        check(coordinator.state.isPaused, "#47: pause() moves to .paused")
+        check(coordinator.state.acceptsStopHotkey, "#47: stop hotkey stays live while paused")
+        check(harness.sessions.first?.pauseCount == 1, "#47: pause() pauses the capture session")
+        let elapsedAtPause = coordinator.elapsedSeconds
+
+        try await Task.sleep(for: .milliseconds(150))
+        harness.writer?.appendMouseDown(hostTime: RecordingTimelineClock.currentHostTimeSeconds(), mappedPoint: point, button: .left, clickCount: 1)
+        await coordinator.pause()
+        check(harness.sessions.first?.pauseCount == 1, "#47: pause() while paused is ignored")
+
+        await coordinator.resume()
+        check(coordinator.state.isRecording, "#47: resume() returns to .recording")
+        check(harness.sessions.first?.resumeCount == 1, "#47: resume() resumes the capture session")
+        check(coordinator.elapsedSeconds == elapsedAtPause, "#47: elapsed time does not count paused time")
+
+        try await Task.sleep(for: .milliseconds(30))
+        harness.writer?.appendMouseDown(hostTime: RecordingTimelineClock.currentHostTimeSeconds(), mappedPoint: point, button: .left, clickCount: 1)
+        await coordinator.stop()
+
+        check(coordinator.state == .idle, "#47: stop after resume returns to .idle")
+        check(harness.sessions.first?.stopCount == 1, "#47: stop finalizes the session once")
+        check(harness.presentedPostStop.count == 1, "#47: stop after a pause still shows the post-stop card")
+        if let log = harness.presentedPostStop.first?.1 {
+            check(log.events.count == 2, "#47: click during the pause is dropped from the timeline (got \(log.events.count))")
+            if log.events.count == 2 {
+                let gap = log.events[1].timestamp - log.events[0].timestamp
+                check(gap < 0.12, "#47: no gap in the timeline across the pause (gap \(gap)s, paused ≥ 0.15s)")
+            }
+            check(log.video.duration < 0.2, "#47: duration excludes paused time (got \(log.video.duration))")
+        }
+    }
+
+    // --- stop while paused closes the open pause ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        await coordinator.pause()
+        try await Task.sleep(for: .milliseconds(100))
+        await coordinator.stop()
+        check(coordinator.state == .idle, "#47: stop while paused returns to .idle")
+        check(harness.presentedPostStop.count == 1, "#47: stop while paused shows the post-stop card")
+        if let log = harness.presentedPostStop.first?.1 {
+            check(log.video.duration < 0.08, "#47: open pause at stop is excluded from duration (got \(log.video.duration))")
+        }
+    }
+
+    // --- record → restart ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.area)
+        let firstURL = harness.sessions.first?.outputURL
+        await coordinator.restart()
+
+        check(coordinator.state.isRecording, "#47: restart ends in a new .recording take")
+        if case let .recording(_, mode) = coordinator.state {
+            check(mode == .area, "#47: restart keeps the source mode")
+        }
+        check(harness.selectTargetCount == 1, "#47: restart reuses the source without the picker")
+        check(harness.sessions.count == 2, "#47: restart starts a second capture session")
+        check(harness.sessions.first?.discardCount == 1, "#47: restart discards the first take")
+        check(harness.sessions.first?.stopCount == 0, "#47: discarded take is not finalized")
+        check(harness.presentedPostStop.isEmpty, "#47: restart shows no post-stop card")
+        check(coordinator.activeRecordingURL == harness.sessions.last?.outputURL, "#47: active URL is the new take")
+        if let firstURL, firstURL != harness.sessions.last?.outputURL {
+            check(!fm.fileExists(atPath: firstURL.path(percentEncoded: false)), "#47: first take's file is deleted")
+        }
+        await coordinator.stop()
+        check(harness.presentedPostStop.count == 1, "#47: stopping the restarted take shows the card once")
+    }
+
+    // --- restart runs the countdown again ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        harness.countdownEnabled = true
+        let restartTask = Task { await coordinator.restart() }
+        var sawCountdown = false
+        for _ in 0..<2000 {
+            if case .countdown = coordinator.state {
+                sawCountdown = true
+                break
+            }
+            await Task.yield()
+        }
+        check(sawCountdown, "#47: restart runs the countdown again")
+        check(harness.showControlsCount == 1, "#47: controls stay hidden during the restart countdown")
+        await coordinator.stop()
+        await restartTask.value
+        check(coordinator.state == .idle, "#47: stop during the restart countdown cancels it")
+    }
+
+    // --- record → discard deletes files ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        await coordinator.pause()
+        guard let videoURL = harness.sessions.first?.outputURL else {
+            check(false, "#47: discard test needs a session")
+            return
+        }
+        let editSidecar = RecordingFileNaming.allSidecarURLs(for: videoURL).last!
+        try Data("{}".utf8).write(to: editSidecar)
+        check(fm.fileExists(atPath: videoURL.path(percentEncoded: false)), "#47: take exists before discard")
+
+        await coordinator.discard()
+
+        check(coordinator.state == .idle, "#47: discard returns to .idle")
+        check(harness.sessions.first?.discardCount == 1, "#47: discard tears down the session without finalizing")
+        check(!fm.fileExists(atPath: videoURL.path(percentEncoded: false)), "#47: discard deletes the video")
+        for sidecar in RecordingFileNaming.allSidecarURLs(for: videoURL) {
+            check(!fm.fileExists(atPath: sidecar.path(percentEncoded: false)), "#47: discard deletes \(sidecar.lastPathComponent)")
+        }
+        check(harness.presentedPostStop.isEmpty, "#47: discard shows no post-stop card")
+        check(harness.notifications.isEmpty, "#47: discard posts no notification")
+        check(coordinator.activeRecordingURL == nil, "#47: discard clears the active URL")
+        check(harness.hideControlsCount == harness.showControlsCount, "#47: discard closes the controls")
+    }
+
+    // --- hide → show keeps recording ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        let coordinator = harness.coordinator
+        await coordinator.start(.screen)
+        check(harness.showControlsCount == 1, "#47: controls appear when recording starts")
+
+        coordinator.hideControls()
+        check(coordinator.areControlsHidden, "#47: hideControls() marks controls hidden")
+        check(harness.hideControlsCount == 1, "#47: hideControls() hides the HUD")
+        check(coordinator.state.isRecording, "#47: hiding controls keeps recording")
+
+        coordinator.toggleControls()
+        check(!coordinator.areControlsHidden, "#47: toggle brings controls back")
+        check(harness.showControlsCount == 2, "#47: showing again presents the HUD")
+        check(coordinator.state.isRecording, "#47: showing controls keeps recording")
+        check(harness.sessions.count == 1 && harness.sessions[0].stopCount == 0, "#47: hide/show never touches the session")
+
+        coordinator.hideControls()
+        await coordinator.stop()
+        check(harness.hideControlsCount == 2, "#47: controls already hidden are not hidden twice on stop")
+
+        await coordinator.start(.screen)
+        check(!coordinator.areControlsHidden, "#47: next recording shows controls again")
+        check(harness.showControlsCount == 3, "#47: next recording presents the HUD")
+        await coordinator.stop()
+        check(harness.hideControlsCount == 3, "#47: stop closes the controls")
+        coordinator.showControls()
+        check(harness.showControlsCount == 3, "#47: showControls() while idle does nothing")
+    }
+
+    // --- setting off, or a filter that would capture MacSnap: no HUD ---
+    do {
+        let harness = Issue47Harness(folder: tempDir)
+        harness.showsControls = false
+        await harness.coordinator.start(.screen)
+        harness.coordinator.showControls()
+        check(harness.showControlsCount == 0, "#47: no controls when the setting is off")
+        await harness.coordinator.stop()
+
+        let unsafe = Issue47Harness(folder: tempDir)
+        unsafe.targetExcludesOwnApp = false
+        await unsafe.coordinator.start(.screen)
+        check(unsafe.showControlsCount == 0, "#47: no controls when the capture filter does not exclude MacSnap")
+        check(unsafe.coordinator.state.isRecording, "#47: recording still runs without controls")
+        await unsafe.coordinator.stop()
+    }
+
+    // --- HUD placement ---
+    do {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 875)
+        let size = CGSize(width: 260, height: 40)
+        let top = RecordingHUDController.origin(panelSize: size, mode: .screen, sourceRect: visible, visibleFrame: visible, savedOffset: nil)
+        checkApprox(top.x, 590, "#47: HUD defaults to top center")
+        checkApprox(top.y, 875 - 12 - 40, "#47: HUD sits just below the menu bar")
+
+        let area = CGRect(x: 400, y: 300, width: 600, height: 300)
+        let aboveArea = RecordingHUDController.origin(panelSize: size, mode: .area, sourceRect: area, visibleFrame: visible, savedOffset: nil)
+        check(aboveArea.y >= area.maxY, "#47: area HUD sits outside (above) the selection")
+        let tallArea = CGRect(x: 400, y: 100, width: 600, height: 760)
+        let belowArea = RecordingHUDController.origin(panelSize: size, mode: .area, sourceRect: tallArea, visibleFrame: visible, savedOffset: nil)
+        check(belowArea.y + size.height <= tallArea.minY, "#47: area HUD falls back below the selection")
+
+        let saved = RecordingHUDController.origin(panelSize: size, mode: .window, sourceRect: visible, visibleFrame: visible, savedOffset: CGPoint(x: 5000, y: -50))
+        check(visible.insetBy(dx: 11, dy: 11).contains(CGRect(origin: saved, size: size)), "#47: remembered position is clamped to the visible frame")
+    }
+}
+
+private func testJoinPausedSegmentsIssue47() async throws {
+    print("Running testJoinPausedSegmentsIssue47...")
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appending(path: "macsnap-join-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+
+    let first = dir.appending(path: "Recording.mp4")
+    let second = dir.appending(path: "segment-1.mp4")
+    let empty = dir.appending(path: "segment-2.mp4")
+    try await generateSyntheticMP4(at: first, width: 320, height: 180, fps: 30, frameCount: 30)
+    try await generateSyntheticMP4(at: second, width: 320, height: 180, fps: 30, frameCount: 45)
+    try Data().write(to: empty)
+
+    let placements = try await ScreenRecordingSession.joinSegments([first, second, empty], into: first)
+    check(placements.count == 3 && placements[0] != nil && placements[1] != nil && placements[2] == nil,
+          "#47: joinSegments returns placements matching non-empty and empty inputs")
+
+    let asset = AVURLAsset(url: first)
+    let duration = try await asset.load(.duration).seconds
+    checkApprox(duration, 2.5, tolerance: 0.1, "#47: joined file plays both segments back to back")
+    let videoTracks = try await asset.loadTracks(withMediaType: .video)
+    check(videoTracks.count == 1, "#47: joined file keeps a single video track")
+    let leftovers = try fm.contentsOfDirectory(atPath: dir.path(percentEncoded: false)).filter { $0.contains("joining") }
+    check(leftovers.isEmpty, "#47: no temporary join file is left behind")
+}
+
+private func testPausedSegmentTimelineIssue47Review() async throws {
+    print("Running testPausedSegmentTimelineIssue47Review...")
+    let point = RecordingCoordinateMapper.MappedPoint(x: 10, y: 10, insideFrame: true)
+
+    // Static tail: segment 0's last frame is at 101.8 but Pause was clicked at 102. The joined file butts
+    // segment 1 (first frame 105) right after 1.8 s of video, so the wall-clock pause span (3 s) is wrong.
+    let writer = RecordingEventLogWriter()
+    writer.setFallbackStart(hostTime: 100.0)
+    writer.recordVideoFrame(ptsSeconds: 100.0)
+    writer.recordPause(fromHostTime: 102.0, toHostTime: 105.0)
+    writer.setSegments([
+        RecordingTimelineSegment(startHostTime: 100.0, fileOffset: 0.0, duration: 1.8),
+        RecordingTimelineSegment(startHostTime: 105.0, fileOffset: 1.8, duration: nil),
+    ])
+    checkApprox(writer.segmentVideoTime(forHostTime: 101.0) ?? -1, 1.0, "#47 review: time inside segment 0 is unchanged")
+    check(writer.segmentVideoTime(forHostTime: 101.9) == nil, "#47 review: time after segment 0's last frame is not in the file")
+    checkApprox(writer.segmentVideoTime(forHostTime: 101.9, clampBetweenSegments: true) ?? -1, 1.8, "#47 review: clamped gap time maps to the join point")
+    checkApprox(writer.segmentVideoTime(forHostTime: 106.0) ?? -1, 2.8, "#47 review: time after resume is offset by segment 0's encoded length")
+
+    writer.appendMouseDown(hostTime: 101.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendMouseDown(hostTime: 101.9, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendMouseDown(hostTime: 106.0, mappedPoint: point, button: .left, clickCount: 1)
+    writer.appendGeometryUpdate(
+        hostTime: 104.0,
+        sourceRectCG: CGRect(x: 50, y: 50, width: 640, height: 360),
+        displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0
+    )
+    let log = writer.buildLog(
+        videoFileName: "paused.mp4",
+        source: .init(
+            mode: .screen, displayID: 1, windowID: nil, windowTitle: nil, applicationName: nil,
+            initialGeometry: .init(
+                t: 0,
+                sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+                displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+                scaleFactor: 2.0
+            )
+        ),
+        videoWidth: 1280, videoHeight: 720, targetFrameRate: 60, scaleFactor: 2.0,
+        audio: .init(systemAudioCaptured: false, microphoneRequested: false, microphoneCaptured: false),
+        keyTimingEnabled: false,
+        encodedDuration: nil,
+        stopHostTime: 108.0
+    )
+    let clicks = log.events.map(\.timestamp)
+    check(clicks.count == 2, "#47 review: click between segments is dropped (got \(clicks.count))")
+    if clicks.count == 2 {
+        checkApprox(clicks[0], 1.0, "#47 review: click before the pause keeps its time")
+        checkApprox(clicks[1], 2.8, "#47 review: click after resume lines up with the joined timeline")
+    }
+    let geometry = log.geometryUpdates.map(\.t)
+    check(geometry.count == 2 && abs((geometry.last ?? -1) - 1.8) < 0.001, "#47 review: geometry change between segments clamps to the join point")
+    checkApprox(log.video.duration, 4.8, "#47 review: duration without an encoded length follows the segments")
+
+    // Segment table built from the bridge's first-frame times and the join's placements.
+    let built = ScreenRecordingSession.timelineSegments(
+        startHostTimes: [100, nil, 105, 109],
+        placements: [
+            JoinedSegmentPlacement(videoStart: 0.0, videoDuration: 1.8),
+            nil,
+            JoinedSegmentPlacement(videoStart: 1.8, videoDuration: 2.0),
+            nil,
+        ],
+        endedPaused: false
+    )
+    check(built == [
+        RecordingTimelineSegment(startHostTime: 100, fileOffset: 0.0, duration: 1.8),
+        RecordingTimelineSegment(startHostTime: 105, fileOffset: 1.8, duration: 2.0),
+    ], "#47 review: frameless trailing segment leaves previous kept segment closed (got \(built))")
+
+    let builtLiveTail = ScreenRecordingSession.timelineSegments(
+        startHostTimes: [100, nil, 105],
+        placements: [
+            JoinedSegmentPlacement(videoStart: 0.0, videoDuration: 1.8),
+            nil,
+            JoinedSegmentPlacement(videoStart: 1.8, videoDuration: 2.0),
+        ],
+        endedPaused: false
+    )
+    check(builtLiveTail == [
+        RecordingTimelineSegment(startHostTime: 100, fileOffset: 0.0, duration: 1.8),
+        RecordingTimelineSegment(startHostTime: 105, fileOffset: 1.8, duration: nil),
+    ], "#47 review: live final segment is open-ended (got \(builtLiveTail))")
+
+    // Resume on a static screen: no frame for longer than the old 5 s start timeout. Nothing waits for one;
+    // the segment simply has no start until its first real frame arrives.
+    let unexpectedFailures = Mutex<Int>(0)
+    let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in unexpectedFailures.withLock { $0 += 1 } })
+    bridge.handleRecordingDidStart()
+    bridge.handleVideoFrame(ptsSeconds: 100.0)
+    bridge.handleVideoFrame(ptsSeconds: 101.8)
+    check(bridge.currentSegmentIsLive, "#47 review: first segment is live")
+    bridge.prepareForNextSegment(addedAtHostTime: 105.0)
+    check(!bridge.currentSegmentIsLive, "#47 review: resumed segment is not live before start/frame")
+    bridge.handleVideoFrame(ptsSeconds: 104.9)
+    check(bridge.laterSegmentFirstFramePTS == [nil], "#47 review: a frame from before resume does not start the segment")
+    bridge.handleVideoFrame(ptsSeconds: 111.2)
+    bridge.handleVideoFrame(ptsSeconds: 111.4)
+    check(bridge.laterSegmentFirstFramePTS == [111.2], "#47 review: the segment starts at its first real frame, 6 s after resume")
+    check(bridge.currentSegmentIsLive, "#47 review: resumed segment becomes live once its first frame arrives")
+    check(bridge.currentTiming(recordedDuration: nil).firstVideoFramePTS == 100.0, "#47 review: take start is unchanged")
+    check(unexpectedFailures.withLock { $0 } == 0, "#47 review: a frameless resume is not a failure")
+
+    // Coordinator: the session's segment table overrides the wall-clock pause, and a resume that gets
+    // no frames keeps the take going until Stop.
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue47r-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+    let harness = Issue47Harness(folder: tempDir)
+    let coordinator = harness.coordinator
+    await coordinator.start(.screen)
+    guard let session = harness.sessions.first, let start = session.startHostTime else {
+        check(false, "#47 review: coordinator test needs a started session")
+        return
+    }
+    await coordinator.pause()
+    try await Task.sleep(for: .milliseconds(40))
+    await coordinator.resume()
+    check(coordinator.state.isRecording, "#47 review: resume without frames keeps recording")
+    let resumeHost = RecordingTimelineClock.currentHostTimeSeconds()
+    // Segment 0 ended 0.02 s after start; segment 1's first frame came 0.03 s after resume.
+    session.segments = [
+        RecordingTimelineSegment(startHostTime: start, fileOffset: 0.0, duration: 0.02),
+        RecordingTimelineSegment(startHostTime: resumeHost + 0.03, fileOffset: 0.02, duration: nil),
+    ]
+    try await Task.sleep(for: .milliseconds(80))
+    let clickHost = RecordingTimelineClock.currentHostTimeSeconds()
+    let expectedClick = 0.02 + (clickHost - (resumeHost + 0.03))
+    harness.writer?.appendMouseDown(hostTime: clickHost, mappedPoint: point, button: .left, clickCount: 1)
+    await coordinator.stop()
+    check(coordinator.state == .idle && session.stopCount == 1, "#47 review: stop still works after a frameless resume")
+    if let log = harness.presentedPostStop.first?.1 {
+        check(log.events.count == 1 && abs((log.events.first?.timestamp ?? -1) - expectedClick) < 0.001,
+              "#47 review: coordinator places events with the session's segments (got \(log.events.map(\.timestamp)))")
+    } else {
+        check(false, "#47 review: stop shows the post-stop card")
+    }
+
+    // Join failure keeps the later parts next to the recording instead of deleting them.
+    let output = tempDir.appending(path: "Recording 2026-12-06 at 10.42.18.mp4")
+    try Data("part1".utf8).write(to: output)
+    let segmentDir = tempDir.appending(path: "segments", directoryHint: .isDirectory)
+    try fm.createDirectory(at: segmentDir, withIntermediateDirectories: true)
+    let seg1 = segmentDir.appending(path: "segment-1.mp4")
+    let seg2 = segmentDir.appending(path: "segment-2.mp4")
+    let seg3 = segmentDir.appending(path: "segment-3.mp4")
+    try Data("part2".utf8).write(to: seg1)
+    try Data().write(to: seg2)
+    try Data("part3".utf8).write(to: seg3)
+    try Data("older".utf8).write(to: tempDir.appending(path: "Recording 2026-12-06 at 10.42.18 (part 2).mp4"))
+    let preserved = ScreenRecordingSession.preserveUnjoinedSegments([seg1, seg2, seg3], besideOutput: output)
+    check(preserved.failed.isEmpty, "#47 review: all non-empty parts moved")
+    let saved = preserved.saved
+    check(saved.map(\.lastPathComponent) == [
+        "Recording 2026-12-06 at 10.42.18 (part 2) 2.mp4",
+        "Recording 2026-12-06 at 10.42.18 (part 3).mp4",
+    ], "#47 review: later parts are saved beside the recording with unique names (got \(saved.map(\.lastPathComponent)))")
+    check(saved.allSatisfy { $0.deletingLastPathComponent().standardizedFileURL == tempDir.standardizedFileURL }, "#47 review: parts sit next to the recording")
+    check((try? String(contentsOf: saved.last!, encoding: .utf8)) == "part3", "#47 review: saved part keeps its content")
+    check((try? String(contentsOf: tempDir.appending(path: "Recording 2026-12-06 at 10.42.18 (part 2).mp4"), encoding: .utf8)) == "older", "#47 review: existing file is not overwritten")
+    let message = ScreenRecordingSessionError.segmentJoinFailed(savedParts: saved.map(\.lastPathComponent)).localizedDescription
+    check(message.contains("(part 3).mp4") && message.contains("(part 2) 2.mp4"), "#47 review: the error names the saved parts (got \(message))")
+}
+
+/// Generates an audio-only MP4 (no video track), simulating a resumed segment with audio but zero screen frames.
+private func generateSyntheticAudioOnlyMP4(at url: URL, durationSeconds: Double) async throws {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: url.path(percentEncoded: false)) {
+        try fm.removeItem(at: url)
+    }
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let sampleRate = 48_000
+    let audioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatMPEG4AAC,
+        AVSampleRateKey: sampleRate,
+        AVNumberOfChannelsKey: 2,
+        AVEncoderBitRateKey: 128_000,
+    ]
+    let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+    audioInput.expectsMediaDataInRealTime = false
+    guard writer.canAdd(audioInput) else {
+        throw NSError(domain: "SyntheticAudio", code: 1)
+    }
+    writer.add(audioInput)
+    guard writer.startWriting() else {
+        throw writer.error ?? NSError(domain: "SyntheticAudio", code: 2)
+    }
+    writer.startSession(atSourceTime: .zero)
+
+    var asbd = AudioStreamBasicDescription(
+        mSampleRate: Float64(sampleRate),
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 4,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 4,
+        mChannelsPerFrame: 2,
+        mBitsPerChannel: 16,
+        mReserved: 0
+    )
+    var formatDesc: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(
+        allocator: kCFAllocatorDefault,
+        asbd: &asbd,
+        layoutSize: 0,
+        layout: nil,
+        magicCookieSize: 0,
+        magicCookie: nil,
+        extensions: nil,
+        formatDescriptionOut: &formatDesc
+    )
+
+    let totalSamples = Int(durationSeconds * Double(sampleRate))
+    let chunkSize = 1024
+    var nextSample = 0
+    let stallClock = ContinuousClock()
+    var lastProgress = stallClock.now
+    while nextSample < totalSamples {
+        if writer.status == .failed {
+            throw writer.error ?? NSError(domain: "SyntheticAudio", code: 3)
+        }
+        if audioInput.isReadyForMoreMediaData {
+            let count = min(chunkSize, totalSamples - nextSample)
+            if let formatDesc,
+               let buffer = makeToneSampleBuffer(
+                startSample: nextSample,
+                sampleCount: count,
+                sampleRate: sampleRate,
+                frequencyHz: 440.0,
+                formatDescription: formatDesc
+               ) {
+                _ = audioInput.append(buffer)
+            }
+            nextSample += count
+            lastProgress = stallClock.now
+        } else {
+            if stallClock.now - lastProgress > .seconds(15) {
+                writer.cancelWriting()
+                throw NSError(domain: "SyntheticAudio", code: 4, userInfo: [NSLocalizedDescriptionKey: "Audio writer stalled"])
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+    audioInput.markAsFinished()
+    writer.endSession(atSourceTime: CMTime(seconds: durationSeconds, preferredTimescale: 600))
+    await writer.finishWriting()
+    if writer.status != .completed {
+        throw writer.error ?? NSError(domain: "SyntheticAudio", code: 5)
+    }
+}
+
+/// Generates an MP4 where audio starts at t = 0 and the first video frame starts at `videoStartSeconds`.
+private func generateSyntheticDelayedVideoMP4(
+    at url: URL,
+    width: Int = 320,
+    height: Int = 180,
+    fps: Int = 30,
+    videoStartSeconds: Double,
+    videoFrameCount: Int,
+    totalDurationSeconds: Double
+) async throws {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: url.path(percentEncoded: false)) {
+        try fm.removeItem(at: url)
+    }
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let videoSettings: [String: Any] = [
+        AVVideoCodecKey: AVVideoCodecType.h264,
+        AVVideoWidthKey: width,
+        AVVideoHeightKey: height,
+    ]
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+    videoInput.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+        assetWriterInput: videoInput,
+        sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+        ]
+    )
+    let sampleRate = 48_000
+    let audioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatMPEG4AAC,
+        AVSampleRateKey: sampleRate,
+        AVNumberOfChannelsKey: 2,
+        AVEncoderBitRateKey: 128_000,
+    ]
+    let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+    audioInput.expectsMediaDataInRealTime = false
+    writer.add(videoInput)
+    writer.add(audioInput)
+    guard writer.startWriting() else {
+        throw writer.error ?? NSError(domain: "SyntheticDelayed", code: 1)
+    }
+    writer.startSession(atSourceTime: .zero)
+    guard let pool = adaptor.pixelBufferPool else {
+        throw NSError(domain: "SyntheticDelayed", code: 2)
+    }
+
+    var asbd = AudioStreamBasicDescription(
+        mSampleRate: Float64(sampleRate),
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 4,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 4,
+        mChannelsPerFrame: 2,
+        mBitsPerChannel: 16,
+        mReserved: 0
+    )
+    var formatDesc: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(
+        allocator: kCFAllocatorDefault,
+        asbd: &asbd,
+        layoutSize: 0,
+        layout: nil,
+        magicCookieSize: 0,
+        magicCookie: nil,
+        extensions: nil,
+        formatDescriptionOut: &formatDesc
+    )
+
+    let totalAudioSamples = Int(totalDurationSeconds * Double(sampleRate))
+    let chunkSize = 1024
+    var nextVideoFrame = 0
+    var nextAudioSample = 0
+    var didFinishVideo = false
+    var didFinishAudio = false
+    let stallClock = ContinuousClock()
+    var lastProgress = stallClock.now
+    let videoStartTicks = Int64((videoStartSeconds * 600.0).rounded())
+    let frameTicks = Int64(600 / fps)
+
+    while !didFinishVideo || !didFinishAudio {
+        var didWork = false
+        if writer.status == .failed {
+            throw writer.error ?? NSError(domain: "SyntheticDelayed", code: 3)
+        }
+        if !didFinishVideo && videoInput.isReadyForMoreMediaData {
+            if nextVideoFrame < videoFrameCount {
+                autoreleasepool {
+                    var pixelBufferOut: CVPixelBuffer?
+                    if CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut) == kCVReturnSuccess,
+                       let pixelBuffer = pixelBufferOut {
+                        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+                        if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                            let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+                            memset(base, Int32((nextVideoFrame * 13) % 255), bpr * height)
+                        }
+                        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+                        let pts = CMTime(value: videoStartTicks + Int64(nextVideoFrame) * frameTicks, timescale: 600)
+                        _ = adaptor.append(pixelBuffer, withPresentationTime: pts)
+                    }
+                }
+                nextVideoFrame += 1
+            } else {
+                videoInput.markAsFinished()
+                didFinishVideo = true
+            }
+            didWork = true
+        }
+        if !didFinishAudio && audioInput.isReadyForMoreMediaData {
+            if nextAudioSample < totalAudioSamples, let formatDesc {
+                let count = min(chunkSize, totalAudioSamples - nextAudioSample)
+                if let buffer = makeToneSampleBuffer(
+                    startSample: nextAudioSample,
+                    sampleCount: count,
+                    sampleRate: sampleRate,
+                    frequencyHz: 440.0,
+                    formatDescription: formatDesc
+                ) {
+                    _ = audioInput.append(buffer)
+                }
+                nextAudioSample += count
+            } else {
+                audioInput.markAsFinished()
+                didFinishAudio = true
+            }
+            didWork = true
+        }
+        if didWork {
+            lastProgress = stallClock.now
+        } else {
+            if stallClock.now - lastProgress > .seconds(15) {
+                writer.cancelWriting()
+                throw NSError(domain: "SyntheticDelayed", code: 4, userInfo: [NSLocalizedDescriptionKey: "Delayed video writer stalled"])
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    writer.endSession(atSourceTime: CMTime(seconds: totalDurationSeconds, preferredTimescale: 600))
+    await writer.finishWriting()
+    if writer.status != .completed {
+        throw writer.error ?? NSError(domain: "SyntheticDelayed", code: 5)
+    }
+}
+
+private func decodedVideoFramePTSs(at url: URL) async throws -> [Double] {
+    let asset = AVURLAsset(url: url)
+    guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else { return [] }
+    let reader = try AVAssetReader(asset: asset)
+    let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+    ])
+    reader.add(output)
+    guard reader.startReading() else {
+        throw reader.error ?? NSError(domain: "DecodedPTS", code: 1)
+    }
+    var ptsList: [Double] = []
+    while let sample = output.copyNextSampleBuffer() {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        if pts.isValid, !pts.isIndefinite {
+            ptsList.append(pts.seconds)
+        }
+    }
+    return ptsList
+}
+
+private func testPausedSegmentSecondReviewIssue47() async throws {
+    print("Running testPausedSegmentSecondReviewIssue47...")
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue47r2-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let sourceMeta = RecordingEventLog.SourceMetadata(
+        mode: .screen, displayID: 1, windowID: nil, windowTitle: nil, applicationName: nil,
+        initialGeometry: .init(
+            t: 0,
+            sourceRect: .init(x: 0, y: 0, width: 640, height: 360),
+            displayBounds: .init(x: 0, y: 0, width: 1440, height: 900),
+            scaleFactor: 2.0
+        )
+    )
+    let audioMeta = RecordingEventLog.AudioMetadata(systemAudioCaptured: true, microphoneRequested: false, microphoneCaptured: false)
+
+    // 1. Stop while paused: final-pause events are dropped and cursor samples are not clamped to the end.
+    do {
+        let placements: [JoinedSegmentPlacement?] = [
+            JoinedSegmentPlacement(videoStart: 0.0, videoDuration: 4.5),
+            JoinedSegmentPlacement(videoStart: 4.5, videoDuration: 4.0),
+        ]
+        let closedSegments = ScreenRecordingSession.timelineSegments(
+            startHostTimes: [100.0, 110.0],
+            placements: placements,
+            endedPaused: true
+        )
+        check(closedSegments == [
+            RecordingTimelineSegment(startHostTime: 100.0, fileOffset: 0.0, duration: 4.5),
+            RecordingTimelineSegment(startHostTime: 110.0, fileOffset: 4.5, duration: 4.0),
+        ], "#47 review 2: stop while paused keeps the final segment closed (got \(closedSegments))")
+
+        let writer = RecordingEventLogWriter()
+        writer.setFallbackStart(hostTime: 100.0)
+        writer.recordVideoFrame(ptsSeconds: 100.0)
+        writer.setSegments(closedSegments)
+
+        let activePoint = RecordingCoordinateMapper.MappedPoint(x: 120, y: 240, insideFrame: true)
+        let pausedPoint = RecordingCoordinateMapper.MappedPoint(x: 999, y: 888, insideFrame: true)
+        for t in [101.0, 104.0, 111.0, 113.9] {
+            writer.appendMouseDown(hostTime: t, mappedPoint: activePoint, button: .left, clickCount: 1)
+            writer.appendCursorSample(hostTime: t, mappedPoint: activePoint)
+        }
+        // Stop happens 5 s after the final segment's last frame (114.0), with clicks and 101 cursor samples while paused.
+        for t in [115.0, 116.5, 118.0] {
+            writer.appendMouseDown(hostTime: t, mappedPoint: pausedPoint, button: .left, clickCount: 1)
+        }
+        for i in 0..<101 {
+            let t = 114.1 + Double(i) * 0.04
+            writer.appendCursorSample(hostTime: t, mappedPoint: pausedPoint)
+        }
+
+        let log = writer.buildLog(
+            videoFileName: "paused-stop.mp4",
+            source: sourceMeta,
+            videoWidth: 1280, videoHeight: 720, targetFrameRate: 60, scaleFactor: 2.0,
+            audio: audioMeta,
+            keyTimingEnabled: false,
+            encodedDuration: 8.5,
+            stopHostTime: 119.0
+        )
+        let clickTimes = log.events.map(\.timestamp)
+        check(clickTimes.count == 4, "#47 review 2: clicks during the final pause are dropped (got \(clickTimes))")
+        if clickTimes.count == 4 {
+            checkApprox(clickTimes[0], 1.0, "#47 review 2: click 1 at 1.0")
+            checkApprox(clickTimes[1], 4.0, "#47 review 2: click 2 at 4.0")
+            checkApprox(clickTimes[2], 5.5, "#47 review 2: click 3 at 5.5")
+            checkApprox(clickTimes[3], 8.4, "#47 review 2: click 4 at 8.4")
+        }
+        check(log.cursorSamples.count == 4, "#47 review 2: final-pause cursor samples are dropped, not clamped (got \(log.cursorSamples.count))")
+        check(log.cursorSamples.last?.x == 120 && log.cursorSamples.last?.y == 240,
+              "#47 review 2: cursor does not jump to pause-time position on the final frame")
+    }
+
+    // 2. Frameless audio-only middle segment: joined file offsets shift later segments, and events match the file.
+    do {
+        let seg0 = tempDir.appending(path: "ao-seg0.mp4")
+        let seg1AudioOnly = tempDir.appending(path: "ao-seg1.mp4")
+        let seg2 = tempDir.appending(path: "ao-seg2.mp4")
+        let joined = tempDir.appending(path: "ao-joined.mp4")
+
+        try await generateSyntheticMP4(at: seg0, width: 320, height: 180, fps: 30, frameCount: 60, includeAudioTone: true)
+        try await generateSyntheticAudioOnlyMP4(at: seg1AudioOnly, durationSeconds: 2.0)
+        try await generateSyntheticMP4(at: seg2, width: 320, height: 180, fps: 30, frameCount: 60, includeAudioTone: true)
+        try fm.copyItem(at: seg0, to: joined)
+
+        let placements = try await ScreenRecordingSession.joinSegments([joined, seg1AudioOnly, seg2], into: joined)
+        check(placements.count == 3, "#47 review 2: joinSegments reports a placement slot per input segment")
+        check(placements[0] != nil, "#47 review 2: seg0 has video placement")
+        check(placements[1] == nil, "#47 review 2: audio-only middle segment has nil video placement")
+        check(placements[2] != nil, "#47 review 2: seg2 has video placement")
+        if let p0 = placements[0], let p2 = placements[2] {
+            checkApprox(p0.videoStart, 0.0, tolerance: 0.05, "#47 review 2: seg0 video starts at 0")
+            checkApprox(p0.videoDuration, 2.0, tolerance: 0.1, "#47 review 2: seg0 video lasts ~2 s")
+            checkApprox(p2.videoStart, 4.0, tolerance: 0.15, "#47 review 2: seg2 video starts after seg0 + 2 s audio-only seg1 (got \(p2.videoStart))")
+            checkApprox(p2.videoDuration, 2.0, tolerance: 0.1, "#47 review 2: seg2 video lasts ~2 s")
+
+            // Verify actual decoded video frame PTS in the joined MP4 matches placements[2].videoStart.
+            let framePTSs = try await decodedVideoFramePTSs(at: joined)
+            let seg2FirstFramePTS = framePTSs.first { $0 >= 2.5 }
+            check(seg2FirstFramePTS != nil, "#47 review 2: joined MP4 contains decoded seg2 frames")
+            if let seg2FirstFramePTS {
+                checkApprox(seg2FirstFramePTS, p2.videoStart, tolerance: 0.05,
+                            "#47 review 2: joined MP4 seg2 first frame PTS (\(seg2FirstFramePTS)) matches placement (\(p2.videoStart))")
+            }
+
+            let timeline = ScreenRecordingSession.timelineSegments(
+                startHostTimes: [100.0, nil, 120.0],
+                placements: placements,
+                endedPaused: false
+            )
+            let writer = RecordingEventLogWriter()
+            writer.setFallbackStart(hostTime: 100.0)
+            writer.recordVideoFrame(ptsSeconds: 100.0)
+            writer.setSegments(timeline)
+            let pt = RecordingCoordinateMapper.MappedPoint(x: 10, y: 10, insideFrame: true)
+            writer.appendMouseDown(hostTime: 101.0, mappedPoint: pt, button: .left, clickCount: 1)
+            writer.appendMouseDown(hostTime: 111.0, mappedPoint: pt, button: .left, clickCount: 1) // during audio-only seg1
+            writer.appendMouseDown(hostTime: 121.5, mappedPoint: pt, button: .left, clickCount: 1)
+
+            let joinedDuration = try await AVURLAsset(url: joined).load(.duration).seconds
+            let log = writer.buildLog(
+                videoFileName: "ao-joined.mp4",
+                source: sourceMeta,
+                videoWidth: 320, videoHeight: 180, targetFrameRate: 30, scaleFactor: 1.0,
+                audio: audioMeta,
+                keyTimingEnabled: false,
+                encodedDuration: joinedDuration,
+                stopHostTime: 122.0
+            )
+            let times = log.events.map(\.timestamp)
+            check(times.count == 2, "#47 review 2: click during audio-only middle segment is dropped (got \(times))")
+            if times.count == 2 {
+                checkApprox(times[0], 1.0, tolerance: 0.02, "#47 review 2: seg0 click maps to 1.0")
+                checkApprox(times[1], p2.videoStart + 1.5, tolerance: 0.02, "#47 review 2: seg2 click maps to file offset + 1.5 (got \(times[1]))")
+            }
+        }
+    }
+
+    // 3. Video track starting at a non-zero offset inside a segment (audio started before first video frame).
+    do {
+        let seg0 = tempDir.appending(path: "dv-seg0.mp4")
+        let seg1Delayed = tempDir.appending(path: "dv-seg1.mp4")
+        let joined = tempDir.appending(path: "dv-joined.mp4")
+
+        try await generateSyntheticMP4(at: seg0, width: 320, height: 180, fps: 30, frameCount: 60, includeAudioTone: true)
+        try await generateSyntheticDelayedVideoMP4(
+            at: seg1Delayed,
+            width: 320,
+            height: 180,
+            fps: 30,
+            videoStartSeconds: 0.5,
+            videoFrameCount: 45,
+            totalDurationSeconds: 2.0
+        )
+        try fm.copyItem(at: seg0, to: joined)
+
+        let placements = try await ScreenRecordingSession.joinSegments([joined, seg1Delayed], into: joined)
+        check(placements.count == 2, "#47 review 2: delayed-video join returns 2 placements")
+        if let p0 = placements[0], let p1 = placements[1] {
+            checkApprox(p0.videoStart, 0.0, tolerance: 0.05, "#47 review 2: delayed-video test seg0 starts at 0")
+            checkApprox(p1.videoStart, 2.5, tolerance: 0.12, "#47 review 2: seg1 videoStart includes the +0.5 s in-segment offset (got \(p1.videoStart))")
+            checkApprox(p1.videoDuration, 1.5, tolerance: 0.12, "#47 review 2: seg1 videoDuration excludes the 0.5 s audio-only lead-in (got \(p1.videoDuration))")
+
+            let framePTSs = try await decodedVideoFramePTSs(at: joined)
+            let seg1FirstFramePTS = framePTSs.first { $0 >= 2.1 }
+            check(seg1FirstFramePTS != nil, "#47 review 2: joined MP4 contains decoded frames from delayed seg1")
+            if let seg1FirstFramePTS {
+                checkApprox(seg1FirstFramePTS, p1.videoStart, tolerance: 0.05,
+                            "#47 review 2: joined MP4 delayed seg1 first frame PTS (\(seg1FirstFramePTS)) matches placement (\(p1.videoStart))")
+            }
+
+            let timeline = ScreenRecordingSession.timelineSegments(
+                startHostTimes: [100.0, 110.0],
+                placements: placements,
+                endedPaused: false
+            )
+            let writer = RecordingEventLogWriter()
+            writer.setFallbackStart(hostTime: 100.0)
+            writer.recordVideoFrame(ptsSeconds: 100.0)
+            writer.setSegments(timeline)
+            let pt = RecordingCoordinateMapper.MappedPoint(x: 20, y: 20, insideFrame: true)
+            writer.appendMouseDown(hostTime: 111.0, mappedPoint: pt, button: .left, clickCount: 1)
+            let joinedDuration = try await AVURLAsset(url: joined).load(.duration).seconds
+            let log = writer.buildLog(
+                videoFileName: "dv-joined.mp4",
+                source: sourceMeta,
+                videoWidth: 320, videoHeight: 180, targetFrameRate: 30, scaleFactor: 1.0,
+                audio: audioMeta,
+                keyTimingEnabled: false,
+                encodedDuration: joinedDuration,
+                stopHostTime: 111.5
+            )
+            checkApprox(log.events.first?.timestamp ?? -1, p1.videoStart + 1.0, tolerance: 0.02,
+                        "#47 review 2: click in delayed-video segment lands at videoStart + 1.0")
+        }
+
+        // Also check leading segment with fileOffset > 0 drops stale pre-video events rather than placing them before videoStart.
+        let leadWriter = RecordingEventLogWriter()
+        leadWriter.setSegments([RecordingTimelineSegment(startHostTime: 100.0, fileOffset: 0.5, duration: 2.0)])
+        check(leadWriter.segmentVideoTime(forHostTime: 99.6) == nil,
+              "#47 review 2: event 0.4 s before a delayed first video frame is dropped")
+        checkApprox(leadWriter.segmentVideoTime(forHostTime: 99.98) ?? -1, 0.5,
+                    "#47 review 2: event within 50 ms of delayed first video frame clamps to fileOffset")
+    }
+
+    // 4. Failed moveItem keeps the temp folder and names its path in the error; successful move removes it.
+    do {
+        let failSegDir = tempDir.appending(path: "segments-fail", directoryHint: .isDirectory)
+        try fm.createDirectory(at: failSegDir, withIntermediateDirectories: true)
+        let failSeg1 = failSegDir.appending(path: "segment-1.mp4")
+        let failSeg2 = failSegDir.appending(path: "segment-2.mp4")
+        try Data("unmovable-1".utf8).write(to: failSeg1)
+        try Data("unmovable-2".utf8).write(to: failSeg2)
+
+        // Destination parent doesn't exist, forcing FileManager.moveItem to fail deterministically.
+        let missingOutput = tempDir.appending(path: "no-such-folder/Recording.mp4")
+        let kept = ScreenRecordingSession.keepUnjoinedSegments([failSeg1, failSeg2], besideOutput: missingOutput, segmentDirectory: failSegDir)
+        check(kept.saved.isEmpty, "#47 review 2: failed moveItem reports no saved parts")
+        check(fm.fileExists(atPath: failSegDir.path(percentEncoded: false)), "#47 review 2: failed moveItem keeps segmentDirectory on disk")
+        check(fm.fileExists(atPath: failSeg1.path(percentEncoded: false)) && fm.fileExists(atPath: failSeg2.path(percentEncoded: false)),
+              "#47 review 2: unmoved segment files remain intact in segmentDirectory")
+        let errText = kept.error.localizedDescription
+        check(errText.contains(failSegDir.path(percentEncoded: false)),
+              "#47 review 2: error message names the kept temp folder (got \(errText))")
+
+        // When every non-empty part moves, segmentDirectory is cleaned up.
+        let okSegDir = tempDir.appending(path: "segments-ok", directoryHint: .isDirectory)
+        try fm.createDirectory(at: okSegDir, withIntermediateDirectories: true)
+        let okSeg1 = okSegDir.appending(path: "segment-1.mp4")
+        try Data("movable-1".utf8).write(to: okSeg1)
+        let okOutput = tempDir.appending(path: "MovedRecording.mp4")
+        try Data("part0".utf8).write(to: okOutput)
+        let moved = ScreenRecordingSession.keepUnjoinedSegments([okSeg1], besideOutput: okOutput, segmentDirectory: okSegDir)
+        check(moved.saved.count == 1, "#47 review 2: successful keepUnjoinedSegments moves the part")
+        check(!fm.fileExists(atPath: okSegDir.path(percentEncoded: false)),
+              "#47 review 2: segmentDirectory is removed when all non-empty parts moved")
+        if case let .segmentJoinFailed(parts, keptFolder) = moved.error {
+            check(parts == ["MovedRecording (part 2).mp4"] && keptFolder == nil,
+                  "#47 review 2: successful keepUnjoinedSegments sets keptFolder = nil")
+        } else {
+            check(false, "#47 review 2: expected segmentJoinFailed error")
+        }
+    }
+
+    // 5. Pending host time cleared on close, per-segment delegate callbacks, and per-segment finish liveness.
+    do {
+        let unexpectedCount = Mutex<Int>(0)
+        let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in unexpectedCount.withLock { $0 += 1 } })
+        let staleError = NSError(domain: "StaleSegmentTest", code: 99, userInfo: [NSLocalizedDescriptionKey: "stale output failed"])
+
+        bridge.handleRecordingDidStart(segment: 0)
+        bridge.handleVideoFrame(ptsSeconds: 100.0)
+        check(bridge.hasStarted && bridge.currentSegmentIsLive, "#47 review 2: seg0 is started and live")
+
+        // Pause closes seg0; a late failure callback from seg0 while paused must be ignored.
+        bridge.clearPendingSegmentStart()
+        bridge.markSegmentClosed()
+        bridge.handleRecordingDidFail(staleError, segment: 0)
+        check(bridge.terminalError == nil && unexpectedCount.withLock { $0 } == 0,
+              "#47 review 2: late failure from closed seg0 while paused does not abort the take")
+
+        // Resume opens seg1 (frameless). hasStarted is still true from seg0, but seg1 itself is NOT live.
+        let seg1 = bridge.prepareForNextSegment(addedAtHostTime: 105.0)
+        check(seg1 == 1, "#47 review 2: prepareForNextSegment advances segment index to 1")
+        check(bridge.hasStarted && !bridge.currentSegmentIsLive,
+              "#47 review 2: frameless seg1 is not live even though take hasStarted (uses 0.5 s finish wait, not 5 s)")
+
+        // Late callbacks from seg0 cannot mark seg1 live, finished, or failed.
+        bridge.handleRecordingDidStart(segment: 0)
+        bridge.handleRecordingDidFinish(segment: 0)
+        bridge.handleRecordingDidFail(staleError, segment: 0)
+        check(!bridge.currentSegmentIsLive, "#47 review 2: late start from seg0 does not mark seg1 live")
+        check(!bridge.hasRecordingOutputFinished, "#47 review 2: late finish from seg0 does not mark seg1 finished")
+        check(bridge.terminalError == nil && unexpectedCount.withLock { $0 } == 0,
+              "#47 review 2: late fail from seg0 does not set terminalError or fire onUnexpectedFailure")
+
+        // Pause closes frameless seg1: clearing pending start prevents a paused-time frame from starting seg1.
+        bridge.clearPendingSegmentStart()
+        bridge.handleVideoFrame(ptsSeconds: 106.5)
+        bridge.markSegmentClosed()
+        bridge.handleVideoFrame(ptsSeconds: 107.0)
+        check(bridge.laterSegmentFirstFramePTS == [nil],
+              "#47 review 2: frames arriving while closing/paused do not become the closed segment's start")
+
+        // Resume opens seg2: seg2's own callbacks work, while late seg1 callbacks are ignored.
+        let seg2 = bridge.prepareForNextSegment(addedAtHostTime: 110.0)
+        check(seg2 == 2 && !bridge.currentSegmentIsLive, "#47 review 2: seg2 starts not live")
+        bridge.handleRecordingDidFinish(segment: seg1)
+        bridge.handleRecordingDidFail(staleError, segment: seg1)
+        check(!bridge.hasRecordingOutputFinished && bridge.terminalError == nil && unexpectedCount.withLock { $0 } == 0,
+              "#47 review 2: late callbacks from seg1 do not affect seg2")
+        bridge.handleRecordingDidStart(segment: seg2)
+        check(bridge.currentSegmentIsLive, "#47 review 2: seg2's own start marks seg2 live")
+        bridge.handleRecordingDidFinish(segment: seg2)
+        check(bridge.hasRecordingOutputFinished, "#47 review 2: seg2's own finish marks seg2 finished")
+    }
+
+    // 6. Cosmetic: event-log unreadable error drops parentheses and lowercases the system reason.
+    do {
+        let err = RecordingExportError.eventLogUnreadable(
+            tempDir.appending(path: "test.events.json"),
+            reason: "The data isn’t in the correct format."
+        )
+        let desc = err.localizedDescription
+        check(desc == "Cursor and zoom data couldn’t be read: the data isn’t in the correct format.",
+              "#47 review 2: event-log error lowercases system reason without parentheses (got \(desc))")
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -6731,6 +7911,7 @@ struct RecordingCoreTestRunner {
             try testEventLogSchemaVersionValidation()
             testCoordinateMapping()
             testTimestampAlignmentAndWriter()
+            testPauseTimeShiftingIssue47()
             testFileNaming()
             try testZoomPlanner()
             testCameraSpringAndDeadZone()
@@ -6745,6 +7926,10 @@ struct RecordingCoreTestRunner {
             testCursorTimeline()
             await testSessionBridgeA3AndA4()
             try await testCoordinatorA1A2A4StateMachine()
+            try await testCoordinatorPauseRestartDiscardIssue47()
+            try await testJoinPausedSegmentsIssue47()
+            try await testPausedSegmentTimelineIssue47Review()
+            try await testPausedSegmentSecondReviewIssue47()
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
             try await testExporterMoveFailureCleanupAndRetry()

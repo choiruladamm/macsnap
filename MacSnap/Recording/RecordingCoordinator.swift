@@ -48,6 +48,10 @@ final class RecordingCoordinator {
         var presentPostStop: (_ masterVideoURL: URL, _ eventLog: RecordingEventLog, _ autoStartExport: Bool) -> Void = { _, _, _ in }
         var cancelPostStopExports: () -> Void = {}
         var setStopRecordingHotkeyEnabled: (Bool) -> Void = { _ in }
+        /// Settings → Recording → "Show recording controls".
+        var showsRecordingControls: () -> Bool = { false }
+        var showControls: (RecordingSourceTarget) -> Void = { _ in }
+        var hideControls: () -> Void = {}
 
         static var live: Dependencies {
             Dependencies(
@@ -98,6 +102,13 @@ final class RecordingCoordinator {
                 },
                 cancelPostStopExports: {
                     RecordingPostStopController.shared.cancelIfRunning()
+                },
+                showsRecordingControls: { AppPreferences.recordingShowControls },
+                showControls: { target in
+                    RecordingHUDController.shared.show(for: target)
+                },
+                hideControls: {
+                    RecordingHUDController.shared.hide()
                 }
             )
         }
@@ -108,9 +119,19 @@ final class RecordingCoordinator {
             if oldValue.acceptsStopHotkey != state.acceptsStopHotkey {
                 updateStopRecordingHotkey()
             }
+            if !(state.isStarting || state.isCapturing) {
+                dismissControlsIfPresented()
+            }
+            if state.isIdle {
+                currentTarget = nil
+            }
         }
     }
     private(set) var elapsedSeconds = 0
+    /// The floating controls were hidden by the user for this take; the menu bar or hotkey brings them back.
+    private(set) var areControlsHidden = false
+    /// True while a pause or resume is being applied to the capture session.
+    private(set) var isPauseTransitioning = false
     /// URL of the `.mp4` currently being recorded or finalized, excluded from Library scans until complete.
     private(set) var activeRecordingURL: URL?
 
@@ -130,6 +151,13 @@ final class RecordingCoordinator {
     @ObservationIgnored private var activeFinishTask: Task<Void, Never>?
     @ObservationIgnored private var pendingUnexpectedFailure: Error?
     @ObservationIgnored private var isTerminating = false
+    /// Source of the take being started or recorded; reused by Restart.
+    @ObservationIgnored private var currentTarget: RecordingSourceTarget?
+    @ObservationIgnored private var areControlsPresented = false
+    @ObservationIgnored private var pauseStartedHostTime: Double?
+    /// Recorded time before the current run of the elapsed timer (paused time excluded).
+    @ObservationIgnored private var elapsedBase: Duration = .zero
+    @ObservationIgnored private var elapsedRunStartedAt: ContinuousClock.Instant?
 
     init(dependencies: Dependencies = .live) {
         self.dependencies = dependencies
@@ -159,7 +187,7 @@ final class RecordingCoordinator {
     /// True when quitting the app must asynchronously finalize or tear down a live capture session.
     var needsAsyncTerminationCleanup: Bool {
         switch state {
-        case .recording, .stopping:
+        case .recording, .paused, .stopping:
             true
         case .starting:
             isStartingSession
@@ -175,9 +203,9 @@ final class RecordingCoordinator {
     nonisolated static func formatElapsedTime(seconds: Int) -> String {
         let clamped = max(0, seconds)
         if clamped >= 3600 {
-            return Duration.seconds(clamped).formatted(.time(pattern: .hourMinuteSecond(padHourToLength: 2)))
+            return Duration.seconds(clamped).formatted(.time(pattern: .hourMinuteSecond(padHourToLength: 1)))
         }
-        return Duration.seconds(clamped).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2)))
+        return Duration.seconds(clamped).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1)))
     }
 
     func start(_ mode: RecordingSourceMode) async {
@@ -213,6 +241,12 @@ final class RecordingCoordinator {
             return
         }
 
+        await runAttempt(attemptID: attemptID, target: target)
+    }
+
+    /// Microphone check, countdown, then capture for an already chosen source.
+    private func runAttempt(attemptID: UInt64, target: RecordingSourceTarget) async {
+        let mode = target.mode
         state = .starting(mode)
         let captureSystemAudio = dependencies.recordSystemAudio()
         let microphoneRequested = dependencies.recordMicrophone()
@@ -275,7 +309,7 @@ final class RecordingCoordinator {
             } else {
                 state = .idle
             }
-        case .recording:
+        case .recording, .paused:
             await finishActiveRecording(failureMessage: nil)
         case .stopping:
             if let activeFinishTask {
@@ -284,6 +318,118 @@ final class RecordingCoordinator {
                 await waitForStartCleanupIfNeeded()
             }
         }
+    }
+
+    func togglePause() async {
+        if state.isPaused {
+            await resume()
+        } else {
+            await pause()
+        }
+    }
+
+    /// Stops writing frames and audio. The time until `resume()` leaves no gap in the file or event timeline.
+    func pause() async {
+        guard case let .recording(startedAt, mode) = state, !isPauseTransitioning,
+              let session = activeSession, let context = activeContext else { return }
+        isPauseTransitioning = true
+        defer { isPauseTransitioning = false }
+        pauseStartedHostTime = RecordingTimelineClock.currentHostTimeSeconds()
+        freezeElapsedTimer()
+        state = .paused(startedAt: startedAt, mode: mode)
+        do {
+            try await session.pause()
+        } catch {
+            guard activeContext?.attemptID == context.attemptID else { return }
+            Self.logger.error("Pausing recording failed: \(error.localizedDescription, privacy: .public)")
+            await finishActiveRecording(failureMessage: error.localizedDescription)
+        }
+    }
+
+    func resume() async {
+        guard case let .paused(startedAt, mode) = state, !isPauseTransitioning,
+              let session = activeSession, let context = activeContext else { return }
+        isPauseTransitioning = true
+        defer { isPauseTransitioning = false }
+        do {
+            try await session.resume()
+        } catch {
+            guard activeContext?.attemptID == context.attemptID else { return }
+            Self.logger.error("Resuming recording failed: \(error.localizedDescription, privacy: .public)")
+            await finishActiveRecording(failureMessage: error.localizedDescription)
+            return
+        }
+        // Stop or Discard may have ended the take while the session was resuming.
+        guard activeContext?.attemptID == context.attemptID, state.isPaused else { return }
+        if let pauseStartedHostTime {
+            context.eventWriter.recordPause(
+                fromHostTime: pauseStartedHostTime,
+                toHostTime: RecordingTimelineClock.currentHostTimeSeconds()
+            )
+        }
+        pauseStartedHostTime = nil
+        state = .recording(startedAt: startedAt, mode: mode)
+        startElapsedTimer()
+    }
+
+    /// Stops and deletes the take (video and sidecars) without showing the post-stop card.
+    func discard() async {
+        switch state {
+        case .recording, .paused:
+            await finishActiveRecording(failureMessage: nil, discardTake: true)
+        case .selecting, .countdown, .starting:
+            await stop()
+        case .idle, .stopping:
+            return
+        }
+    }
+
+    /// Throws the current take away and starts a new one from the same source, without the picker.
+    func restart() async {
+        guard state.isStarting || state.isCapturing, let target = currentTarget else { return }
+        await discard()
+        guard state.isIdle else { return }
+        let attemptID = beginAttempt()
+        await runAttempt(attemptID: attemptID, target: target)
+    }
+
+    func toggleControls() {
+        if areControlsHidden {
+            showControls()
+        } else {
+            hideControls()
+        }
+    }
+
+    /// Hides the floating controls for the rest of this take; recording continues.
+    func hideControls() {
+        guard currentTarget != nil, state.isStarting || state.isCapturing else { return }
+        areControlsHidden = true
+        dismissControlsIfPresented()
+    }
+
+    func showControls() {
+        guard currentTarget != nil, state.isStarting || state.isCapturing else { return }
+        areControlsHidden = false
+        presentControlsIfNeeded()
+    }
+
+    private func presentControlsIfNeeded() {
+        guard !areControlsPresented, !areControlsHidden, dependencies.showsRecordingControls(),
+              let target = currentTarget else { return }
+        // Only show controls when the capture filter keeps MacSnap's own windows out of the video.
+        guard target.excludesOwnApplication else {
+            Self.logger.error("Recording controls not shown: capture filter does not exclude MacSnap")
+            return
+        }
+        areControlsPresented = true
+        dependencies.showControls(target)
+    }
+
+    private func dismissControlsIfPresented() {
+        guard areControlsPresented else { return }
+        areControlsPresented = false
+        dependencies.hideControls()
     }
 
     /// Gracefully finishes an active recording (or tears down an in-progress start) before app exit,
@@ -335,6 +481,9 @@ final class RecordingCoordinator {
         activeRecordingURL = nil
         isStartingSession = false
         resumeStartCleanupWaiters()
+        pauseStartedHostTime = nil
+        elapsedBase = .zero
+        elapsedRunStartedAt = nil
         state = .idle
         elapsedSeconds = 0
     }
@@ -343,6 +492,7 @@ final class RecordingCoordinator {
         nextAttemptID &+= 1
         activeAttemptID = nextAttemptID
         pendingUnexpectedFailure = nil
+        areControlsHidden = false
         return nextAttemptID
     }
 
@@ -438,6 +588,8 @@ final class RecordingCoordinator {
     ) async {
         guard isAttemptActive(attemptID) else { return }
         state = .starting(target.mode)
+        currentTarget = target
+        presentControlsIfNeeded()
 
         let folderURL = dependencies.prepareSaveFolder()
         let videoURL = RecordingFileNaming.uniqueVideoURL(in: folderURL, for: .now)
@@ -513,6 +665,8 @@ final class RecordingCoordinator {
                 eventMonitor: monitor
             )
             elapsedSeconds = 0
+            elapsedBase = .zero
+            pauseStartedHostTime = nil
             state = .recording(startedAt: .now, mode: target.mode)
             startElapsedTimer()
 
@@ -551,12 +705,12 @@ final class RecordingCoordinator {
             pendingUnexpectedFailure = error
             return
         }
-        guard state.isRecording else { return }
+        guard state.isCapturing else { return }
         Self.logger.error("Screen recording interrupted: \(error.localizedDescription, privacy: .public)")
         await finishActiveRecording(failureMessage: error.localizedDescription)
     }
 
-    private func finishActiveRecording(failureMessage: String?) async {
+    private func finishActiveRecording(failureMessage: String?, discardTake: Bool = false) async {
         if let existingFinishTask = activeFinishTask {
             await existingFinishTask.value
             return
@@ -571,7 +725,11 @@ final class RecordingCoordinator {
         }
 
         let finishTask = Task {
-            await performFinish(session: session, context: context, failureMessage: failureMessage)
+            if discardTake {
+                await performDiscard(session: session, context: context)
+            } else {
+                await performFinish(session: session, context: context, failureMessage: failureMessage)
+            }
         }
         activeFinishTask = finishTask
         await finishTask.value
@@ -580,20 +738,44 @@ final class RecordingCoordinator {
         }
     }
 
-    private func performFinish(
-        session: any RecordingSession,
-        context: ActiveRecordingContext,
-        failureMessage: String?
-    ) async {
+    /// Shared first step of Stop and Discard: leave the capturing state and stop input monitoring.
+    private func beginEndingTake(_ context: ActiveRecordingContext) {
         state = .stopping
         activeSession = nil
         activeContext = nil
         clearAttemptIfActive(context.attemptID)
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
+        elapsedRunStartedAt = nil
+        elapsedBase = .zero
         context.eventMonitor.stop()
+    }
+
+    private func performDiscard(session: any RecordingSession, context: ActiveRecordingContext) async {
+        beginEndingTake(context)
+        pauseStartedHostTime = nil
+        await session.discard()
+        let fileManager = FileManager.default
+        for url in [context.videoURL] + RecordingFileNaming.allSidecarURLs(for: context.videoURL) {
+            try? fileManager.removeItem(at: url)
+        }
+        clearActiveRecordingURLIfMatching(context.videoURL)
+        elapsedSeconds = 0
+        state = .idle
+    }
+
+    private func performFinish(
+        session: any RecordingSession,
+        context: ActiveRecordingContext,
+        failureMessage: String?
+    ) async {
+        beginEndingTake(context)
 
         let stopHostTime = RecordingTimelineClock.currentHostTimeSeconds()
+        if let pauseStartedHostTime {
+            context.eventWriter.recordPause(fromHostTime: pauseStartedHostTime, toHostTime: stopHostTime)
+        }
+        pauseStartedHostTime = nil
         let stopResult = await session.stop()
         let sessionTiming = stopResult.timing
         var stopErrorMessage = failureMessage
@@ -614,6 +796,10 @@ final class RecordingCoordinator {
             }
             if let firstPTS = sessionTiming.firstVideoFramePTS {
                 context.eventWriter.recordVideoFrame(ptsSeconds: firstPTS)
+            }
+            if !sessionTiming.segments.isEmpty {
+                // Exact per-part placement in the joined file; overrides the wall-clock pause spans.
+                context.eventWriter.setSegments(sessionTiming.segments)
             }
             if let lastPTS = sessionTiming.lastVideoFramePTS {
                 context.eventWriter.recordVideoFrame(ptsSeconds: lastPTS)
@@ -670,16 +856,19 @@ final class RecordingCoordinator {
         state = .idle
     }
 
+    /// Ticks `elapsedSeconds` on whole seconds of recorded time, continuing from `elapsedBase` after a pause.
     private func startElapsedTimer() {
         elapsedTimerTask?.cancel()
+        let clock = ContinuousClock()
+        let runStart = clock.now
+        let base = elapsedBase
+        elapsedRunStartedAt = runStart
         elapsedTimerTask = Task { [weak self] in
-            let clock = ContinuousClock()
-            let startInstant = clock.now
-            var nextSecond = 1
+            var nextSecond = Int((base / .seconds(1)).rounded(.down)) + 1
 
             while !Task.isCancelled {
                 do {
-                    try await clock.sleep(until: startInstant + .seconds(nextSecond))
+                    try await clock.sleep(until: runStart + (.seconds(nextSecond) - base))
                 } catch {
                     break
                 }
@@ -688,6 +877,15 @@ final class RecordingCoordinator {
                 nextSecond += 1
             }
         }
+    }
+
+    private func freezeElapsedTimer() {
+        if let elapsedRunStartedAt {
+            elapsedBase += ContinuousClock.now - elapsedRunStartedAt
+        }
+        elapsedRunStartedAt = nil
+        elapsedTimerTask?.cancel()
+        elapsedTimerTask = nil
     }
 
     @concurrent

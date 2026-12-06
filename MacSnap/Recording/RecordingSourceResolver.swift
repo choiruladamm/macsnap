@@ -82,7 +82,7 @@ enum RecordingSourceResolver {
             throw RecordingSourceError.noDisplayAvailable
         }
 
-        let excludedApps = ownApplications(in: content)
+        let excludedApps = await ownApplications(in: content)
         let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
         let scale = scaleFactor(for: display.displayID)
         let (width, height) = RecordingCoordinateMapper.evenPixelDimensions(
@@ -121,7 +121,8 @@ enum RecordingSourceResolver {
             initialSourceFrameCG: display.frame,
             displayBoundsCG: display.frame,
             overlayAnchorRectAppKit: overlayRect,
-            trackedWindowID: nil
+            trackedWindowID: nil,
+            excludesOwnApplication: !excludedApps.isEmpty
         )
     }
 
@@ -150,7 +151,7 @@ enum RecordingSourceResolver {
             width: localSourceRect.width,
             height: localSourceRect.height
         )
-        let excludedApps = ownApplications(in: content)
+        let excludedApps = await ownApplications(in: content)
         let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
         let scale = Double(screen.backingScaleFactor)
         let (width, height) = RecordingCoordinateMapper.evenPixelDimensions(
@@ -184,7 +185,8 @@ enum RecordingSourceResolver {
             initialSourceFrameCG: clampedAreaCG,
             displayBoundsCG: display.frame,
             overlayAnchorRectAppKit: areaAppKit.standardized,
-            trackedWindowID: nil
+            trackedWindowID: nil,
+            excludesOwnApplication: !excludedApps.isEmpty
         )
     }
 
@@ -251,9 +253,16 @@ enum RecordingSourceResolver {
         return CGRect(dictionaryRepresentation: boundsDict)
     }
 
-    private static func ownApplications(in content: SCShareableContent) -> [SCRunningApplication] {
+    /// MacSnap's own app entry for `excludingApplications`, so its HUD and cards never appear in the video.
+    /// Falls back to off-screen content because a menu bar app can have no on-screen window at this moment.
+    private static func ownApplications(in content: SCShareableContent) async -> [SCRunningApplication] {
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        return content.applications.filter { $0.processID == ownPID }
+        let onScreen = content.applications.filter { $0.processID == ownPID }
+        if !onScreen.isEmpty {
+            return onScreen
+        }
+        let allContent = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        return allContent?.applications.filter { $0.processID == ownPID } ?? []
     }
 
     private static func display(containing frameCG: CGRect, in displays: [SCDisplay]) -> SCDisplay? {
