@@ -32,6 +32,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLogWriter.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomSensitivity.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomFocusPoint.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomFocusKeyframe.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomSegment.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomPlannerConfig.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomPlanner.swift" \

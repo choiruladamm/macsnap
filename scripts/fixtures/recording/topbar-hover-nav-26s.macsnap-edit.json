@@ -1,0 +1,147 @@
+{
+  "autoZoomEnabled" : true,
+  "cursorStyle" : {
+    "hideWhenIdle" : true,
+    "idleHideDelaySeconds" : 2.5,
+    "showClickHighlight" : true,
+    "size" : "large",
+    "smoothingEnabled" : true
+  },
+  "exportCodec" : "h264",
+  "exportResolution" : "source",
+  "frameStyle" : {
+    "background" : {
+      "gradient" : {
+        "bottomTrailing" : {
+          "alpha" : 1,
+          "blue" : 0.16,
+          "green" : 0.1,
+          "red" : 0.08
+        },
+        "topLeading" : {
+          "alpha" : 1,
+          "blue" : 0.28,
+          "green" : 0.18,
+          "red" : 0.14
+        }
+      }
+    },
+    "cornerRadius" : 18,
+    "isEnabled" : false,
+    "paddingFraction" : 0.06,
+    "shadowOpacity" : 0.35,
+    "shadowRadius" : 24
+  },
+  "gifConfig" : {
+    "frameRate" : 12,
+    "loopCount" : 0,
+    "maxWidth" : 800
+  },
+  "schemaVersion" : 1,
+  "segments" : [
+    {
+      "endTime" : 3.74069445799978,
+      "focus" : {
+        "x" : 0.2777777777777778,
+        "y" : 0.2777777777777778
+      },
+      "id" : "68FD5498-B782-469B-B995-239BAD1CE1FE",
+      "source" : "click",
+      "startTime" : 0.6347397079906659,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 6.337446332996478,
+      "focus" : {
+        "x" : 0.7222222222222222,
+        "y" : 0.7222222222222222
+      },
+      "id" : "B77A6310-DB34-432D-8516-976674577A2C",
+      "source" : "click",
+      "startTime" : 4.717446332996478,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 9.988013416994363,
+      "focus" : {
+        "x" : 0.2777777777777778,
+        "y" : 0.2777777777777778
+      },
+      "id" : "9E6C0C2C-3F4F-47AE-89D0-D2A4C4B3FCCF",
+      "source" : "click",
+      "startTime" : 7.4688122920005116,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 13.905566292000003,
+      "focus" : {
+        "x" : 0.7222222222222222,
+        "y" : 0.2777777777777778
+      },
+      "id" : "35F060C4-DD67-4F50-B09C-BDFE510476F9",
+      "source" : "click",
+      "startTime" : 12.285566292000004,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 16.15177737499005,
+      "focus" : {
+        "x" : 0.7222222222222222,
+        "y" : 0.579714467834728
+      },
+      "id" : "29B87D60-8A74-42F9-B615-C2980BE197E8",
+      "source" : "click",
+      "startTime" : 14.96707733299525,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 17.606695499994093,
+      "focus" : {
+        "x" : 0.7222222222222222,
+        "y" : 0.2777777777777778
+      },
+      "id" : "C68983BE-7EB4-4598-817A-8836D7A1AEAD",
+      "source" : "click",
+      "startTime" : 16.15177737499005,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 19.927887499987264,
+      "focus" : {
+        "x" : 0.7222222222222222,
+        "y" : 0.7222222222222222
+      },
+      "id" : "1BCDF031-54B0-40A8-8C11-6FE57F0074E9",
+      "source" : "click",
+      "startTime" : 17.606695499994093,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 21.90473799999745,
+      "focus" : {
+        "x" : 0.41415019132653064,
+        "y" : 0.2777777777777778
+      },
+      "id" : "7E3F4CCD-F063-40C4-A72F-34892318C2A1",
+      "source" : "click",
+      "startTime" : 20.28473799999745,
+      "zoomLevel" : 1.8
+    },
+    {
+      "endTime" : 25.171485332990414,
+      "focus" : {
+        "x" : 0.5053717580782313,
+        "y" : 0.2777777777777778
+      },
+      "id" : "4C222A60-593B-409E-9BBC-0F273876F5EF",
+      "source" : "click",
+      "startTime" : 22.352302166992448,
+      "zoomLevel" : 1.8
+    }
+  ],
+  "trimRange" : {
+    "endTime" : 26.138333333333332,
+    "startTime" : 0
+  },
+  "updatedAt" : "2026-12-06T03:20:47Z"
+}

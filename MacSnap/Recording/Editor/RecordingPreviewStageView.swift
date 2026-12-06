@@ -94,8 +94,11 @@ struct RecordingPreviewStageView: View {
                    let segment = model.selectedSegment,
                    activeContentRect.width > 10,
                    activeContentRect.height > 10 {
+                    let activeFocus = segment.contains(time: model.currentTime)
+                        ? segment.focus(at: model.currentTime)
+                        : segment.focus
                     let previewFocus = RecordingTimelineEditor.previewPoint(
-                        for: segment.focus,
+                        for: activeFocus,
                         cameraRect: model.currentCameraRect
                     )
                     if previewFocus.x >= -0.05 && previewFocus.x <= 1.05
