@@ -69,20 +69,20 @@ final class RecordingEditorCoordinator {
 
         if let existing = NSApp.windows.first(where: { $0.identifier?.rawValue.contains(RecordingEditorWindow.id) == true }) {
             existing.makeKeyAndOrderFront(nil)
-            NSApplication.shared.activate()
+            WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
             return
         }
 
         if let windowOpener {
             windowOpener()
-            NSApplication.shared.activate()
+            WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
             return
         }
 
         if let url = URL(string: "macsnap://\(RecordingEditorWindow.id)") {
             NSWorkspace.shared.open(url)
         }
-        NSApplication.shared.activate()
+        WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
     }
 
     /// Finds the most recently modified recording in the active save folder and stages it for editing.

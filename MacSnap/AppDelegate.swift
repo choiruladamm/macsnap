@@ -56,9 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "show-last-recording": RecordingPostStopController.shared.presentLatestRecordingInSaveFolder()
             case RecordingEditorWindow.editLastHost:
                 RecordingEditorCoordinator.shared.prepareLatestRecordingInSaveFolder()
-                NSApplication.shared.activate()
+                WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
             case RecordingEditorWindow.id:
-                NSApplication.shared.activate()
+                WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
             case "grab-text": Task { await GrabText.fromArea() }
             case "grab-text-clipboard": Task { await GrabText.fromClipboard() }
             case "pin-last": PinPanel.showLastCapture()
@@ -66,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "shelf": ShelfPanel.toggle()
             case "library":
                 SaveFolderStore.shared.refresh(postNotification: true)
-                NSApplication.shared.activate()
+                WindowActivation.bringToFront(windowID: LibraryWindow.id)
             default: print("MacSnap: unknown URL \(url)")
             }
         }
