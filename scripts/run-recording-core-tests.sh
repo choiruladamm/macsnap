@@ -82,6 +82,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProjectError.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProject.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineEditor.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingZoomTrackGeometry.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/CursorVectorRenderer.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/ShortcutOverlayRenderer.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingRenderPlan.swift" \
@@ -180,6 +181,8 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorShortcutsView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSegmentedControl.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSheetView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorDeleteContext.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorDeleteCommand.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWorkspaceView.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureKind.swift" \
   "$ROOT_DIR/MacSnap/Library/DetectedBarcode.swift" \
