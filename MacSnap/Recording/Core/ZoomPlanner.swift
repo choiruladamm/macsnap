@@ -182,6 +182,9 @@ nonisolated enum ZoomPlanner {
     private static let shotSafeMargin = 0.10
     /// Minimum stillness between consecutive camera transitions (with safety margin above 1.0 s).
     private static let minShotStillnessSeconds = 1.05
+    /// A cut must settle at least this long before its segment ends; otherwise it is dropped so the
+    /// camera never snaps into a pan right before zooming out.
+    private static let minEndHoldSeconds = 0.6
     /// Minimum target shot length before merging into a wider shot.
     private static let minShotLengthSeconds = 1.20
     /// Minimum pure-pan displacement so every emitted move clearly lasts 0.35–0.8 s.
@@ -1227,7 +1230,11 @@ nonisolated enum ZoomPlanner {
                 let desiredCut = shot.actionStartTime - moveDuration - settleLead
                 let earliestCut = prevSettle + minShotStillnessSeconds
                 let cutTime = min(max(earliestCut, desiredCut), max(adjustedStart, end - 0.05))
-                guard cutTime > prev.cutTime + 1e-4 else { continue }
+                guard cutTime > prev.cutTime + 1e-4,
+                      cutTime + moveDuration + minEndHoldSeconds <= end else {
+                    scheduled[scheduled.count - 1].actionEndTime = max(prev.actionEndTime, shot.actionEndTime)
+                    continue
+                }
                 shot.cutTime = cutTime
                 scheduled.append(shot)
                 prevSettle = cutTime + moveDuration
@@ -1743,7 +1750,8 @@ nonisolated enum ZoomPlanner {
                         )
                         let desiredCut = shot.actionStartTime - moveDur - settleLead
                         let cutT = min(max(prevSettle + minShotStillnessSeconds, desiredCut), max(spanStart, spanEnd - 0.05))
-                        guard cutT > prev.time + 1e-4 else { continue }
+                        guard cutT > prev.time + 1e-4,
+                              cutT + moveDur + minEndHoldSeconds <= spanEnd else { continue }
                         scheduled.append((cutT, shot.center, shot.zoom))
                         prevSettle = cutT + moveDur
                     }
@@ -2264,7 +2272,8 @@ nonisolated enum ZoomPlanner {
                 minAllowedCut = max(minAllowedCut, prevLastClick + 0.05)
             }
             let cutTime = min(max(minAllowedCut, desiredCut), max(shot0Start, spanEnd - 0.05))
-            guard cutTime > prev.cutTime + 1e-4 else { continue }
+            guard cutTime > prev.cutTime + 1e-4,
+                  cutTime + moveDuration + minEndHoldSeconds <= spanEnd else { continue }
 
             shot.cutTime = cutTime
             scheduled.append(shot)
@@ -2336,7 +2345,7 @@ nonisolated enum ZoomPlanner {
             let duration = moveDuration(from: prevPose, to: shot)
             let original = shot.cutTime
             var lo = max(original - maxShift, prevSettle + minShotStillnessSeconds)
-            var hi = min(original + maxShift, spanEnd - 0.05 - duration)
+            var hi = min(original + maxShift, spanEnd - minEndHoldSeconds - duration)
             if k + 1 < result.count {
                 hi = min(hi, result[k + 1].cutTime - minShotStillnessSeconds - duration)
             }
