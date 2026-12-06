@@ -141,7 +141,9 @@ final class RecordingCountdownController {
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // No window shadow: AppKit traces it from the disc + pill alpha and draws a dark ring that sits
+        // lower and wider than the glass disc. The glass surfaces carry their own depth.
+        panel.hasShadow = false
         panel.ignoresMouseEvents = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.centerAnchor = targetCenter
