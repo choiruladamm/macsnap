@@ -6448,6 +6448,266 @@ private func renderOffscreenView<V: View>(
     try pngData.write(to: url, options: .atomic)
 }
 
+// MARK: - UI-7 Editor Polish Tests (#50): per-recording zoom style, snapping, old edit files
+
+private func testEditorPolishIssue50(screenshotDir: URL?) throws {
+    print("Running testEditorPolishIssue50...")
+    let fixturesDir = recordingFixturesDirectory()
+
+    // 1. Old (pre-#50) edit file loads: no per-recording style, follows the global config, saves back without new keys.
+    do {
+        let oldURL = fixturesDir.appending(path: "topbar-hover-nav-26s.macsnap-edit.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let old = try decoder.decode(RecordingEditProject.self, from: Data(contentsOf: oldURL))
+        check(old.zoomStyle == nil && old.zoomSensitivity == nil, "#50: old edit file has no per-recording zoom style")
+        check(old.segments.count == 9, "#50: old edit file keeps all 9 segments (got \(old.segments.count))")
+        check(old.segments.allSatisfy { !$0.isUserEdited }, "#50: old segments decode with isUserEdited == false")
+        let globalClicks = ZoomPlannerConfig.forSensitivity(.high, style: .clicks)
+        check(old.plannerConfig(base: globalClicks) == globalClicks, "#50: old file defaults to the global planner config")
+        let reencoded = String(decoding: try old.encodeJSON(), as: UTF8.self)
+        check(!reencoded.contains("zoomStyle") && !reencoded.contains("isUserEdited"), "#50: unset style / edit flags are not written")
+
+        var styled = old
+        styled.zoomStyle = .clicks
+        styled.zoomSensitivity = .low
+        let roundTrip = try RecordingEditProject.decodeJSON(try styled.encodeJSON())
+        check(roundTrip == styled, "#50: per-recording zoom style round-trips")
+        let resolved = roundTrip.plannerConfig(base: .default)
+        check(resolved.style == .clicks && resolved.sensitivity == .low, "#50: project style + sensitivity override global")
+        check(roundTrip.exportConfig(plannerConfig: resolved).plannerConfig.style == .clicks, "#50: export config uses the project style")
+    }
+
+    // 2. Snapping math.
+    do {
+        check(RecordingTimelineEditor.snap(4.97, to: [1.0, 5.0, 9.0], threshold: 0.05) == 5.0, "#50: snap engages inside threshold")
+        check(RecordingTimelineEditor.snap(4.90, to: [1.0, 5.0, 9.0], threshold: 0.05) == nil, "#50: no snap outside threshold")
+        check(RecordingTimelineEditor.snap(5.02, to: [5.0, 5.05], threshold: 0.1) == 5.0, "#50: snap picks the nearest target")
+        check(RecordingTimelineEditor.snap(5.0, to: [5.0], threshold: 0) == nil, "#50: zero threshold never snaps")
+        let lead = RecordingTimelineEditor.snapMove(start: 2.03, length: 1.5, to: [2.0, 9.0], threshold: 0.1)
+        checkApprox(lead.start, 2.0, "#50: move snaps leading edge")
+        check(lead.target == 2.0, "#50: move reports leading target")
+        let trail = RecordingTimelineEditor.snapMove(start: 2.46, length: 1.5, to: [4.0], threshold: 0.1)
+        checkApprox(trail.start, 2.5, "#50: move snaps trailing edge (end 3.96 → 4.0)")
+        let closer = RecordingTimelineEditor.snapMove(start: 1.97, length: 1.0, to: [2.0, 2.92], threshold: 0.1)
+        checkApprox(closer.start, 2.0, "#50: move prefers the edge closer to its target")
+        let none = RecordingTimelineEditor.snapMove(start: 3.0, length: 1.0, to: [5.5], threshold: 0.1)
+        check(none.target == nil && none.start == 3.0, "#50: move without nearby target is unchanged")
+
+        let a = ZoomSegment(startTime: 1.0, endTime: 2.0, zoomLevel: 1.8, focus: .center)
+        let b = ZoomSegment(startTime: 4.0, endTime: 6.0, zoomLevel: 1.8, focus: .center)
+        let project = RecordingEditProject(segments: [a, b], trimRange: RecordingTrimRange(startTime: 0.5, endTime: 9.0))
+        let targets = RecordingTimelineEditor.snapTargets(in: project, playhead: 3.3, totalDuration: 10.0, excludingSegment: b.id)
+        check(Set(targets) == [0.0, 10.0, 3.3, 0.5, 9.0, 1.0, 2.0], "#50: snap targets = bounds, playhead, trim, other segment edges (got \(targets))")
+    }
+
+    // 3. User edits mark auto segments; no-op moves don't.
+    do {
+        let seg = ZoomSegment(startTime: 1.0, endTime: 3.0, zoomLevel: 1.8, focus: .center, source: .click)
+        let project = RecordingEditProject(segments: [seg], trimRange: .full(duration: 10.0))
+        let noop = RecordingTimelineEditor.moveSegment(id: seg.id, toStartTime: 1.0, in: project, totalDuration: 10.0)
+        check(noop == project, "#50: no-op move leaves project unchanged")
+        let moved = RecordingTimelineEditor.moveSegment(id: seg.id, toStartTime: 2.0, in: project, totalDuration: 10.0)
+        check(moved.segments[0].isUserEdited, "#50: move marks the segment user-edited")
+        let resized = RecordingTimelineEditor.resizeSegmentEnd(id: seg.id, to: 4.0, in: project, totalDuration: 10.0)
+        check(resized.segments[0].isUserEdited, "#50: resize marks the segment user-edited")
+        let leveled = RecordingTimelineEditor.updateSegmentZoomLevel(id: seg.id, zoomLevel: 2.4, in: project)
+        check(leveled.segments[0].isUserEdited, "#50: zoom level change marks the segment user-edited")
+        let roundTrip = try RecordingEditProject.decodeJSON(try leveled.encodeJSON())
+        check(roundTrip.segments[0].isUserEdited, "#50: isUserEdited persists")
+    }
+
+    // 4. Changing zoom style re-plans auto segments, keeps manual / user-edited ones, and is undoable.
+    let logData = try Data(contentsOf: fixturesDir.appending(path: "topbar-hover-nav-26s.events.json"))
+    let log = try RecordingEventLog.decodeJSON(logData)
+    let duration = log.video.duration
+    let sourceSize = CGSize(width: log.video.width, height: log.video.height)
+    let masterURL = FileManager.default.temporaryDirectory.appending(path: "macsnap-ui7-\(UUID().uuidString).mp4")
+
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+    let model = RecordingEditorModel(masterVideoURL: masterURL, defaultConfig: .default, persistsToDisk: false)
+    defer { model.tearDown(undoManager: undoManager) }
+    model.configureForTesting(duration: duration, sourceSize: sourceSize, eventLog: log)
+    check(model.selectedSegmentID == nil, "#50: editor opens with nothing selected")
+    check(model.zoomStyle == .follow, "#50: new project follows the global style (follow)")
+    check(model.project.zoomStyle == nil, "#50: new project doesn't pin a style until changed")
+    check(!model.project.segments.isEmpty, "#50: follow plan has segments")
+
+    // Manual segment in a gap + one user-edited auto segment.
+    model.seek(to: duration - 0.6)
+    let manual = model.addSegmentAtPlayhead(undoManager: undoManager)
+    check(manual != nil, "#50: manual segment added")
+    guard let editedID = model.project.segments.first(where: { $0.source != .manual })?.id else {
+        check(false, "#50: need an auto segment to edit")
+        return
+    }
+    model.setSegmentZoomLevel(2.6, for: editedID, undoManager: undoManager)
+    let beforeStyle = model.project
+    let keptBefore = beforeStyle.segments.filter(\.isKeptOnReplan)
+    check(keptBefore.count == 2, "#50: two segments are protected from re-plan (got \(keptBefore.count))")
+
+    model.selectSegment(editedID)
+    model.setZoomStyle(.clicks, undoManager: undoManager)
+    let afterStyle = model.project
+    check(afterStyle.zoomStyle == .clicks, "#50: project stores the new style")
+    check(model.effectivePlannerConfig.style == .clicks, "#50: effective planner uses the new style")
+    check(afterStyle.segments != beforeStyle.segments, "#50: auto segments were re-planned")
+    for kept in keptBefore {
+        check(afterStyle.segments.contains(kept), "#50: protected segment \(kept.source) survives re-plan unchanged")
+    }
+    let freshAuto = afterStyle.segments.filter { !$0.isKeptOnReplan }
+    check(!freshAuto.isEmpty, "#50: clicks-only plan contributes auto segments")
+    let clicksPlan = RecordingTimelineEditor.sanitizedSegments(
+        ZoomPlanner.plan(log: log, config: .forSensitivity(.medium, style: .clicks)),
+        totalDuration: duration
+    )
+    check(freshAuto.allSatisfy { seg in clicksPlan.contains { $0.startTime < seg.endTime && seg.startTime < $0.endTime } },
+          "#50: fresh auto segments come from the clicks-only plan (clipped / bridged around protected ones)")
+    check(!afterStyle.segments.indices.dropFirst().contains { afterStyle.segments[$0].startTime < afterStyle.segments[$0 - 1].endTime - 1e-9 },
+          "#50: re-planned segments don't overlap")
+    check(model.renderPlan?.cameraTimeline != nil, "#50: render plan rebuilt for preview")
+    check(model.project.exportConfig(plannerConfig: model.effectivePlannerConfig).plannerConfig.style == .clicks,
+          "#50: editor export uses the per-recording style")
+
+    model.setZoomSensitivity(.high, undoManager: undoManager)
+    check(model.project.zoomSensitivity == .high, "#50: sensitivity stored on the project")
+    let afterSensitivity = model.project
+    for kept in keptBefore {
+        check(afterSensitivity.segments.contains(kept), "#50: protected segment survives sensitivity re-plan")
+    }
+
+    undoManager.undo()
+    check(model.project == afterStyle, "#50: undo restores the pre-sensitivity project")
+    undoManager.undo()
+    check(model.project == beforeStyle, "#50: undo restores the follow-style segments and style")
+    check(model.zoomStyle == .follow, "#50: undo restores follow style")
+    undoManager.redo()
+    check(model.project == afterStyle, "#50: redo re-applies the clicks-only plan")
+
+    // 4b. Re-plan bridges short gaps next to kept segments (no pump), never moving kept ones.
+    do {
+        let panelLog = try RecordingEventLog.decodeJSON(
+            try Data(contentsOf: fixturesDir.appending(path: "panel-hover-clicks-29s.events.json"))
+        )
+        let panelDuration = panelLog.video.duration
+        let config = ZoomPlannerConfig.forSensitivity(.medium, style: .clicks)
+        let plan = RecordingTimelineEditor.sanitizedSegments(ZoomPlanner.plan(log: panelLog, config: config), totalDuration: panelDuration)
+        guard plan.count >= 2, plan[1].startTime - plan[0].endTime > 3.0 else {
+            check(false, "#50: panel clicks plan has two sessions with a > 3 s gap")
+            return
+        }
+        // Kept manual segment 1 s after the first session, ending ~1.5 s before the second: both gaps < 3 s.
+        let keptStart = plan[0].endTime + 1.0
+        let keptEnd = min(plan[1].startTime - 1.5, keptStart + 2.0)
+        let keptSegment = ZoomSegment(startTime: keptStart, endTime: keptEnd, zoomLevel: 2.0, focus: .center, source: .manual)
+        // Short leftover case: a kept segment ending 0.2 s before the first session ends.
+        let tailKept = ZoomSegment(
+            startTime: plan[0].endTime - 2.2, endTime: plan[0].endTime - 0.2, zoomLevel: 2.0, focus: .center, source: .manual
+        )
+        for kept in [[keptSegment], [tailKept, keptSegment]] {
+            let project = RecordingEditProject(segments: kept, trimRange: .full(duration: panelDuration))
+            let replanned = RecordingTimelineEditor.replanAutoSegments(
+                eventLog: panelLog, plannerConfig: config, in: project, totalDuration: panelDuration
+            ).segments
+            for keptOne in kept {
+                check(replanned.contains(keptOne), "#50: kept segment unchanged after bridging re-plan")
+            }
+            for index in replanned.indices.dropFirst() {
+                let gap = replanned[index].startTime - replanned[index - 1].endTime
+                let touchesKept = replanned[index].isKeptOnReplan != replanned[index - 1].isKeptOnReplan
+                check(gap > -1e-9, "#50: bridged re-plan has no overlaps")
+                if touchesKept {
+                    check(gap < 1e-9 || gap >= 3.0, "#50: no short gap (pump) next to a kept segment (gap \(gap) at \(replanned[index].startTime))")
+                }
+            }
+        }
+    }
+
+    // 5. I / O set trim at playhead (undoable); ← / → step one frame.
+    model.seek(to: 2.0)
+    model.setTrimInAtPlayhead(undoManager: undoManager)
+    checkApprox(model.project.trimRange.startTime, 2.0, tolerance: 1e-6, "#50: I sets trim in at playhead")
+    model.seek(to: 12.0)
+    model.setTrimOutAtPlayhead(undoManager: undoManager)
+    checkApprox(model.project.trimRange.endTime, 12.0, tolerance: 1e-6, "#50: O sets trim out at playhead")
+    undoManager.undo()
+    checkApprox(model.project.trimRange.endTime, duration, tolerance: 1e-6, "#50: undo restores trim out")
+    model.seek(to: 5.0)
+    model.step(byFrames: 1)
+    checkApprox(model.currentTime, 5.0 + model.frameDuration, tolerance: 1e-9, "#50: → steps one frame")
+    model.selectTrim()
+    check(model.isTrimSelected && model.selectedSegmentID == nil, "#50: selecting trim clears segment selection")
+    model.selectSegment(editedID)
+    check(!model.isTrimSelected, "#50: selecting a segment clears trim selection")
+    model.clearSelection()
+    check(model.selectedSegmentID == nil && !model.isTrimSelected, "#50: Esc clears selection")
+
+    // 6. Offscreen screenshots: nothing selected / segment selected / empty state, light + dark.
+    guard let screenshotDir else { return }
+    try FileManager.default.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+    let previewURL = URL(filePath: #filePath).deletingLastPathComponent()
+        .appending(path: "../docs/screenshots/recording-f8b/01-idle-full-frame.png")
+    guard let source = CGImageSourceCreateWithURL(previewURL as CFURL, nil),
+          let previewImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        check(false, "#50: preview image for screenshots")
+        return
+    }
+    let thumbs = Array(repeating: previewImage, count: 10)
+    let waveform: [Float] = (0..<160).map { (index: Int) -> Float in
+        let t = Double(index)
+        let envelope: Double = 0.6 + 0.4 * abs(cos(t * 0.047))
+        let value: Double = 0.25 + 0.55 * abs(sin(t * 0.21)) * envelope
+        return Float(value)
+    }
+
+    func makeModel(segments: Bool) -> RecordingEditorModel {
+        let snap = RecordingEditorModel(masterVideoURL: masterURL, defaultConfig: .default, persistsToDisk: false)
+        var project = RecordingEditProject.initial(duration: duration, eventLog: log)
+        project.trimRange = RecordingTrimRange(startTime: 1.2, endTime: duration - 2.0)
+        if !segments { project.segments = [] }
+        snap.configureForTesting(
+            duration: duration,
+            sourceSize: sourceSize,
+            eventLog: log,
+            project: project,
+            thumbnails: thumbs,
+            waveformSamples: waveform
+        )
+        snap.seek(to: 6.4)
+        return snap
+    }
+
+    let nothingSelected = makeModel(segments: true)
+    let segmentSelected = makeModel(segments: true)
+    segmentSelected.selectSegment(segmentSelected.project.segments.dropFirst().first?.id)
+    let empty = makeModel(segments: false)
+    let shots: [(String, RecordingEditorModel)] = [
+        ("nothing-selected", nothingSelected),
+        ("segment-selected", segmentSelected),
+        ("empty-state", empty),
+    ]
+    for (name, shotModel) in shots {
+        let view = RecordingEditorWorkspaceView(model: shotModel, previewSnapshotImage: previewImage)
+        for (suffix, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            try renderOffscreenView(
+                view,
+                size: CGSize(width: 1180, height: 760),
+                appearance: appearance,
+                to: screenshotDir.appending(path: "\(name)-\(suffix).png")
+            )
+        }
+        shotModel.tearDown()
+    }
+    try renderOffscreenView(
+        RecordingEditorShortcutsView().background(Color(nsColor: .windowBackgroundColor)),
+        size: CGSize(width: 420, height: 300),
+        appearance: .darkAqua,
+        to: screenshotDir.appending(path: "shortcuts-dark.png")
+    )
+    print("  Saved #50 editor screenshots to \(screenshotDir.path(percentEncoded: false))")
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -6458,6 +6718,10 @@ struct RecordingCoreTestRunner {
             screenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
         var editorScreenshotDir: URL?
+        var polishScreenshotDir: URL?
+        if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
+            polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
         if let flagIndex = args.firstIndex(of: "--save-editor-screenshots"), flagIndex + 1 < args.count {
             editorScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -6497,6 +6761,7 @@ struct RecordingCoreTestRunner {
             try await testGIFC5DurationCapDelayAccumulationAndB3B4()
             try testWaveformNonContiguousBlockBuffer()
             try await testEndToEndEditorExportMP4AndGIF(editorScreenshotDir: editorScreenshotDir)
+            try testEditorPolishIssue50(screenshotDir: polishScreenshotDir)
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()

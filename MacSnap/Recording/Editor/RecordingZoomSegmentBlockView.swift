@@ -16,8 +16,12 @@ struct RecordingZoomSegmentBlockView: View {
     let onDelete: () -> Void
     let onResetFocus: () -> Void
 
+    static let height = 26.0
+    private static let cornerRadius = 6.0
+
     @State private var dragStartSegmentStart: Double?
     @State private var dragStartSegmentEnd: Double?
+    @State private var isHovered = false
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     private var blockWidth: Double {
@@ -31,43 +35,18 @@ struct RecordingZoomSegmentBlockView: View {
         return (segment.startTime / totalDuration) * trackWidth
     }
 
-    private var sourceSymbol: String {
-        switch segment.source {
-        case .click: "cursorarrow.click.2"
-        case .typing: "keyboard"
-        case .dwell: "cursorarrow.motionlines"
-        case .scroll: "arrow.up.and.down"
-        case .drag: "hand.draw"
-        case .manual: "plus.magnifyingglass"
-        }
-    }
-
-    private var sourceTitle: String {
-        switch segment.source {
-        case .click: "Click zoom"
-        case .typing: "Typing zoom"
-        case .dwell: "Hover zoom"
-        case .scroll: "Scroll zoom"
-        case .drag: "Drag zoom"
-        case .manual: "Manual zoom"
-        }
-    }
-
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: Self.cornerRadius)
                 .fill(fillStyle)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(
-                            isSelected ? Color.accentColor : Color.accentColor.opacity(0.45),
-                            lineWidth: isSelected ? 2 : 1
-                        )
+                    RoundedRectangle(cornerRadius: Self.cornerRadius)
+                        .strokeBorder(strokeStyle, lineWidth: isSelected ? 2 : 1)
                 }
 
             HStack(spacing: 4) {
                 if blockWidth >= 52 {
-                    Image(systemName: sourceSymbol)
+                    Image(systemName: segment.sourceSymbol)
                         .font(.caption2)
                         .accessibilityHidden(true)
                 }
@@ -83,7 +62,7 @@ struct RecordingZoomSegmentBlockView: View {
                         .accessibilityHidden(true)
                 }
             }
-            .foregroundStyle(isSelected ? .primary : .secondary)
+            .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary.opacity(0.8)))
             .padding(.horizontal, 10)
             .allowsHitTesting(false)
 
@@ -93,10 +72,11 @@ struct RecordingZoomSegmentBlockView: View {
                 resizeHandle(edge: .trailing)
             }
         }
-        .frame(width: blockWidth, height: 28)
+        .frame(width: blockWidth, height: Self.height)
         .opacity(isGlobalZoomEnabled ? 1.0 : 0.42)
         .offset(x: leadingOffset)
-        .contentShape(.rect(cornerRadius: 6))
+        .contentShape(.rect(cornerRadius: Self.cornerRadius))
+        .onHover { isHovered = $0 }
         .onTapGesture {
             onSelect()
         }
@@ -123,9 +103,10 @@ struct RecordingZoomSegmentBlockView: View {
             Divider()
             Button("Delete Zoom Segment", systemImage: "trash", role: .destructive, action: onDelete)
         }
+        .help("\(segment.sourceTitle) · drag to move, drag edges to resize")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
-            "\(sourceTitle), \(segment.zoomLevel.formatted(.number.precision(.fractionLength(1))))x, from \(RecordingTransportBarView.formatTimecode(segment.startTime)) to \(RecordingTransportBarView.formatTimecode(segment.endTime))"
+            "\(segment.sourceTitle), \(segment.zoomLevel.formatted(.number.precision(.fractionLength(1))))x, from \(RecordingTransportBarView.formatTimecode(segment.startTime)) to \(RecordingTransportBarView.formatTimecode(segment.endTime))"
         )
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default, onSelect)
@@ -134,9 +115,19 @@ struct RecordingZoomSegmentBlockView: View {
 
     private var fillStyle: Color {
         if isSelected {
+            Color.accentColor
+        } else if isHovered {
             Color.accentColor.opacity(0.32)
         } else {
-            Color.accentColor.opacity(0.16)
+            Color.accentColor.opacity(0.2)
+        }
+    }
+
+    private var strokeStyle: Color {
+        if isSelected {
+            Color.accentColor.mix(with: .white, by: 0.35)
+        } else {
+            Color.accentColor.opacity(isHovered ? 0.8 : 0.5)
         }
     }
 
@@ -146,12 +137,13 @@ struct RecordingZoomSegmentBlockView: View {
     }
 
     private func resizeHandle(edge: Edge) -> some View {
-        RoundedRectangle(cornerRadius: 2)
-            .fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.45))
-            .frame(width: 4, height: 14)
-            .padding(.horizontal, 3)
-            .frame(width: 10, height: 28)
+        Capsule()
+            .fill(isSelected ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(Color.accentColor.opacity(0.7)))
+            .frame(width: 3, height: 12)
+            .opacity(isSelected || isHovered ? 1 : 0)
+            .frame(width: 10, height: Self.height)
             .contentShape(.rect)
+            .pointerStyle(.frameResize(position: edge == .leading ? .leading : .trailing))
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
@@ -178,5 +170,29 @@ struct RecordingZoomSegmentBlockView: View {
                         onCommitDrag("Resize Zoom Segment")
                     }
             )
+    }
+}
+
+extension ZoomSegment {
+    var sourceSymbol: String {
+        switch source {
+        case .click: "cursorarrow.click.2"
+        case .typing: "keyboard"
+        case .dwell: "cursorarrow.motionlines"
+        case .scroll: "arrow.up.and.down"
+        case .drag: "hand.draw"
+        case .manual: "plus.magnifyingglass"
+        }
+    }
+
+    var sourceTitle: String {
+        switch source {
+        case .click: "Click zoom"
+        case .typing: "Typing zoom"
+        case .dwell: "Hover zoom"
+        case .scroll: "Scroll zoom"
+        case .drag: "Drag zoom"
+        case .manual: "Manual zoom"
+        }
     }
 }

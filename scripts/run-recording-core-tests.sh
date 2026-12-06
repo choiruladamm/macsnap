@@ -95,6 +95,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingZoomSegmentBlockView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorInspectorView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorShortcutsView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingExportSheetView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWorkspaceView.swift" \
   "$ROOT_DIR/MacSnap/Library/CaptureKind.swift" \

@@ -1,17 +1,12 @@
 import SwiftUI
 
-/// Inspector sidebar for editing the selected zoom segment, global auto-zoom,
-/// cursor style, frame presentation style, and trim range.
+/// Contextual inspector: recording-level settings when nothing is selected, the selected zoom
+/// segment's controls when a block is selected, and trim fields when a trim handle is selected.
 struct RecordingEditorInspectorView: View {
     let model: RecordingEditorModel
     @Environment(\.undoManager) private var undoManager
 
     @State private var zoomLevelDraft = RecordingTimelineEditor.defaultNewSegmentZoomLevel
-    @State private var autoZoomDraft = true
-    @State private var cursorSizeDraft: RecordingCursorSize = .large
-    @State private var clickHighlightDraft = true
-    @State private var hideIdleCursorDraft = true
-    @State private var frameEnabledDraft = false
     @State private var paddingDraft = 0.06
     @State private var cornerRadiusDraft = 18.0
     @State private var shadowRadiusDraft = 24.0
@@ -20,200 +15,149 @@ struct RecordingEditorInspectorView: View {
     @State private var isDraggingCornerRadius = false
     @State private var isDraggingShadow = false
 
-    private let backgroundColumns = [GridItem(.adaptive(minimum: 32, maximum: 40), spacing: 8)]
+    static let width = 280.0
+    private let backgroundColumns = [GridItem(.adaptive(minimum: 30, maximum: 40), spacing: 8)]
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                selectedSegmentSection
-                Divider()
-                globalZoomSection
-                Divider()
-                cursorStyleSection
-                Divider()
-                frameStyleSection
-                Divider()
-                trimSection
+        Form {
+            if let segment = model.selectedSegment {
+                segmentSections(segment)
+            } else if model.isTrimSelected {
+                trimSections
+            } else {
+                recordingSections
             }
-            .padding(14)
         }
-        .frame(width: 284)
-        .clipped()
-        .background(.regularMaterial)
+        .formStyle(.grouped)
+        .controlSize(.small)
+        .frame(width: Self.width)
+        .scrollContentBackground(.hidden)
+        .background(.background.secondary)
         .onAppear(perform: syncDraftsFromModel)
         .onChange(of: model.project) { syncDraftsFromModel() }
         .onChange(of: model.selectedSegmentID) { syncDraftsFromModel() }
-        .onChange(of: autoZoomDraft) { _, newValue in
-            guard newValue != model.project.autoZoomEnabled else { return }
-            model.setAutoZoomEnabled(newValue, undoManager: undoManager)
-        }
-        .onChange(of: cursorSizeDraft) { _, newValue in
-            guard newValue != model.project.cursorStyle.size else { return }
-            model.setCursorSize(newValue, undoManager: undoManager)
-        }
-        .onChange(of: clickHighlightDraft) { _, newValue in
-            guard newValue != model.project.cursorStyle.showClickHighlight else { return }
-            model.setClickHighlight(newValue, undoManager: undoManager)
-        }
-        .onChange(of: hideIdleCursorDraft) { _, newValue in
-            guard newValue != model.project.cursorStyle.hideWhenIdle else { return }
-            model.setHideIdleCursor(newValue, undoManager: undoManager)
-        }
-        .onChange(of: frameEnabledDraft) { _, newValue in
-            guard newValue != model.project.frameStyle.isEnabled else { return }
-            model.setFrameStyleEnabled(newValue, undoManager: undoManager)
-        }
     }
 
-    // MARK: - Selected Zoom Segment
+    // MARK: - Recording Level (nothing selected)
 
-    private var selectedSegmentSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Zoom Segment", systemImage: "magnifyingglass")
-                .font(.headline)
+    @ViewBuilder
+    private var recordingSections: some View {
+        Section {
+            Toggle("Auto-zoom", isOn: binding(\.autoZoomEnabled) { model.setAutoZoomEnabled($0, undoManager: undoManager) })
+                .toggleStyle(.switch)
 
-            if let segment = model.selectedSegment {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Zoom Level")
-                            .font(.callout)
-                        Spacer()
-                        Text("\(zoomLevelDraft.formatted(.number.precision(.fractionLength(1))))×")
-                            .font(.callout)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
+            Picker("Style", selection: Binding(
+                get: { model.zoomStyle },
+                set: { model.setZoomStyle($0, undoManager: undoManager) }
+            )) {
+                ForEach(ZoomStyle.allCases) { style in
+                    Text(style.title).tag(style)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(model.eventLog == nil)
 
-                    Slider(
-                        value: $zoomLevelDraft,
-                        in: RecordingTimelineEditor.minZoomLevel...RecordingTimelineEditor.maxZoomLevel,
-                        step: 0.1
-                    ) {
-                        Text("Zoom Level")
-                    } onEditingChanged: { isEditing in
-                        isDraggingZoom = isEditing
-                        if isEditing {
-                            model.beginInteractiveEdit()
-                        } else {
-                            model.setSegmentZoomLevel(zoomLevelDraft, for: segment.id, undoManager: undoManager, isInteractive: true)
-                            model.commitInteractiveEdit(actionName: "Change Zoom Level", undoManager: undoManager)
-                        }
-                    }
-                    .labelsHidden()
-                    .onChange(of: zoomLevelDraft) { _, newValue in
-                        guard abs(newValue - segment.zoomLevel) > 1e-9 else { return }
-                        if isDraggingZoom {
-                            model.setSegmentZoomLevel(newValue, for: segment.id, undoManager: undoManager, isInteractive: true)
-                        } else {
-                            model.setSegmentZoomLevel(newValue, for: segment.id, undoManager: undoManager, isInteractive: false)
-                        }
-                    }
-
-                    HStack {
-                        Text("Range")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(
-                            "\(RecordingTransportBarView.formatTimecode(segment.startTime)) – \(RecordingTransportBarView.formatTimecode(segment.endTime))"
-                        )
-                        .font(.caption)
-                        .monospacedDigit()
-                    }
-
-                    HStack {
-                        Text("Focus Point")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(
-                            "X \(segment.focus.x.formatted(.percent.precision(.fractionLength(0)))) · Y \(segment.focus.y.formatted(.percent.precision(.fractionLength(0))))"
-                        )
-                        .font(.caption)
-                        .monospacedDigit()
-                    }
-
-                    Text("Click anywhere on the video preview to reposition focus.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 8) {
-                        Button("Center Focus", systemImage: "scope") {
-                            model.setSegmentFocus(.center, for: segment.id, undoManager: undoManager)
-                        }
-                        .controlSize(.small)
-
-                        Spacer()
-
-                        Button("Delete", systemImage: "trash", role: .destructive) {
-                            model.deleteSegment(id: segment.id, undoManager: undoManager)
-                        }
-                        .controlSize(.small)
+            if model.zoomStyle == .clicks {
+                Picker("Sensitivity", selection: Binding(
+                    get: { model.zoomSensitivity },
+                    set: { model.setZoomSensitivity($0, undoManager: undoManager) }
+                )) {
+                    ForEach(ZoomSensitivity.allCases) { sensitivity in
+                        Text(sensitivity.title).tag(sensitivity)
                     }
                 }
-            } else {
-                Text("Select a block on the Zoom track to adjust its zoom level and focus point, or add one at the playhead.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .pickerStyle(.segmented)
+                .disabled(model.eventLog == nil)
             }
+
+            if model.project.segments.isEmpty {
+                zoomEmptyState
+            } else {
+                LabeledContent("Segments") {
+                    Text(model.project.segments.count, format: .number)
+                        .monospacedDigit()
+                }
+            }
+        } header: {
+            Text("Zoom")
+        } footer: {
+            Text(model.eventLog == nil
+                 ? "No cursor data was recorded, so auto-zoom can’t plan segments. Add zooms manually."
+                 : "\(model.zoomStyle.subtitle) Changing style re-plans auto segments and keeps ones you edited.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-    }
 
-    // MARK: - Global Auto-Zoom
-
-    private var globalZoomSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Auto-Zoom", systemImage: "sparkles")
-                .font(.headline)
-
-            Toggle("Enable Zoom", isOn: $autoZoomDraft)
-                .controlSize(.small)
-
-            Text(
-                model.project.segments.isEmpty
-                    ? "No zoom segments on the timeline."
-                    : "\(model.project.segments.count) zoom \(model.project.segments.count == 1 ? "segment" : "segments") configured."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-    }
-
-    // MARK: - Cursor Style
-
-    private var cursorStyleSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Cursor", systemImage: "cursorarrow")
-                .font(.headline)
-
-            Picker("Cursor Size", selection: $cursorSizeDraft) {
+        Section("Cursor") {
+            Picker("Size", selection: binding(\.cursorStyle.size) { model.setCursorSize($0, undoManager: undoManager) }) {
                 ForEach(RecordingCursorSize.allCases) { size in
                     Text(size.title).tag(size)
                 }
             }
             .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
 
-            Toggle("Click highlight ripple", isOn: $clickHighlightDraft)
-                .controlSize(.small)
+            Toggle("Click highlight", isOn: binding(\.cursorStyle.showClickHighlight) {
+                model.setClickHighlight($0, undoManager: undoManager)
+            })
+            .toggleStyle(.switch)
 
-            Toggle("Hide cursor when idle", isOn: $hideIdleCursorDraft)
-                .controlSize(.small)
+            Toggle("Hide when idle", isOn: binding(\.cursorStyle.hideWhenIdle) {
+                model.setHideIdleCursor($0, undoManager: undoManager)
+            })
+            .toggleStyle(.switch)
+        }
+
+        frameSection
+
+        Section("Trim") {
+            trimSummaryRows
+            if model.isTrimmed {
+                Button("Reset Trim", systemImage: "arrow.counterclockwise") {
+                    model.resetTrim(undoManager: undoManager)
+                }
+            }
         }
     }
 
-    // MARK: - Frame Style
+    private var zoomEmptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "plus.magnifyingglass")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text("No zoom segments yet")
+                .font(.callout.weight(.medium))
+            Text(model.eventLog == nil ? "Press Add Zoom to zoom in at the playhead." : "Press Add Zoom or Auto-Detect.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 8) {
+                Button("Add Zoom") {
+                    model.addSegmentAtPlayhead(undoManager: undoManager)
+                }
+                .help("Add a zoom segment at the playhead (Z)")
+                if model.eventLog != nil {
+                    Button("Auto-Detect") {
+                        model.resetAutoSegments(undoManager: undoManager)
+                    }
+                    .help("Re-plan zoom segments from recorded activity")
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .contain)
+    }
 
-    private var frameStyleSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Frame Style", systemImage: "rectangle.inset.filled")
-                .font(.headline)
-
-            Toggle("Background frame & shadow", isOn: $frameEnabledDraft)
-                .controlSize(.small)
+    @ViewBuilder
+    private var frameSection: some View {
+        Section("Frame") {
+            Toggle("Background & shadow", isOn: binding(\.frameStyle.isEnabled) {
+                model.setFrameStyleEnabled($0, undoManager: undoManager)
+            })
+            .toggleStyle(.switch)
 
             if model.project.frameStyle.isEnabled {
                 LazyVGrid(columns: backgroundColumns, spacing: 8) {
@@ -221,6 +165,7 @@ struct RecordingEditorInspectorView: View {
                         backgroundSwatch(preset)
                     }
                 }
+                .padding(.vertical, 2)
 
                 sliderRow(
                     title: "Padding",
@@ -236,7 +181,7 @@ struct RecordingEditorInspectorView: View {
                 )
 
                 sliderRow(
-                    title: "Corner Radius",
+                    title: "Corners",
                     valueText: "\(Int(cornerRadiusDraft.rounded())) pt",
                     value: $cornerRadiusDraft,
                     modelValue: model.project.frameStyle.cornerRadius,
@@ -264,20 +209,152 @@ struct RecordingEditorInspectorView: View {
         }
     }
 
+    // MARK: - Zoom Segment
+
+    @ViewBuilder
+    private func segmentSections(_ segment: ZoomSegment) -> some View {
+        Section {
+            LabeledContent("Source") {
+                Label(segment.sourceTitle, systemImage: segment.sourceSymbol)
+            }
+
+            sliderRow(
+                title: "Zoom level",
+                valueText: "\(zoomLevelDraft.formatted(.number.precision(.fractionLength(1))))×",
+                value: $zoomLevelDraft,
+                modelValue: segment.zoomLevel,
+                isDragging: $isDraggingZoom,
+                range: RecordingTimelineEditor.minZoomLevel...RecordingTimelineEditor.maxZoomLevel,
+                step: 0.1,
+                actionName: "Change Zoom Level",
+                onPreviewChange: {
+                    model.setSegmentZoomLevel($0, for: segment.id, undoManager: undoManager, isInteractive: true)
+                },
+                onDiscreteChange: {
+                    model.setSegmentZoomLevel($0, for: segment.id, undoManager: undoManager)
+                }
+            )
+
+            LabeledContent("Range") {
+                Text("\(timecode(segment.startTime)) – \(timecode(segment.endTime))")
+                    .monospacedDigit()
+            }
+            LabeledContent("Length") {
+                Text(timecode(segment.endTime - segment.startTime))
+                    .monospacedDigit()
+            }
+        } header: {
+            Text("Zoom Segment")
+        }
+
+        Section {
+            LabeledContent("Center") {
+                Text("X \(segment.focus.x.formatted(.percent.precision(.fractionLength(0)))) · Y \(segment.focus.y.formatted(.percent.precision(.fractionLength(0))))")
+                    .monospacedDigit()
+            }
+            Button("Center Focus", systemImage: "scope") {
+                model.setSegmentFocus(.center, for: segment.id, undoManager: undoManager)
+            }
+        } header: {
+            Text("Focus")
+        } footer: {
+            Text("Click the preview to move the focus point.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
+        Section {
+            Button("Delete Segment", systemImage: "trash", role: .destructive) {
+                model.deleteSegment(id: segment.id, undoManager: undoManager)
+            }
+            .help("Delete the selected zoom segment (Delete)")
+        } footer: {
+            Text("Press Esc to show recording settings.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Trim (trim handle selected)
+
+    @ViewBuilder
+    private var trimSections: some View {
+        Section("Trim") {
+            trimSummaryRows
+        }
+        Section {
+            Button("Set In to Playhead", systemImage: "arrow.right.to.line") {
+                model.setTrimInAtPlayhead(undoManager: undoManager)
+            }
+            .help("Set trim in at the playhead (I)")
+            Button("Set Out to Playhead", systemImage: "arrow.left.to.line") {
+                model.setTrimOutAtPlayhead(undoManager: undoManager)
+            }
+            .help("Set trim out at the playhead (O)")
+            Button("Reset Trim", systemImage: "arrow.counterclockwise") {
+                model.resetTrim(undoManager: undoManager)
+            }
+            .disabled(!model.isTrimmed)
+        } footer: {
+            Text("Press Esc to show recording settings.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var trimSummaryRows: some View {
+        LabeledContent("In") {
+            Text(timecode(model.project.trimRange.startTime)).monospacedDigit()
+        }
+        LabeledContent("Out") {
+            Text(timecode(model.project.trimRange.endTime)).monospacedDigit()
+        }
+        LabeledContent("Duration") {
+            Text(timecode(model.trimmedDuration))
+                .monospacedDigit()
+                .fontWeight(.medium)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func timecode(_ seconds: Double) -> String {
+        RecordingTransportBarView.formatTimecode(seconds)
+    }
+
+    /// Reads a project value and routes writes through an undoable model setter.
+    private func binding<Value: Equatable>(
+        _ keyPath: KeyPath<RecordingEditProject, Value>,
+        set: @escaping (Value) -> Void
+    ) -> Binding<Value> {
+        Binding(
+            get: { model.project[keyPath: keyPath] },
+            set: { newValue in
+                guard newValue != model.project[keyPath: keyPath] else { return }
+                set(newValue)
+            }
+        )
+    }
+
     private func backgroundSwatch(_ preset: RecordingFrameBackgroundPreset) -> some View {
         let isSelected = model.project.frameStyle.background == preset.background
         return Button {
             model.setFrameBackground(preset.background, undoManager: undoManager)
         } label: {
-            RoundedRectangle(cornerRadius: 7)
+            RoundedRectangle(cornerRadius: 6)
                 .fill(swatchStyle(for: preset.background))
-                .frame(height: 26)
+                .frame(height: 24)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 7)
-                        .strokeBorder(
-                            isSelected ? Color.accentColor : Color.secondary.opacity(0.35),
-                            lineWidth: isSelected ? 2.5 : 1
-                        )
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(.separator, lineWidth: 0.5)
+                }
+                .padding(2)
+                .overlay {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.accentColor, lineWidth: 2)
+                    }
                 }
         }
         .buttonStyle(.plain)
@@ -319,10 +396,8 @@ struct RecordingEditorInspectorView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
-                    .font(.caption)
                 Spacer()
                 Text(valueText)
-                    .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
@@ -339,7 +414,7 @@ struct RecordingEditorInspectorView: View {
                 }
             }
             .labelsHidden()
-            .controlSize(.small)
+            .accessibilityValue(valueText)
             .onChange(of: value.wrappedValue) { _, next in
                 guard abs(next - modelValue) > 1e-9 else { return }
                 if isDragging.wrappedValue {
@@ -351,53 +426,10 @@ struct RecordingEditorInspectorView: View {
         }
     }
 
-    // MARK: - Trim Summary
-
-    private var trimSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Trim", systemImage: "scissors")
-                .font(.headline)
-
-            HStack {
-                Text("In / Out")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(
-                    "\(RecordingTransportBarView.formatTimecode(model.project.trimRange.startTime)) – \(RecordingTransportBarView.formatTimecode(model.project.trimRange.endTime))"
-                )
-                .font(.caption)
-                .monospacedDigit()
-            }
-
-            HStack {
-                Text("Export Duration")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(RecordingTransportBarView.formatTimecode(model.trimmedDuration))
-                    .font(.caption.weight(.medium))
-                    .monospacedDigit()
-            }
-
-            if model.isTrimmed {
-                Button("Reset Trim", systemImage: "arrow.counterclockwise") {
-                    model.resetTrim(undoManager: undoManager)
-                }
-                .controlSize(.small)
-            }
-        }
-    }
-
     private func syncDraftsFromModel() {
         if let segment = model.selectedSegment, !isDraggingZoom {
             zoomLevelDraft = segment.zoomLevel
         }
-        autoZoomDraft = model.project.autoZoomEnabled
-        cursorSizeDraft = model.project.cursorStyle.size
-        clickHighlightDraft = model.project.cursorStyle.showClickHighlight
-        hideIdleCursorDraft = model.project.cursorStyle.hideWhenIdle
-        frameEnabledDraft = model.project.frameStyle.isEnabled
         if !isDraggingPadding {
             paddingDraft = model.project.frameStyle.paddingFraction
         }

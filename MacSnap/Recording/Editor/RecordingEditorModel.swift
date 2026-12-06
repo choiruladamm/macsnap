@@ -35,7 +35,13 @@ final class RecordingEditorModel {
     var isSaveErrorPresented = false
 
     private(set) var project: RecordingEditProject
-    var selectedSegmentID: UUID?
+    var selectedSegmentID: UUID? {
+        didSet {
+            if selectedSegmentID != nil { isTrimSelected = false }
+        }
+    }
+    /// True while a trim handle is the inspector's selection (cleared by selecting a segment).
+    private(set) var isTrimSelected = false
 
     private(set) var currentTime = 0.0
     private(set) var isPlaying = false
@@ -158,6 +164,24 @@ final class RecordingEditorModel {
         exportFormat == .gif && exceedsGIFDurationCap
     }
 
+    /// Planner config for this recording: the project's zoom style/sensitivity over the global default.
+    var effectivePlannerConfig: ZoomPlannerConfig {
+        project.plannerConfig(base: defaultConfig.plannerConfig)
+    }
+
+    var zoomStyle: ZoomStyle {
+        effectivePlannerConfig.style
+    }
+
+    var zoomSensitivity: ZoomSensitivity {
+        project.zoomSensitivity ?? defaultConfig.plannerConfig.sensitivity
+    }
+
+    /// Duration of one video frame at the recording's frame rate (← / → step).
+    var frameDuration: Double {
+        1.0 / max(1.0, frameRate)
+    }
+
     var isInteractiveEditActive: Bool {
         interactiveStartProject != nil
     }
@@ -233,14 +257,14 @@ final class RecordingEditorModel {
                 self.isSavingDisabled = true
                 self.hasUnsavedChanges = false
             }
-            self.selectedSegmentID = self.project.segments.first?.id
+            self.selectedSegmentID = nil
             self.currentTime = self.project.trimRange.startTime
 
             let (playerItem, plan) = try await RecordingVideoCompositionBuilder.makePreviewPlayerItem(
                 videoURL: masterURL,
                 eventLog: self.eventLog,
                 overrideSegments: self.project.segments,
-                config: self.project.exportConfig(plannerConfig: fallbackConfig.plannerConfig)
+                config: self.project.exportConfig(plannerConfig: self.effectivePlannerConfig)
             )
             guard !Task.isCancelled, !isTornDown else { return }
 
@@ -284,7 +308,7 @@ final class RecordingEditorModel {
             eventLog: eventLog,
             defaultConfig: defaultConfig
         )).clamped(to: duration)
-        self.selectedSegmentID = self.project.segments.first?.id
+        self.selectedSegmentID = nil
         self.currentTime = self.project.trimRange.startTime
         self.renderPlan = RecordingRenderPlan.make(
             eventLog: eventLog,
@@ -292,7 +316,7 @@ final class RecordingEditorModel {
             sourceSize: sourceSize,
             duration: duration,
             frameRate: frameRate,
-            config: self.project.exportConfig(plannerConfig: defaultConfig.plannerConfig)
+            config: self.project.exportConfig(plannerConfig: effectivePlannerConfig)
         )
         self.isLoaded = true
     }
@@ -392,6 +416,10 @@ final class RecordingEditorModel {
         player.rate = nextRate
     }
 
+    func step(byFrames frames: Int) {
+        step(bySeconds: Double(frames) * frameDuration)
+    }
+
     func step(bySeconds delta: Double) {
         pause()
         let clamped = min(max(currentTime + delta, 0.0), totalDuration)
@@ -416,6 +444,16 @@ final class RecordingEditorModel {
 
     func selectSegment(_ id: UUID?) {
         selectedSegmentID = id
+    }
+
+    func selectTrim() {
+        selectedSegmentID = nil
+        isTrimSelected = true
+    }
+
+    func clearSelection() {
+        selectedSegmentID = nil
+        isTrimSelected = false
     }
 
     @discardableResult
@@ -556,7 +594,7 @@ final class RecordingEditorModel {
         applyDiscreteEdit(actionName: "Reset Auto-Zoom", undoManager: undoManager) { current in
             RecordingTimelineEditor.resetAutoSegments(
                 eventLog: eventLog,
-                plannerConfig: defaultConfig.plannerConfig,
+                plannerConfig: effectivePlannerConfig,
                 in: current,
                 totalDuration: totalDuration
             )
@@ -584,6 +622,22 @@ final class RecordingEditorModel {
         seek(to: updated.trimRange.endTime, exact: false)
     }
 
+    /// I key: moves trim in to the playhead.
+    func setTrimInAtPlayhead(undoManager: UndoManager?) {
+        let time = currentTime
+        applyDiscreteEdit(actionName: "Set Trim In", undoManager: undoManager) { current in
+            RecordingTimelineEditor.setTrimStart(time, in: current, totalDuration: totalDuration)
+        }
+    }
+
+    /// O key: moves trim out to the playhead.
+    func setTrimOutAtPlayhead(undoManager: UndoManager?) {
+        let time = currentTime
+        applyDiscreteEdit(actionName: "Set Trim Out", undoManager: undoManager) { current in
+            RecordingTimelineEditor.setTrimEnd(time, in: current, totalDuration: totalDuration)
+        }
+    }
+
     func resetTrim(undoManager: UndoManager?) {
         applyDiscreteEdit(actionName: "Reset Trim", undoManager: undoManager) { current in
             RecordingTimelineEditor.resetTrim(in: current, totalDuration: totalDuration)
@@ -591,6 +645,43 @@ final class RecordingEditorModel {
     }
 
     // MARK: - Style & Export Settings
+
+    /// Switches this recording's zoom style, re-planning auto segments while keeping manual / user-edited ones.
+    func setZoomStyle(_ style: ZoomStyle, undoManager: UndoManager?) {
+        guard style != zoomStyle else { return }
+        applyZoomPlanning(actionName: "Change Zoom Style", undoManager: undoManager) { next in
+            next.zoomStyle = style
+        }
+    }
+
+    /// Changes Clicks only sensitivity for this recording and re-plans auto segments.
+    func setZoomSensitivity(_ sensitivity: ZoomSensitivity, undoManager: UndoManager?) {
+        guard sensitivity != zoomSensitivity else { return }
+        applyZoomPlanning(actionName: "Change Zoom Sensitivity", undoManager: undoManager) { next in
+            next.zoomSensitivity = sensitivity
+        }
+    }
+
+    private func applyZoomPlanning(
+        actionName: String,
+        undoManager: UndoManager?,
+        change: (inout RecordingEditProject) -> Void
+    ) {
+        let base = defaultConfig.plannerConfig
+        applyDiscreteEdit(actionName: actionName, undoManager: undoManager) { current in
+            var next = current
+            change(&next)
+            return RecordingTimelineEditor.replanAutoSegments(
+                eventLog: eventLog,
+                plannerConfig: next.plannerConfig(base: base),
+                in: next,
+                totalDuration: totalDuration
+            )
+        }
+        if let selectedSegmentID, !project.segments.contains(where: { $0.id == selectedSegmentID }) {
+            self.selectedSegmentID = nil
+        }
+    }
 
     func setAutoZoomEnabled(_ enabled: Bool, undoManager: UndoManager?) {
         applyDiscreteEdit(actionName: enabled ? "Enable Zoom" : "Disable Zoom", undoManager: undoManager) { current in
@@ -865,7 +956,7 @@ final class RecordingEditorModel {
         let sidecarURL = eventLogURL
         let segments = project.segments
         let trim = project.trimRange
-        let renderConfig = project.exportConfig(plannerConfig: defaultConfig.plannerConfig)
+        let renderConfig = project.exportConfig(plannerConfig: effectivePlannerConfig)
         let gifConfig = project.gifConfig
 
         exportPhase = .exporting(progress: 0.0, format: format)
@@ -1052,7 +1143,7 @@ final class RecordingEditorModel {
             sourceSize: sourceSize,
             duration: totalDuration,
             frameRate: frameRate,
-            config: project.exportConfig(plannerConfig: defaultConfig.plannerConfig)
+            config: project.exportConfig(plannerConfig: effectivePlannerConfig)
         )
         self.renderPlan = plan
 
