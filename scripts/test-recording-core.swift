@@ -6562,8 +6562,8 @@ private func testEditorPolishIssue50(screenshotDir: URL?) throws {
         ZoomPlanner.plan(log: log, config: .forSensitivity(.medium, style: .clicks)),
         totalDuration: duration
     )
-    check(freshAuto.allSatisfy { seg in clicksPlan.contains { $0.startTime <= seg.startTime + 1e-9 && seg.endTime <= $0.endTime + 1e-9 } },
-          "#50: fresh auto segments are clicks-only plan segments clipped around protected ones")
+    check(freshAuto.allSatisfy { seg in clicksPlan.contains { $0.startTime < seg.endTime && seg.startTime < $0.endTime } },
+          "#50: fresh auto segments come from the clicks-only plan (clipped / bridged around protected ones)")
     check(!afterStyle.segments.indices.dropFirst().contains { afterStyle.segments[$0].startTime < afterStyle.segments[$0 - 1].endTime - 1e-9 },
           "#50: re-planned segments don't overlap")
     check(model.renderPlan?.cameraTimeline != nil, "#50: render plan rebuilt for preview")
@@ -6584,6 +6584,45 @@ private func testEditorPolishIssue50(screenshotDir: URL?) throws {
     check(model.zoomStyle == .follow, "#50: undo restores follow style")
     undoManager.redo()
     check(model.project == afterStyle, "#50: redo re-applies the clicks-only plan")
+
+    // 4b. Re-plan bridges short gaps next to kept segments (no pump), never moving kept ones.
+    do {
+        let panelLog = try RecordingEventLog.decodeJSON(
+            try Data(contentsOf: fixturesDir.appending(path: "panel-hover-clicks-29s.events.json"))
+        )
+        let panelDuration = panelLog.video.duration
+        let config = ZoomPlannerConfig.forSensitivity(.medium, style: .clicks)
+        let plan = RecordingTimelineEditor.sanitizedSegments(ZoomPlanner.plan(log: panelLog, config: config), totalDuration: panelDuration)
+        guard plan.count >= 2, plan[1].startTime - plan[0].endTime > 3.0 else {
+            check(false, "#50: panel clicks plan has two sessions with a > 3 s gap")
+            return
+        }
+        // Kept manual segment 1 s after the first session, ending ~1.5 s before the second: both gaps < 3 s.
+        let keptStart = plan[0].endTime + 1.0
+        let keptEnd = min(plan[1].startTime - 1.5, keptStart + 2.0)
+        let keptSegment = ZoomSegment(startTime: keptStart, endTime: keptEnd, zoomLevel: 2.0, focus: .center, source: .manual)
+        // Short leftover case: a kept segment ending 0.2 s before the first session ends.
+        let tailKept = ZoomSegment(
+            startTime: plan[0].endTime - 2.2, endTime: plan[0].endTime - 0.2, zoomLevel: 2.0, focus: .center, source: .manual
+        )
+        for kept in [[keptSegment], [tailKept, keptSegment]] {
+            let project = RecordingEditProject(segments: kept, trimRange: .full(duration: panelDuration))
+            let replanned = RecordingTimelineEditor.replanAutoSegments(
+                eventLog: panelLog, plannerConfig: config, in: project, totalDuration: panelDuration
+            ).segments
+            for keptOne in kept {
+                check(replanned.contains(keptOne), "#50: kept segment unchanged after bridging re-plan")
+            }
+            for index in replanned.indices.dropFirst() {
+                let gap = replanned[index].startTime - replanned[index - 1].endTime
+                let touchesKept = replanned[index].isKeptOnReplan != replanned[index - 1].isKeptOnReplan
+                check(gap > -1e-9, "#50: bridged re-plan has no overlaps")
+                if touchesKept {
+                    check(gap < 1e-9 || gap >= 3.0, "#50: no short gap (pump) next to a kept segment (gap \(gap) at \(replanned[index].startTime))")
+                }
+            }
+        }
+    }
 
     // 5. I / O set trim at playhead (undoable); ← / → step one frame.
     model.seek(to: 2.0)

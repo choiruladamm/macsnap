@@ -12,6 +12,8 @@ struct RecordingEditorShortcutsView: View {
         ("⌫", "Delete selected zoom"),
         ("Esc", "Clear selection"),
         ("⌘Z  ⇧⌘Z", "Undo / Redo"),
+        ("⌘E", "Export"),
+        ("⌥⌘I", "Show / hide inspector"),
     ]
 
     var body: some View {

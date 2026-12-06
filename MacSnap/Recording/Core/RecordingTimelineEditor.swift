@@ -420,8 +420,27 @@ nonisolated enum RecordingTimelineEditor {
             }
             emit(until: candidate.endTime)
         }
+        // The planner's anti-pump bridging never saw the kept segments, so close short gaps between a new
+        // piece and a kept neighbour by stretching the new piece (kept segments never move). This also
+        // absorbs leftovers dropped above for being shorter than `minSegmentDuration`.
+        let bridgeGap = max(plannerConfig.antiPumpMinGapSeconds, 3.0)
+        let keptIDs = Set(kept.map(\.id))
+        var merged = (kept + fresh).sorted { $0.startTime < $1.startTime }
+        if merged.count > 1 {
+            for index in 1..<merged.count {
+                let gap = merged[index].startTime - merged[index - 1].endTime
+                guard gap > 0, gap < bridgeGap else { continue }
+                let previousKept = keptIDs.contains(merged[index - 1].id)
+                let nextKept = keptIDs.contains(merged[index].id)
+                if previousKept, !nextKept {
+                    merged[index].startTime = merged[index - 1].endTime
+                } else if nextKept, !previousKept {
+                    merged[index - 1].endTime = merged[index].startTime
+                }
+            }
+        }
         var updated = project
-        updated.segments = sanitizedSegments(kept + fresh, totalDuration: totalDuration)
+        updated.segments = sanitizedSegments(merged, totalDuration: totalDuration)
         return updated
     }
 
