@@ -11789,6 +11789,112 @@ private func testZoomSegmentEditingIssue77() throws {
     }
 }
 
+func testWindowActivationPolicyAndMatching() {
+    check(
+        WindowActivation.recordingEditorWindowID == RecordingEditorWindow.id,
+        "#84: WindowActivation.recordingEditorWindowID stays in sync with RecordingEditorWindow.id"
+    )
+    check(
+        WindowActivation.matchesWindow(identifier: "library-AppWindow-1", windowID: WindowActivation.libraryWindowID),
+        "#84: matches Library scene identifier with SwiftUI suffix"
+    )
+    check(
+        WindowActivation.matchesWindow(
+            identifier: "recording-editor-AppWindow-1",
+            windowID: WindowActivation.recordingEditorWindowID
+        ),
+        "#84: matches Recording Editor scene identifier with SwiftUI suffix"
+    )
+    check(
+        WindowActivation.matchesWindow(
+            identifier: "com_apple_SwiftUI_Settings_window-1",
+            windowID: WindowActivation.settingsWindowID
+        ),
+        "#84: matches underscore Settings window identifier"
+    )
+    check(
+        WindowActivation.matchesWindow(
+            identifier: "com.apple.SwiftUI.Settings",
+            windowID: WindowActivation.settingsWindowID
+        ),
+        "#84: matches dotted Settings window identifier"
+    )
+    check(
+        !WindowActivation.matchesWindow(identifier: nil, windowID: WindowActivation.libraryWindowID),
+        "#84: nil identifier does not match"
+    )
+    check(
+        !WindowActivation.matchesWindow(identifier: "", windowID: WindowActivation.libraryWindowID),
+        "#84: empty identifier does not match"
+    )
+    check(
+        !WindowActivation.matchesWindow(identifier: "Item-0", windowID: WindowActivation.libraryWindowID),
+        "#84: internal MenuBarExtra window does not match Library"
+    )
+
+    check(
+        WindowActivation.isStandardWindow(
+            identifier: "library-AppWindow-1",
+            isNormalLevel: true,
+            isPanel: false
+        ),
+        "#84: normal-level Library window is standard"
+    )
+    check(
+        WindowActivation.isStandardWindow(
+            identifier: "recording-editor",
+            isNormalLevel: true,
+            isPanel: false
+        ),
+        "#84: normal-level Recording Editor window is standard"
+    )
+    check(
+        WindowActivation.isStandardWindow(
+            identifier: "com_apple_SwiftUI_Settings_window-1",
+            isNormalLevel: true,
+            isPanel: false
+        ),
+        "#84: normal-level Settings window is standard"
+    )
+    check(
+        !WindowActivation.isStandardWindow(
+            identifier: "library-AppWindow-1",
+            isNormalLevel: true,
+            isPanel: true
+        ),
+        "#84: NSPanel is never treated as a standard app window"
+    )
+    check(
+        !WindowActivation.isStandardWindow(
+            identifier: "library-AppWindow-1",
+            isNormalLevel: false,
+            isPanel: false
+        ),
+        "#84: elevated-level window is not treated as a standard app window"
+    )
+    check(
+        !WindowActivation.isStandardWindow(
+            identifier: "NSStatusBarWindow",
+            isNormalLevel: true,
+            isPanel: false
+        ),
+        "#84: status bar window is not treated as a standard app window"
+    )
+
+    check(
+        WindowActivation.shouldRevertToAccessory(otherOpenStandardWindowCount: 0, hasPendingActivation: false),
+        "#84: reverts to accessory when last standard window closes and no activation is pending"
+    )
+    check(
+        !WindowActivation.shouldRevertToAccessory(otherOpenStandardWindowCount: 1, hasPendingActivation: false),
+        "#84: stays regular while another standard window remains open or miniaturized"
+    )
+    check(
+        !WindowActivation.shouldRevertToAccessory(otherOpenStandardWindowCount: 0, hasPendingActivation: true),
+        "#84: stays regular while another standard window activation is still in flight"
+    )
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -11883,6 +11989,7 @@ struct RecordingCoreTestRunner {
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
+            testWindowActivationPolicyAndMatching()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
             }

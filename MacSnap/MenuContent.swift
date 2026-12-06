@@ -163,8 +163,9 @@ struct MenuContent: View {
     }
 
     private func openSettingsWindow() {
-        openSettings()
-        WindowActivation.bringToFront(windowID: WindowActivation.settingsWindowID)
+        WindowActivation.openAndActivate(windowID: WindowActivation.settingsWindowID) {
+            openSettings()
+        }
     }
 
     private func quitApp() {
