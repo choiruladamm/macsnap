@@ -44,6 +44,9 @@ final class RecordingCoordinator {
             _ target: RecordingSourceTarget
         ) -> EventMonitorHandle
         var postNotification: (_ title: String, _ body: String) -> Void
+        var autoExportOnStop: () -> Bool = { false }
+        var presentPostStop: (_ masterVideoURL: URL, _ eventLog: RecordingEventLog, _ autoStartExport: Bool) -> Void = { _, _, _ in }
+        var cancelPostStopExports: () -> Void = {}
 
         static var live: Dependencies {
             Dependencies(
@@ -83,6 +86,17 @@ final class RecordingCoordinator {
                 },
                 postNotification: { title, body in
                     Notifier.post(title, body: body)
+                },
+                autoExportOnStop: { AppPreferences.recordingAutoExportOnStop },
+                presentPostStop: { masterVideoURL, eventLog, autoStartExport in
+                    RecordingPostStopController.shared.present(
+                        masterVideoURL: masterVideoURL,
+                        eventLog: eventLog,
+                        autoStartExport: autoStartExport
+                    )
+                },
+                cancelPostStopExports: {
+                    RecordingPostStopController.shared.cancelIfRunning()
                 }
             )
         }
@@ -107,6 +121,7 @@ final class RecordingCoordinator {
     @ObservationIgnored private var startCleanupWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var activeFinishTask: Task<Void, Never>?
     @ObservationIgnored private var pendingUnexpectedFailure: Error?
+    @ObservationIgnored private var isTerminating = false
 
     init(dependencies: Dependencies = .live) {
         self.dependencies = dependencies
@@ -255,6 +270,7 @@ final class RecordingCoordinator {
     /// Gracefully finishes an active recording (or tears down an in-progress start) before app exit,
     /// bounded by `timeout` so termination never hangs if capture finalization stalls.
     func finishForTermination(timeout: Duration = .seconds(5)) async {
+        isTerminating = true
         guard needsAsyncTerminationCleanup else {
             stopImmediatelyForTermination()
             return
@@ -289,6 +305,7 @@ final class RecordingCoordinator {
         areaOverlay?.cancel()
         windowPicker?.cancel()
         countdownController?.cancel()
+        dependencies.cancelPostStopExports()
         activeStartSessionTask?.cancel()
         activeStartSessionTask = nil
         elapsedTimerTask?.cancel()
@@ -612,6 +629,14 @@ final class RecordingCoordinator {
             } else if dependencies.showCaptureNotification() {
                 let folderDisplayPath = SaveFolder.displayPath(for: context.videoURL.deletingLastPathComponent())
                 dependencies.postNotification("Recording saved", "\(context.videoURL.lastPathComponent) · \(folderDisplayPath)")
+            }
+
+            if !isTerminating {
+                dependencies.presentPostStop(
+                    context.videoURL,
+                    log,
+                    dependencies.autoExportOnStop()
+                )
             }
         } else {
             clearActiveRecordingURLIfMatching(context.videoURL)

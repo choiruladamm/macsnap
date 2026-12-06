@@ -27,6 +27,36 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCoordinateMapper.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineClock.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLogWriter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomSensitivity.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomFocusPoint.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomSegment.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomPlannerConfig.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomPlanner.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/CameraRect.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/CriticallyDampedSpring.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomCameraTimeline.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCursorSize.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCursorStyle.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/CursorFrameState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/CursorTimeline.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameStyle.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportCodec.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportResolution.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportConfig.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Render/CursorVectorRenderer.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Render/RecordingRenderPlan.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Render/RecordingFrameRenderer.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Render/RecordingVideoCompositionInstruction.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Render/RecordingVideoCompositor.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Render/RecordingVideoCompositionBuilder.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportError.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingExportResult.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingExporter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPhase.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPanel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopModel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopController.swift" \
   "$ROOT_DIR/MacSnap/Recording/InputMonitoringPermission.swift" \
   "$ROOT_DIR/MacSnap/Recording/MicrophonePermission.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingState.swift" \
@@ -51,4 +81,4 @@ swiftc \
   "$ROOT_DIR/scripts/test-recording-core.swift" \
   -o "$TEST_BIN"
 
-"$TEST_BIN"
+"$TEST_BIN" "$@"
