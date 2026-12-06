@@ -11,7 +11,7 @@ struct MacSnapApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("MacSnap", systemImage: "camera.viewfinder") {
+        MenuBarExtra("MacSnap", image: "MenuBarIcon") {
             MenuContent(
                 pinStore: PinStore.shared,
                 recentCaptures: RecentCapturesStore.shared,

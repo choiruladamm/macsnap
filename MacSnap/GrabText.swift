@@ -21,7 +21,10 @@ enum GrabText {
 
     static func fromClipboard() async {
         guard let data = Clipboard.imageData() else {
-            Notifier.post("No image on the clipboard")
+            Notifier.post(
+                "No image on the clipboard",
+                body: "Copy an image first, then run Text from Clipboard."
+            )
             return
         }
         await read {
@@ -46,7 +49,10 @@ enum GrabText {
                 Clipboard.copyText(text)
                 Notifier.post("Text copied", body: text)
             } else {
-                Notifier.post("No text or barcode found")
+                Notifier.post(
+                    "No text or barcode found",
+                    body: "Try capturing a clearer or larger area."
+                )
             }
             return text
         } catch {

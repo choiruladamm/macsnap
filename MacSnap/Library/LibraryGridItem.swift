@@ -50,7 +50,7 @@ struct LibraryGridItem: View {
             .overlay(alignment: .topLeading) {
                 if isSelected && differentiateWithoutColor {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.white, .tint)
+                        .foregroundStyle(Color(nsColor: .alternateSelectedControlTextColor), .tint)
                         .padding(6)
                         .accessibilityHidden(true)
                 }

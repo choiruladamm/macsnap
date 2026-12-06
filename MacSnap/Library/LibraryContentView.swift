@@ -2,9 +2,10 @@ import SwiftUI
 
 /// Detail area rendering either the date-grouped capture grid, the table list, loading state, or empty states.
 struct LibraryContentView: View {
-    let store: LibraryStore
+    @Bindable var store: LibraryStore
     let layoutMode: LibraryLayoutMode
     let thumbnailSize: Double
+    let hasScreenPermission: Bool
     @Binding var quickLookURL: URL?
 
     @State private var gridWidth = 0.0
@@ -71,13 +72,30 @@ struct LibraryContentView: View {
                                 }
                                 .padding(LibraryLayout.gridPadding)
                             }
+                            .focusable()
+                            .focused($isContentFocused)
+                            .focusEffectDisabled()
+                            .onAppear {
+                                // Focus the grid only on first appearance; later rebuilds (search results returning
+                                // or clearing) must not steal focus from the search field.
+                                guard !didSetInitialFocus else { return }
+                                didSetInitialFocus = true
+                                if store.searchText.isEmpty {
+                                    isContentFocused = true
+                                }
+                            }
+                            .onKeyPress(.leftArrow) { moveSelectionHorizontally(by: -1) }
+                            .onKeyPress(.rightArrow) { moveSelectionHorizontally(by: 1) }
+                            .onKeyPress(.upArrow) { moveSelectionVertically(byRowDelta: -1) }
+                            .onKeyPress(.downArrow) { moveSelectionVertically(byRowDelta: 1) }
+
                         case .list:
                             LibraryListView(
                                 items: store.filteredItems,
-                                selectedItemID: store.selectedItemID,
+                                selectedItemID: $store.selectedItemID,
+                                isFocused: $isContentFocused,
                                 pinnedURLs: store.pinnedURLs,
                                 thumbnailCache: store.thumbnailCache,
-                                onSelect: selectItem,
                                 onOpen: store.open,
                                 onCopy: store.copy,
                                 onPin: store.pin,
@@ -85,22 +103,14 @@ struct LibraryContentView: View {
                             )
                         }
                     }
-                    .focusable()
-                    .focused($isContentFocused)
-                    .focusEffectDisabled()
-                    .onAppear {
-                        // Focus the grid only on first appearance; later rebuilds (search results returning
-                        // or clearing) must not steal focus from the search field.
-                        guard !didSetInitialFocus else { return }
-                        didSetInitialFocus = true
-                        if store.searchText.isEmpty {
+                    .onChange(of: layoutMode) {
+                        // Switching Grid/List rebuilds the content; hand focus to the new view, not the search field.
+                        // Wait one runloop turn so the new view exists before focusing it.
+                        guard store.searchText.isEmpty else { return }
+                        Task {
                             isContentFocused = true
                         }
                     }
-                    .onKeyPress(.leftArrow) { moveSelectionHorizontally(by: -1) }
-                    .onKeyPress(.rightArrow) { moveSelectionHorizontally(by: 1) }
-                    .onKeyPress(.upArrow) { moveSelectionVertically(byRowDelta: -1) }
-                    .onKeyPress(.downArrow) { moveSelectionVertically(byRowDelta: 1) }
                     .onKeyPress(.return) { openSelectedItem() }
                     .onKeyPress(.space) { toggleQuickLook() }
                     .onKeyPress(.escape) { dismissQuickLook() }
@@ -122,11 +132,18 @@ struct LibraryContentView: View {
             } else {
                 LibraryEmptyView(
                     hasAnyCaptures: !store.items.isEmpty,
+                    hasScreenPermission: hasScreenPermission,
                     isSearching: store.isSearching,
-                    selectedFilter: store.selectedFilter
+                    selectedFilter: store.selectedFilter,
+                    onCaptureArea: captureArea,
+                    onOpenScreenPermission: ScreenPermission.openSettings
                 )
             }
         }
+    }
+
+    private func captureArea() {
+        Task { await Screenshot.capture(.area) }
     }
 
     private func selectItem(_ item: CaptureItem) {

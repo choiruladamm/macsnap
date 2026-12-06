@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// General settings tab covering Saving, Feedback, and Startup preferences.
+/// General settings tab covering Saving, Feedback, Startup, and missing permission guidance.
 struct GeneralSettingsView: View {
     @AppStorage(AppPreferences.copyToClipboardKey)
     private var copyToClipboard = AppPreferences.defaultCopyToClipboard
@@ -12,9 +12,21 @@ struct GeneralSettingsView: View {
     private var showCaptureNotification = AppPreferences.defaultShowCaptureNotification
 
     @State private var launchAtLogin = LaunchAtLoginController()
+    @State private var hasScreenPermission = ScreenPermission.isGranted
 
     var body: some View {
         Form {
+            if !hasScreenPermission {
+                Section("Permissions") {
+                    LabeledContent {
+                        Button("Open System Settings…", action: ScreenPermission.openSettings)
+                    } label: {
+                        Label("Screen Recording access required", systemImage: "lock.shield")
+                        Text("Allow MacSnap to capture screenshots and read text on screen.")
+                    }
+                }
+            }
+
             Section("Saving") {
                 HStack {
                     LabeledContent("Save to") {
@@ -53,9 +65,9 @@ struct GeneralSettingsView: View {
                 }
 
                 if let errorMessage = launchAtLogin.errorMessage {
-                    Text(errorMessage)
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
                         .font(.callout)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -64,9 +76,14 @@ struct GeneralSettingsView: View {
         .frame(width: SettingsLayout.windowWidth)
         .fixedSize(horizontal: false, vertical: true)
         .task {
-            launchAtLogin.refresh()
+            refreshStatus()
             await observeAppActivation()
         }
+    }
+
+    private func refreshStatus() {
+        launchAtLogin.refresh()
+        hasScreenPermission = ScreenPermission.isGranted
     }
 
     private func revealSaveFolder() {
@@ -75,7 +92,7 @@ struct GeneralSettingsView: View {
 
     private func observeAppActivation() async {
         for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
-            launchAtLogin.refresh()
+            refreshStatus()
         }
     }
 }
