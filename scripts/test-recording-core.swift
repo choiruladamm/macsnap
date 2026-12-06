@@ -8127,6 +8127,17 @@ private func testRecordingStartIssue48(screenshotDir: URL?) async throws {
         checkApprox(Double(toolbarOrigin.x), (1440 - 620) / 2.0, "#48: toolbar centers horizontally on active screen")
         checkApprox(Double(toolbarOrigin.y), 98, "#48: toolbar sits above bottom of visibleFrame")
 
+        // Shelf drag-to-dock: nearest edge by centre, kept height, clamped on screen.
+        let shelfScreen = CGRect(x: 0, y: 0, width: 1470, height: 923)
+        check(ShelfEdge.nearest(toMidX: 300, in: shelfScreen) == .leading, "shelf dropped left of centre docks to the left edge")
+        check(ShelfEdge.nearest(toMidX: 1000, in: shelfScreen) == .trailing, "shelf dropped right of centre docks to the right edge")
+        let shelfMid = ShelfEdge.leading.panelOrigin(for: CGSize(width: 276, height: 256), in: shelfScreen)
+        checkApprox(Double(shelfMid.y), (923 - 256) / 2.0, tolerance: 1, "shelf default stays vertically centred")
+        let shelfHigh = ShelfEdge.trailing.panelOrigin(for: CGSize(width: 276, height: 256), in: shelfScreen, centerYFraction: 0.8)
+        checkApprox(Double(shelfHigh.y), 923 * 0.8 - 128, tolerance: 1, "shelf keeps the height it was dropped at")
+        let shelfTop = ShelfEdge.trailing.panelOrigin(for: CGSize(width: 276, height: 256), in: shelfScreen, centerYFraction: 1)
+        check(shelfTop.y + 256 <= 923, "shelf dropped at the very top stays on screen")
+
         // Countdown created at size 0 then grown to 288×214: stays centred on its target.
         let countdownOrigin = CountdownPanel.centeredOrigin(size: CGSize(width: 288, height: 214), center: CGPoint(x: 735, y: 478), bounds: CGRect(x: 16, y: 16, width: 1438, height: 891))
         checkApprox(Double(countdownOrigin.x), 591, "countdown stays horizontally centred after growing")

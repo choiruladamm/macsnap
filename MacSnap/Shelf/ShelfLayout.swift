@@ -24,6 +24,7 @@ nonisolated enum ShelfLayout {
     static let stackPreviewOffset = 5.0
 
     static let edgeStorageKey = "shelfDockedEdge"
+    static let verticalPositionStorageKey = "shelfVerticalPosition"
 
     /// Computes the target panel height for `itemCount`, bounded between empty and maximum heights.
     static func panelHeight(forItemCount itemCount: Int, maxHeight: Double = maxPanelHeight) -> Double {

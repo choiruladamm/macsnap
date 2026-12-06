@@ -6,6 +6,7 @@ struct ShelfView: View {
     @Bindable var store: ShelfStore
     let onClose: () -> Void
     let onPanelLayoutNeeded: () -> Void
+    var onDragEnded: () -> Void = {}
 
     @State private var isDropTargeted = false
 
@@ -15,7 +16,8 @@ struct ShelfView: View {
                 itemCount: store.count,
                 dockedEdge: store.dockedEdge,
                 onToggleEdge: store.toggleEdge,
-                onClose: onClose
+                onClose: onClose,
+                onDragEnded: onDragEnded
             )
 
             Divider()

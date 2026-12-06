@@ -16,6 +16,14 @@ final class ShelfStore {
         }
     }
 
+    /// Where the panel's centre sits along the screen height after the user drags it (0 bottom … 1 top).
+    var verticalPosition: Double {
+        didSet {
+            guard oldValue != verticalPosition, let defaults = edgeDefaults else { return }
+            defaults.set(verticalPosition, forKey: ShelfLayout.verticalPositionStorageKey)
+        }
+    }
+
     let thumbnailCache = ShelfThumbnailCache()
 
     private let fileExists: (String) -> Bool
@@ -35,6 +43,11 @@ final class ShelfStore {
             self.dockedEdge = savedEdge
         } else {
             self.dockedEdge = .trailing
+        }
+        if let saved = edgeDefaults?.object(forKey: ShelfLayout.verticalPositionStorageKey) as? Double {
+            self.verticalPosition = min(max(saved, 0), 1)
+        } else {
+            self.verticalPosition = 0.5
         }
     }
 

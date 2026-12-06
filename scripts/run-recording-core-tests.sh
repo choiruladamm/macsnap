@@ -132,6 +132,8 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarHostView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarPanel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Toolbar/RecordingToolbarController.swift" \
+  "$ROOT_DIR/MacSnap/Shelf/ShelfEdge.swift" \
+  "$ROOT_DIR/MacSnap/Shelf/ShelfLayout.swift" \
   "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaOverlayModel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaSizePillView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Area/RecordingAreaInlineBarView.swift" \
