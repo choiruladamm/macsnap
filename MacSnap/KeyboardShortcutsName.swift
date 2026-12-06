@@ -11,5 +11,6 @@ extension KeyboardShortcuts.Name {
     static let recordArea = Self("recordArea", initial: .init(.five, modifiers: [.option, .shift]))
     static let recordWindow = Self("recordWindow", initial: .init(.six, modifiers: [.option, .shift]))
     static let recordScreen = Self("recordScreen", initial: .init(.seven, modifiers: [.option, .shift]))
-    static let stopRecording = Self("stopRecording", initial: .init(.s, modifiers: [.option, .shift]))
+    static let stopRecording = Self("stopRecording", initial: .init(.x, modifiers: [.option, .shift]))
+    static let toggleShelf = Self("toggleShelf", initial: .init(.s, modifiers: [.option, .shift]))
 }

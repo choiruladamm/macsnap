@@ -106,6 +106,9 @@ final class PinPanel: NSPanel {
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
             close()
+        } else if event.modifierFlags.contains(.option), let pinContentView,
+                  FileManager.default.fileExists(atPath: imageURL.path(percentEncoded: false)) {
+            pinContentView.beginFileDrag(with: event, fileURL: imageURL)
         } else {
             performDrag(with: event)
         }
@@ -154,6 +157,10 @@ final class PinPanel: NSPanel {
 
     func revealInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([imageURL])
+    }
+
+    func addToShelf() {
+        ShelfPanel.addAndShow([imageURL])
     }
 
     func updateImageURL(_ newURL: URL) {
