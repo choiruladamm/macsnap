@@ -17,6 +17,8 @@ For every worktree of this task (implementer, reviewers, re-reviewers):
 
 Then:
 
+- [ ] Sweep stale registrations too (a reviewer may have deleted `build/` first, which leaves the registration behind; `open <scheme>://…` then silently goes nowhere):
+      `<lsregister> -dump | grep -E '^path:.*<App>.app' ` → `<lsregister> -u <path>` for every path that isn't the main checkout's build, then `<lsregister> -f <main build app>`.
 - [ ] Delete the local branch and the remote branch (`git push origin --delete <branch>` if the merge left it).
 - [ ] `git worktree prune`.
 - [ ] `git checkout <main branch> && git pull`.

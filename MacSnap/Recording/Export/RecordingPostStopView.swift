@@ -37,6 +37,9 @@ struct RecordingPostStopView: View {
             .padding(.bottom, 12)
         }
         .frame(width: Self.cardWidth)
+        // Ideal height is the minimum, so the panel grows to show the whole preview instead of
+        // letting the aspect-fit preview collapse (it was clipped to a sliver at the top).
+        .fixedSize(horizontal: false, vertical: true)
         .background {
             if tracksPointer {
                 RecordingPostStopHoverTracker { location in
