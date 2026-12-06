@@ -53,11 +53,11 @@ struct MacSnapApp: App {
 
     private func openLibrary() {
         openWindow(id: LibraryWindow.id)
-        NSApplication.shared.activate()
+        WindowActivation.bringToFront(windowID: LibraryWindow.id)
     }
 
     private func openRecordingEditor() {
         openWindow(id: RecordingEditorWindow.id)
-        NSApplication.shared.activate()
+        WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
     }
 }

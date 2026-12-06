@@ -8647,6 +8647,20 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
                 title: "Downloads"
             ),
             .init(
+                windowID: 40,
+                ownerProcessID: ownPID,
+                ownerBundleIdentifier: "com.choiruladamm.macsnap",
+                windowLayer: RecordingCaptureFilterPlanner.normalWindowLevel,
+                title: "Library"
+            ),
+            .init(
+                windowID: 41,
+                ownerProcessID: ownPID,
+                ownerBundleIdentifier: "com.choiruladamm.macsnap",
+                windowLayer: Int(CGWindowLevelForKey(.floatingWindow)),
+                title: ""
+            ),
+            .init(
                 windowID: 30,
                 ownerProcessID: safariPID,
                 ownerBundleIdentifier: "com.apple.Safari",
@@ -8665,7 +8679,7 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
             )
             check(defaultSel.excludesOwnApplication, "#49 (\(mode.rawValue)): excludesOwnApplication is true")
             check(defaultSel.excludedApplicationProcessIDs == [ownPID, ncPID], "#49 (\(mode.rawValue)): default excludes MacSnap and Notification Center")
-            check(defaultSel.exceptedWindowIDs.isEmpty, "#49 (\(mode.rawValue)): desktop icons not excluded when disabled")
+            check(defaultSel.exceptedWindowIDs == [40], "#49 (\(mode.rawValue)): desktop icons not excluded when disabled; MacSnap Library window (normal level) stays recordable, floating chrome (41) stays hidden")
 
             let bothEnabled = RecordingCaptureFilterPlanner.select(
                 applications: apps,
@@ -8675,7 +8689,7 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
             )
             check(bothEnabled.excludesOwnApplication, "#49 (\(mode.rawValue)): MacSnap remains excluded with both enabled")
             check(bothEnabled.excludedApplicationProcessIDs == [ownPID, ncPID], "#49 (\(mode.rawValue)): Finder is NOT excluded as an app when hiding desktop icons")
-            check(bothEnabled.exceptedWindowIDs == [20], "#49 (\(mode.rawValue)): only Finder desktop icon window is excluded; normal Finder window (21) stays visible")
+            check(bothEnabled.exceptedWindowIDs == [40, 20], "#49 (\(mode.rawValue)): only Finder desktop icon window is excluded; normal Finder window (21) stays visible")
 
             let desktopOnly = RecordingCaptureFilterPlanner.select(
                 applications: apps,
@@ -8684,7 +8698,7 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
                 options: RecordingCaptureFilterOptions(hideNotifications: false, hideDesktopIcons: true)
             )
             check(desktopOnly.excludedApplicationProcessIDs == [ownPID], "#49 (\(mode.rawValue)): Notification Center not excluded when disabled")
-            check(desktopOnly.exceptedWindowIDs == [20], "#49 (\(mode.rawValue)): desktop icons excluded independently of notifications")
+            check(desktopOnly.exceptedWindowIDs == [40, 20], "#49 (\(mode.rawValue)): desktop icons excluded independently of notifications")
 
             let neither = RecordingCaptureFilterPlanner.select(
                 applications: apps,
@@ -8694,7 +8708,7 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
             )
             check(neither.excludesOwnApplication, "#49 (\(mode.rawValue)): MacSnap stays excluded when both toggles are off")
             check(neither.excludedApplicationProcessIDs == [ownPID], "#49 (\(mode.rawValue)): only MacSnap excluded when both toggles are off")
-            check(neither.exceptedWindowIDs.isEmpty, "#49 (\(mode.rawValue)): no window exceptions when both toggles are off")
+            check(neither.exceptedWindowIDs == [40], "#49 (\(mode.rawValue)): only MacSnap's own normal window is excepted when both toggles are off")
         }
 
         let missingSelf = RecordingCaptureFilterPlanner.select(
@@ -8705,6 +8719,7 @@ private func testCleanRecordingsIssue49(screenshotDir: URL?) async throws {
         )
         check(!missingSelf.excludesOwnApplication, "#49: excludesOwnApplication is false when own app is absent")
         check(missingSelf.excludedApplicationProcessIDs == [ncPID], "#49: Notification Center still excluded even if own app missing")
+        check(missingSelf.exceptedWindowIDs == [20], "own windows are not excepted when own app is not excluded (that would hide them)")
     }
 
     // 3. Area border geometry (outset, edge clamping, AppKit & SwiftUI cutout coordinates)

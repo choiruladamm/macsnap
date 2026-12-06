@@ -180,6 +180,6 @@ struct LibraryView: View {
         guard item.isVideo else { return }
         RecordingEditorCoordinator.shared.prepare(masterVideoURL: item.url)
         openWindow(id: RecordingEditorWindow.id)
-        NSApplication.shared.activate()
+        WindowActivation.bringToFront(windowID: RecordingEditorWindow.id)
     }
 }

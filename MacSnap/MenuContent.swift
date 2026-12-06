@@ -164,7 +164,7 @@ struct MenuContent: View {
 
     private func openSettingsWindow() {
         openSettings()
-        NSApplication.shared.activate()
+        WindowActivation.bringToFront(windowID: WindowActivation.settingsWindowID)
     }
 
     private func quitApp() {

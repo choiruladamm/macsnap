@@ -158,6 +158,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/MenuBarLabel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorWindow.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorCoordinator.swift" \
+  "$ROOT_DIR/MacSnap/WindowActivation.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingEditorExportPhase.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineThumbnails.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingAudioWaveformGenerator.swift" \

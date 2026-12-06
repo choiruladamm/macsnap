@@ -117,6 +117,7 @@ final class ScreenRecordingSession: RecordingSession {
     private var closedSegmentDurations: [Double] = []
     private var pauseTransition: Task<Void, Error>?
     private var filterRefreshTask: Task<Void, Never>?
+    private var ownWindowRefreshTask: Task<Void, Never>?
 
     init(
         target: RecordingSourceTarget,
@@ -265,6 +266,7 @@ final class ScreenRecordingSession: RecordingSession {
                 if bridge.isStopping { try? await stream.stopCapture() }
             }
             startFilterRefreshObserverIfNeeded()
+            startOwnWindowRefreshObserverIfNeeded()
         } catch {
             _ = await stop()
             throw error
@@ -308,6 +310,33 @@ final class ScreenRecordingSession: RecordingSession {
                     }
                 } catch {
                     Self.logger.debug("Ignoring mid-recording filter refresh error: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+    }
+
+    /// The display filter excepts MacSnap's normal windows by ID, so a Library, Editor, or Settings window
+    /// opened mid-recording needs a filter rebuild to show up. Those windows become key when they open.
+    private func startOwnWindowRefreshObserverIfNeeded() {
+        guard targetMode == .screen || targetMode == .area else { return }
+        ownWindowRefreshTask?.cancel()
+        let displayID = targetDisplayID
+        let options = captureFilterOptions
+        ownWindowRefreshTask = Task { [weak self] in
+            var knownWindowNumbers: Set<Int> = []
+            for await notification in NotificationCenter.default.notifications(named: NSWindow.didBecomeKeyNotification) {
+                guard !Task.isCancelled, let self, !self.didStop else { break }
+                guard let window = notification.object as? NSWindow, window.level == .normal,
+                      knownWindowNumbers.insert(window.windowNumber).inserted else { continue }
+                do {
+                    if let updatedFilter = try await RecordingSourceResolver.rebuildDisplayFilter(
+                        displayID: displayID,
+                        options: options
+                    ) {
+                        try await self.stream.updateContentFilter(updatedFilter)
+                    }
+                } catch {
+                    Self.logger.debug("Ignoring own-window filter refresh error: \(error.localizedDescription, privacy: .public)")
                 }
             }
         }
@@ -417,6 +446,8 @@ final class ScreenRecordingSession: RecordingSession {
         didStop = true
         filterRefreshTask?.cancel()
         filterRefreshTask = nil
+        ownWindowRefreshTask?.cancel()
+        ownWindowRefreshTask = nil
         if let pauseTransition {
             _ = try? await pauseTransition.value
         }
