@@ -12813,6 +12813,655 @@ private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
     print("  Saved #78 editor layout screenshots to \(screenshotDir.path(percentEncoded: false))")
 }
 
+#if MACSNAP_RENDER_METRICS
+@MainActor
+enum RecordingEditorRenderMetrics {
+    static var workspaceBody = 0
+    static var previewStageBody = 0
+    static var previewStatusBadgesBody = 0
+    static var previewFocusReticleBody = 0
+    static var transportBarBody = 0
+    static var transportTimecodeBody = 0
+    static var timelineBody = 0
+    static var timelineRulerBody = 0
+    static var timelineVideoStripBody = 0
+    static var timelineAudioWaveformBody = 0
+    static var timelineZoomTrackBody = 0
+    static var timelinePlayheadBody = 0
+    static var zoomSegmentBlockBody = 0
+    static var inspectorBody = 0
+
+    static var liveCompositionUpdateCount = 0
+    static var liveCompositionTotalSeconds = 0.0
+    static var liveCompositionMaxSeconds = 0.0
+
+    static func reset() {
+        workspaceBody = 0
+        previewStageBody = 0
+        previewStatusBadgesBody = 0
+        previewFocusReticleBody = 0
+        transportBarBody = 0
+        transportTimecodeBody = 0
+        timelineBody = 0
+        timelineRulerBody = 0
+        timelineVideoStripBody = 0
+        timelineAudioWaveformBody = 0
+        timelineZoomTrackBody = 0
+        timelinePlayheadBody = 0
+        zoomSegmentBlockBody = 0
+        inspectorBody = 0
+        liveCompositionUpdateCount = 0
+        liveCompositionTotalSeconds = 0.0
+        liveCompositionMaxSeconds = 0.0
+    }
+
+    static func recordLiveCompositionUpdate(seconds: Double) {
+        liveCompositionUpdateCount += 1
+        liveCompositionTotalSeconds += seconds
+        if seconds > liveCompositionMaxSeconds {
+            liveCompositionMaxSeconds = seconds
+        }
+    }
+
+    static func summary(label: String, wallSeconds: Double) -> String {
+        let avgMs = liveCompositionUpdateCount > 0
+            ? (liveCompositionTotalSeconds / Double(liveCompositionUpdateCount)) * 1000.0
+            : 0.0
+        return """
+        [\(label)] wall=\(String(format: "%.1f ms", wallSeconds * 1000.0))
+          bodies: workspace=\(workspaceBody), stage=\(previewStageBody) (badges=\(previewStatusBadgesBody), reticle=\(previewFocusReticleBody)), transport=\(transportBarBody) (timecode=\(transportTimecodeBody)), inspector=\(inspectorBody)
+          timeline: root=\(timelineBody), ruler=\(timelineRulerBody), videoStrip=\(timelineVideoStripBody), waveform=\(timelineAudioWaveformBody), zoomTrack=\(timelineZoomTrackBody), playhead=\(timelinePlayheadBody), segmentBlocks=\(zoomSegmentBlockBody)
+          liveComposition: calls=\(liveCompositionUpdateCount), total=\(String(format: "%.1f ms", liveCompositionTotalSeconds * 1000.0)), avg=\(String(format: "%.2f ms", avgMs)), max=\(String(format: "%.2f ms", liveCompositionMaxSeconds * 1000.0))
+        """
+    }
+}
+
+private func make60s1080pEditorFixture(in tempDir: URL) async throws -> (masterURL: URL, log: RecordingEventLog, previewImage: CGImage) {
+    let width = 1920
+    let height = 1080
+    let duration = 60.0
+    let masterURL = tempDir.appending(path: "Fixture60s1080p.mp4")
+
+    // 60 frames at 1 fps produces a real 60.0 s 1920x1080 H.264 MP4 + 48 kHz audio track in < 1 s.
+    try await generateSyntheticMP4(
+        at: masterURL,
+        width: width,
+        height: height,
+        fps: 1,
+        frameCount: 60,
+        includeAudioTone: true,
+        renderWorkspacePattern: true
+    )
+
+    // Realistic 60 Hz cursor samples (3,601 samples) and 8 clicks across 60 s.
+    var samples: [RecordingEventLog.CursorSample] = []
+    samples.reserveCapacity(3601)
+    for i in 0...3600 {
+        let t = Double(i) / 60.0
+        let x = 960.0 + sin(t * 0.45) * 520.0
+        let y = 540.0 + cos(t * 0.35) * 280.0
+        samples.append(.init(t: t, x: x, y: y, inside: true))
+    }
+    var events: [RecordingEventLog.InputEvent] = []
+    for clickIdx in 0..<8 {
+        let t = 3.0 + Double(clickIdx) * 7.0
+        let x = (clickIdx % 2 == 0) ? 420.0 : 1480.0
+        let y = (clickIdx % 3 == 0) ? 300.0 : 780.0
+        events.append(.mouseDown(t: t, x: x, y: y, button: .left, clickCount: 1, inside: true))
+        events.append(.mouseUp(t: t + 0.08, x: x, y: y, button: .left, inside: true))
+    }
+
+    let log = makeTestLog(width: width, height: height, duration: duration, fps: 60, cursorSamples: samples, events: events)
+    try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: masterURL))
+
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(
+        data: nil,
+        width: 160,
+        height: 90,
+        bitsPerComponent: 8,
+        bytesPerRow: 160 * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    ctx.setFillColor(red: 0.16, green: 0.22, blue: 0.34, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 90))
+    let previewImage = ctx.makeImage()!
+
+    return (masterURL, log, previewImage)
+}
+
+private func runEditorPerformanceMeasurementIssue83() async throws {
+    print("Running runEditorPerformanceMeasurementIssue83 (60s 1080p fixture)...")
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue83-perf-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let (masterURL, _, previewImage) = try await make60s1080pEditorFixture(in: tempDir)
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+
+    let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+    defer { model.tearDown(undoManager: undoManager) }
+    await model.load()
+    check(model.isLoaded, "#83 perf: 60s 1080p fixture loaded")
+
+    // Wait for media generation (thumbnails + waveform) to finish so the timeline renders full filmstrip + waveform.
+    for _ in 0..<200 where model.isLoadingMedia {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    // Apply a realistic trim and 6 well-spaced zoom segments so dragging has full freedom across 5 s.
+    model.beginInteractiveEdit()
+    model.previewTrimStart(1.0)
+    model.previewTrimEnd(58.0)
+    model.commitInteractiveEdit(actionName: "Trim", undoManager: undoManager)
+    for seg in model.project.segments {
+        model.deleteSegment(id: seg.id, undoManager: undoManager)
+    }
+    for start in [2.0, 14.0, 24.0, 34.0, 44.0, 52.0] {
+        model.seek(to: start, exact: true)
+        _ = model.addSegmentAtPlayhead(undoManager: undoManager)
+    }
+    check(model.project.segments.count == 6, "#83 perf: fixture has 6 zoom segments (got \(model.project.segments.count))")
+
+    let app = NSApplication.shared
+    _ = app
+    let size = CGSize(width: 1200, height: 760)
+    let rootView = RecordingEditorWorkspaceView(
+        model: model,
+        previewSnapshotImage: previewImage,
+        isInspectorVisible: true
+    )
+    .frame(width: size.width, height: size.height)
+
+    let hostingView = NSHostingView(rootView: rootView)
+    hostingView.frame = CGRect(origin: .zero, size: size)
+    let window = NSWindow(
+        contentRect: CGRect(origin: .zero, size: size),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    window.isReleasedWhenClosed = false
+    window.contentView = hostingView
+    defer { window.contentView = nil; window.close() }
+
+    func pumpFrame() {
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date.now.addingTimeInterval(0.0005))
+        hostingView.layoutSubtreeIfNeeded()
+    }
+
+    // Stabilize initial geometry (tracksWidth via onGeometryChange).
+    for _ in 0..<5 {
+        pumpFrame()
+    }
+
+    // 1. 10 s simulated playback at 30 Hz (300 ticks), no segment selected.
+    model.clearSelection()
+    model.handlePeriodicTimeUpdate(seconds: 1.5, rate: 1.0)
+    pumpFrame()
+    RecordingEditorRenderMetrics.reset()
+    let playNoSelStart = ContinuousClock.now
+    for tick in 1...300 {
+        let t = 1.5 + Double(tick) / 30.0
+        model.handlePeriodicTimeUpdate(seconds: t, rate: 1.0)
+        pumpFrame()
+    }
+    let playNoSelElapsed = playNoSelStart.duration(to: .now)
+    let playNoSelSec = Double(playNoSelElapsed.components.seconds) + Double(playNoSelElapsed.components.attoseconds) / 1e18
+    print(RecordingEditorRenderMetrics.summary(label: "Playback 10s @ 30Hz (no selection)", wallSeconds: playNoSelSec))
+
+    // 2. 10 s simulated playback at 30 Hz (300 ticks), WITH a zoom segment selected.
+    if let firstSeg = model.project.segments.first {
+        model.selectSegment(firstSeg.id)
+    }
+    model.handlePeriodicTimeUpdate(seconds: 1.5, rate: 1.0)
+    pumpFrame()
+    RecordingEditorRenderMetrics.reset()
+    let playSelStart = ContinuousClock.now
+    for tick in 1...300 {
+        let t = 1.5 + Double(tick) / 30.0
+        model.handlePeriodicTimeUpdate(seconds: t, rate: 1.0)
+        pumpFrame()
+    }
+    let playSelElapsed = playSelStart.duration(to: .now)
+    let playSelSec = Double(playSelElapsed.components.seconds) + Double(playSelElapsed.components.attoseconds) / 1e18
+    print(RecordingEditorRenderMetrics.summary(label: "Playback 10s @ 30Hz (segment selected)", wallSeconds: playSelSec))
+
+    // 3. 5 s segment drag at 120 Hz pointer rate (600 events over 5.0 s real time, 60 Hz display layout) + commit.
+    model.pause()
+    model.seek(to: 15.0, exact: true)
+    guard model.project.segments.count >= 2 else {
+        check(false, "#83 perf: fixture needs at least 2 zoom segments")
+        return
+    }
+    let dragSeg = model.project.segments[1]
+    let dragStart = dragSeg.startTime
+    model.selectSegment(dragSeg.id)
+    pumpFrame()
+
+    RecordingEditorRenderMetrics.reset()
+    let dragWallStart = ContinuousClock.now
+    let dragClockStart = ContinuousClock.now
+    model.beginInteractiveEdit()
+    let totalEvents = 600
+    let dragDuration = 5.0
+    for i in 1...totalEvents {
+        let targetElapsed = dragDuration * Double(i) / Double(totalEvents)
+        let targetInstant = dragClockStart.advanced(by: .milliseconds(Int((targetElapsed * 1000.0).rounded())))
+        let now = ContinuousClock.now
+        if now < targetInstant {
+            try await Task.sleep(for: now.duration(to: targetInstant))
+        }
+        // Smoothly sweep segment across [10.0, 18.0] (strictly inside free gap [4.0, 24.0]).
+        let offset = sin(Double(i) * 0.04) * 3.5
+        model.previewMoveSegment(id: dragSeg.id, toStartTime: dragStart + offset)
+        if i % 2 == 0 {
+            pumpFrame()
+        }
+    }
+    model.commitInteractiveEdit(actionName: "Move Zoom Segment", undoManager: undoManager)
+    pumpFrame()
+    let dragWallElapsed = dragWallStart.duration(to: .now)
+    let dragWallSec = Double(dragWallElapsed.components.seconds) + Double(dragWallElapsed.components.attoseconds) / 1e18
+    print(RecordingEditorRenderMetrics.summary(label: "Segment drag 5s @ 120Hz (600 moves + commit)", wallSeconds: dragWallSec))
+}
+#endif
+
+/// Generates an MP4 with two separate audio tracks so multi-track waveform mixing can be verified:
+/// Track 1 plays `track1FirstHalfHz` for `[0, duration/2)` and `track1SecondHalfHz` for `[duration/2, duration]`;
+/// Track 2 plays `track2FirstHalfHz` for `[0, duration/2)` and `track2SecondHalfHz` for `[duration/2, duration]`.
+private func generateSyntheticDualAudioTrackMP4(
+    at url: URL,
+    durationSeconds: Double = 3.0,
+    track1FirstHalfHz: Double,
+    track1SecondHalfHz: Double,
+    track2FirstHalfHz: Double,
+    track2SecondHalfHz: Double
+) async throws {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: url.path(percentEncoded: false)) {
+        try fm.removeItem(at: url)
+    }
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let sampleRate = 48_000
+    let audioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatMPEG4AAC,
+        AVSampleRateKey: sampleRate,
+        AVNumberOfChannelsKey: 2,
+        AVEncoderBitRateKey: 128_000,
+    ]
+    let track1Input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+    track1Input.expectsMediaDataInRealTime = false
+    let track2Input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+    track2Input.expectsMediaDataInRealTime = false
+    writer.add(track1Input)
+    writer.add(track2Input)
+    guard writer.startWriting() else {
+        throw writer.error ?? NSError(domain: "DualAudioTrack", code: 1)
+    }
+    writer.startSession(atSourceTime: .zero)
+
+    var asbd = AudioStreamBasicDescription(
+        mSampleRate: Float64(sampleRate),
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 4,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 4,
+        mChannelsPerFrame: 2,
+        mBitsPerChannel: 16,
+        mReserved: 0
+    )
+    var formatDesc: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(
+        allocator: kCFAllocatorDefault,
+        asbd: &asbd,
+        layoutSize: 0,
+        layout: nil,
+        magicCookieSize: 0,
+        magicCookie: nil,
+        extensions: nil,
+        formatDescriptionOut: &formatDesc
+    )
+
+    let totalSamples = Int(durationSeconds * Double(sampleRate))
+    let midpoint = totalSamples / 2
+    let chunkSize = 1024
+    var next1 = 0
+    var next2 = 0
+    var done1 = false
+    var done2 = false
+
+    while !done1 || !done2 {
+        var progressed = false
+        if !done1 && track1Input.isReadyForMoreMediaData {
+            if next1 < totalSamples, let formatDesc {
+                let count = min(chunkSize, totalSamples - next1)
+                let freq = next1 < midpoint ? track1FirstHalfHz : track1SecondHalfHz
+                if let buffer = makeToneSampleBuffer(
+                    startSample: next1,
+                    sampleCount: count,
+                    sampleRate: sampleRate,
+                    frequencyHz: freq,
+                    formatDescription: formatDesc
+                ) {
+                    _ = track1Input.append(buffer)
+                }
+                next1 += count
+            } else {
+                track1Input.markAsFinished()
+                done1 = true
+            }
+            progressed = true
+        }
+        if !done2 && track2Input.isReadyForMoreMediaData {
+            if next2 < totalSamples, let formatDesc {
+                let count = min(chunkSize, totalSamples - next2)
+                let freq = next2 < midpoint ? track2FirstHalfHz : track2SecondHalfHz
+                if let buffer = makeToneSampleBuffer(
+                    startSample: next2,
+                    sampleCount: count,
+                    sampleRate: sampleRate,
+                    frequencyHz: freq,
+                    formatDescription: formatDesc
+                ) {
+                    _ = track2Input.append(buffer)
+                }
+                next2 += count
+            } else {
+                track2Input.markAsFinished()
+                done2 = true
+            }
+            progressed = true
+        }
+        if !progressed {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    writer.endSession(atSourceTime: CMTime(seconds: durationSeconds, preferredTimescale: 600))
+    await writer.finishWriting()
+    if writer.status != .completed {
+        throw writer.error ?? NSError(domain: "DualAudioTrack", code: 2)
+    }
+}
+
+private func testEditorPerformanceAndWaveformIssue83() async throws {
+    print("Running testEditorPerformanceAndWaveformIssue83...")
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue83-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 1. Playback isolation + drag coalescing on a real 60 s 1080p fixture.
+    #if MACSNAP_RENDER_METRICS
+    do {
+        let (masterURL, _, previewImage) = try await make60s1080pEditorFixture(in: tempDir)
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { model.tearDown(undoManager: undoManager) }
+        await model.load()
+        check(model.isLoaded, "#83: 60 s 1080p editor fixture loaded")
+
+        for _ in 0..<200 where model.isLoadingMedia {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        check(model.waveformStatus == .loaded, "#83: fixture waveform loaded")
+
+        model.beginInteractiveEdit()
+        model.previewTrimStart(1.0)
+        model.previewTrimEnd(58.0)
+        model.commitInteractiveEdit(actionName: "Trim", undoManager: undoManager)
+        for seg in model.project.segments {
+            model.deleteSegment(id: seg.id, undoManager: undoManager)
+        }
+        for start in [2.0, 14.0, 24.0, 34.0, 44.0, 52.0] {
+            model.seek(to: start, exact: true)
+            _ = model.addSegmentAtPlayhead(undoManager: undoManager)
+        }
+
+        let app = NSApplication.shared
+        _ = app
+        let size = CGSize(width: 1200, height: 760)
+        let rootView = RecordingEditorWorkspaceView(
+            model: model,
+            previewSnapshotImage: previewImage,
+            isInspectorVisible: true
+        )
+        .frame(width: size.width, height: size.height)
+
+        let hostingView = NSHostingView(rootView: rootView)
+        hostingView.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: size),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = hostingView
+        defer { window.contentView = nil; window.close() }
+
+        func pumpFrame() {
+            hostingView.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date.now.addingTimeInterval(0.0005))
+            hostingView.layoutSubtreeIfNeeded()
+        }
+
+        for _ in 0..<5 { pumpFrame() }
+
+        // 1a. 10 s playback @ 30 Hz (no selection): only playhead + timecode re-evaluate.
+        model.clearSelection()
+        model.handlePeriodicTimeUpdate(seconds: 1.5, rate: 1.0)
+        pumpFrame()
+        RecordingEditorRenderMetrics.reset()
+        for tick in 1...300 {
+            model.handlePeriodicTimeUpdate(seconds: 1.5 + Double(tick) / 30.0, rate: 1.0)
+            pumpFrame()
+        }
+        check(RecordingEditorRenderMetrics.workspaceBody == 0, "#83: playback does not re-evaluate workspace (got \(RecordingEditorRenderMetrics.workspaceBody))")
+        check(RecordingEditorRenderMetrics.previewStageBody == 0, "#83: playback does not re-evaluate preview stage (got \(RecordingEditorRenderMetrics.previewStageBody))")
+        check(RecordingEditorRenderMetrics.previewStatusBadgesBody == 0, "#83: in-trim playback does not re-evaluate status badges (got \(RecordingEditorRenderMetrics.previewStatusBadgesBody))")
+        check(RecordingEditorRenderMetrics.previewFocusReticleBody == 0, "#83: playback without selection does not evaluate focus reticle (got \(RecordingEditorRenderMetrics.previewFocusReticleBody))")
+        check(RecordingEditorRenderMetrics.transportBarBody == 0, "#83: playback does not re-evaluate transport bar (got \(RecordingEditorRenderMetrics.transportBarBody))")
+        check(RecordingEditorRenderMetrics.transportTimecodeBody == 300, "#83: isolated timecode updates on 30 Hz playback (got \(RecordingEditorRenderMetrics.transportTimecodeBody))")
+        check(RecordingEditorRenderMetrics.timelineBody == 0, "#83: playback does not re-evaluate timeline root (got \(RecordingEditorRenderMetrics.timelineBody))")
+        check(RecordingEditorRenderMetrics.timelineRulerBody == 0, "#83: playback does not re-evaluate ruler (got \(RecordingEditorRenderMetrics.timelineRulerBody))")
+        check(RecordingEditorRenderMetrics.timelineVideoStripBody == 0, "#83: playback does not re-evaluate filmstrip (got \(RecordingEditorRenderMetrics.timelineVideoStripBody))")
+        check(RecordingEditorRenderMetrics.timelineAudioWaveformBody == 0, "#83: playback does not re-evaluate waveform canvas (got \(RecordingEditorRenderMetrics.timelineAudioWaveformBody))")
+        check(RecordingEditorRenderMetrics.timelineZoomTrackBody == 0, "#83: playback does not re-evaluate zoom track (got \(RecordingEditorRenderMetrics.timelineZoomTrackBody))")
+        check(RecordingEditorRenderMetrics.timelinePlayheadBody == 300, "#83: isolated playhead updates on 30 Hz playback (got \(RecordingEditorRenderMetrics.timelinePlayheadBody))")
+        check(RecordingEditorRenderMetrics.inspectorBody == 0, "#83: playback does not re-evaluate inspector (got \(RecordingEditorRenderMetrics.inspectorBody))")
+
+        // Verify crossing trim boundary still updates isPlayheadOutsideTrim and status badges.
+        model.seek(to: 0.2, exact: true)
+        pumpFrame()
+        check(model.isPlayheadOutsideTrim, "#83: seeking before trim start marks playhead outside trim")
+        check(RecordingEditorRenderMetrics.previewStatusBadgesBody == 1, "#83: crossing trim boundary updates isolated status badges")
+        check(RecordingEditorRenderMetrics.previewStageBody == 0, "#83: crossing trim boundary does not invalidate preview stage")
+
+        // 1b. 10 s playback @ 30 Hz (segment selected): stage/transport/timeline stay 0; only playhead/timecode/reticle update.
+        model.selectSegment(model.project.segments[0].id)
+        model.handlePeriodicTimeUpdate(seconds: 1.5, rate: 1.0)
+        pumpFrame()
+        RecordingEditorRenderMetrics.reset()
+        for tick in 1...300 {
+            model.handlePeriodicTimeUpdate(seconds: 1.5 + Double(tick) / 30.0, rate: 1.0)
+            pumpFrame()
+        }
+        check(RecordingEditorRenderMetrics.previewStageBody == 0, "#83: playback with selection does not re-evaluate preview stage")
+        check(RecordingEditorRenderMetrics.transportBarBody == 0, "#83: playback with selection does not re-evaluate transport bar")
+        check(RecordingEditorRenderMetrics.timelineBody == 0, "#83: playback with selection does not re-evaluate timeline root")
+        check(RecordingEditorRenderMetrics.timelineRulerBody == 0 && RecordingEditorRenderMetrics.timelineVideoStripBody == 0 && RecordingEditorRenderMetrics.timelineAudioWaveformBody == 0,
+              "#83: playback with selection skips ruler, filmstrip, and waveform")
+        check(RecordingEditorRenderMetrics.timelinePlayheadBody == 300 && RecordingEditorRenderMetrics.transportTimecodeBody == 300,
+              "#83: playhead and timecode update during playback with selection")
+        check(RecordingEditorRenderMetrics.previewFocusReticleBody == 300,
+              "#83: isolated focus reticle tracks playback when a segment is selected")
+
+        // 1c. Synchronous drag burst coalescing + full rebuild on commit + zero idle work.
+        model.pause()
+        model.seek(to: 15.0, exact: true)
+        let dragSeg = model.project.segments[1]
+        let dragOrigin = dragSeg.startTime
+        model.selectSegment(dragSeg.id)
+        pumpFrame()
+
+        RecordingEditorRenderMetrics.reset()
+        model.beginInteractiveEdit()
+        for i in 1...40 {
+            model.previewMoveSegment(id: dragSeg.id, toStartTime: dragOrigin + Double(i) * 0.05)
+        }
+        check(model.isLiveCompositionCoalescePending, "#83: drag burst queues a coalesced composition rebuild")
+        check(RecordingEditorRenderMetrics.liveCompositionUpdateCount == 0,
+              "#83: 40 synchronous drag moves coalesce without rebuilding immediately (got \(RecordingEditorRenderMetrics.liveCompositionUpdateCount))")
+        model.commitInteractiveEdit(actionName: "Move Zoom Segment", undoManager: undoManager)
+        check(RecordingEditorRenderMetrics.liveCompositionUpdateCount == 1,
+              "#83: commit performs exactly 1 full composition rebuild (got \(RecordingEditorRenderMetrics.liveCompositionUpdateCount))")
+        check(!model.isLiveCompositionCoalescePending, "#83: no coalesced task remains after commit")
+        checkApprox(model.renderPlan?.segments[1].startTime ?? -1, dragOrigin + 2.0, tolerance: 1e-4,
+                    "#83: committed renderPlan reflects final dragged segment position")
+
+        // Drag out and back to original start -> commit flushes renderPlan back to original start even though project == previousProject.
+        let beforeDragBackStart = model.project.segments[1].startTime
+        RecordingEditorRenderMetrics.reset()
+        model.beginInteractiveEdit()
+        model.previewMoveSegment(id: dragSeg.id, toStartTime: beforeDragBackStart + 1.0)
+        try await Task.sleep(for: .milliseconds(25)) // allow one coalesced frame rebuild at +1.0
+        checkApprox(model.renderPlan?.segments[1].startTime ?? -1, beforeDragBackStart + 1.0, tolerance: 1e-4,
+                    "#83: coalesced drag frame rebuild updates renderPlan")
+        model.previewMoveSegment(id: dragSeg.id, toStartTime: beforeDragBackStart)
+        model.commitInteractiveEdit(actionName: "Move Zoom Segment", undoManager: undoManager)
+        checkApprox(model.renderPlan?.segments[1].startTime ?? -1, beforeDragBackStart, tolerance: 1e-4,
+                    "#83: committing a drag back to origin flushes stale coalesced renderPlan")
+        check(!model.isLiveCompositionCoalescePending, "#83: no pending task after drag-back commit")
+
+        // 1d. Real-time 120 Hz drag over ~0.5 s (60 moves + commit) stays <= 1 rebuild per display frame.
+        RecordingEditorRenderMetrics.reset()
+        let burstStart = ContinuousClock.now
+        model.beginInteractiveEdit()
+        let dragCount = 60
+        for i in 1...dragCount {
+            let targetInstant = burstStart.advanced(by: .milliseconds(Int((500.0 * Double(i) / Double(dragCount)).rounded())))
+            let now = ContinuousClock.now
+            if now < targetInstant {
+                try await Task.sleep(for: now.duration(to: targetInstant))
+            }
+            let offset = sin(Double(i) * 0.12) * 1.5
+            model.previewMoveSegment(id: dragSeg.id, toStartTime: beforeDragBackStart + offset)
+            if i % 2 == 0 { pumpFrame() }
+        }
+        model.commitInteractiveEdit(actionName: "Move Zoom Segment", undoManager: undoManager)
+        pumpFrame()
+        check(RecordingEditorRenderMetrics.liveCompositionUpdateCount <= 35,
+              "#83: 60 moves at 120 Hz over 0.5 s coalesce to <= 1 rebuild/display frame (got \(RecordingEditorRenderMetrics.liveCompositionUpdateCount))")
+        check(RecordingEditorRenderMetrics.previewStageBody == 0, "#83: segment drag does not re-evaluate preview stage")
+        check(RecordingEditorRenderMetrics.transportBarBody == 0, "#83: segment drag does not re-evaluate transport bar")
+        check(RecordingEditorRenderMetrics.timelineRulerBody <= 1 && RecordingEditorRenderMetrics.timelineVideoStripBody <= 1 && RecordingEditorRenderMetrics.timelineAudioWaveformBody <= 1,
+              "#83: segment drag skips ruler, filmstrip, and waveform canvas")
+
+        // 1e. Slider drag coalescing (padding / corner radius / shadow / zoom level) + idle verification.
+        model.setFrameStyleEnabled(true, undoManager: undoManager)
+        RecordingEditorRenderMetrics.reset()
+        model.beginInteractiveEdit()
+        for step in 1...20 {
+            model.previewFramePadding(Double(step) * 0.008)
+            model.previewFrameCornerRadius(Double(step))
+            model.previewFrameShadowRadius(Double(step) * 1.5)
+            model.setSegmentZoomLevel(1.2 + Double(step) * 0.05, for: dragSeg.id, undoManager: undoManager, isInteractive: true)
+        }
+        model.commitInteractiveEdit(actionName: "Adjust Frame", undoManager: undoManager)
+        check(RecordingEditorRenderMetrics.liveCompositionUpdateCount == 1,
+              "#83: 80 synchronous slider preview calls coalesce to 1 commit rebuild (got \(RecordingEditorRenderMetrics.liveCompositionUpdateCount))")
+        check(!model.isLiveCompositionCoalescePending, "#83: slider commit leaves no pending task")
+
+        let countAtIdle = RecordingEditorRenderMetrics.liveCompositionUpdateCount
+        try await Task.sleep(for: .milliseconds(50))
+        check(RecordingEditorRenderMetrics.liveCompositionUpdateCount == countAtIdle,
+              "#83: paused & idle editor performs 0 background composition updates")
+    }
+    #endif
+
+    // 2. Waveform unavailable state (no infinite "Loading audio…") + SF Symbol check.
+    do {
+        check(
+            NSImage(systemSymbolName: "waveform.slash", accessibilityDescription: nil) != nil,
+            "#83: waveform.slash SF Symbol exists on macOS"
+        )
+        let dummyURL = tempDir.appending(path: "WaveformStates.mp4")
+        let model = RecordingEditorModel(masterVideoURL: dummyURL, persistsToDisk: false)
+        defer { model.tearDown() }
+
+        model.configureForTesting(duration: 10.0, waveformSamples: [], hasAudioTrack: false, isLoadingMedia: false)
+        check(model.waveformStatus == .noAudio, "#83: no audio track -> .noAudio")
+
+        model.configureForTesting(duration: 10.0, waveformSamples: [], hasAudioTrack: true, isLoadingMedia: true)
+        check(model.waveformStatus == .loading, "#83: audio track while loading -> .loading")
+
+        model.configureForTesting(duration: 10.0, waveformSamples: [], hasAudioTrack: true, isLoadingMedia: false)
+        check(model.waveformStatus == .unavailable, "#83: audio track with empty/failed waveform after load -> .unavailable")
+
+        let unavailableImageURL = tempDir.appending(path: "waveform-unavailable.png")
+        try renderOffscreenView(
+            RecordingTimelineView(model: model),
+            size: CGSize(width: 720, height: 180),
+            appearance: .darkAqua,
+            to: unavailableImageURL
+        )
+        check(fm.fileExists(atPath: unavailableImageURL.path(percentEncoded: false)), "#83: unavailable waveform timeline renders cleanly offscreen")
+
+        model.configureForTesting(duration: 10.0, waveformSamples: [0.2, 0.8, 0.4], hasAudioTrack: true, isLoadingMedia: false)
+        check(model.waveformStatus == .loaded, "#83: non-empty waveform -> .loaded")
+
+        let missingURL = tempDir.appending(path: "nonexistent-audio.mp4")
+        let failedWave = await RecordingAudioWaveformGenerator.generate(for: missingURL, bucketCount: 40)
+        check(failedWave.isEmpty, "#83: waveform generation returns empty on missing/unreadable file")
+    }
+
+    // 3. Multi-track audio waveform: combines all separate audio tracks instead of only the first.
+    do {
+        let dualURL = tempDir.appending(path: "DualAudioTracks.mp4")
+        try await generateSyntheticDualAudioTrackMP4(
+            at: dualURL,
+            durationSeconds: 3.0,
+            track1FirstHalfHz: 440.0,
+            track1SecondHalfHz: 0.0,
+            track2FirstHalfHz: 0.0,
+            track2SecondHalfHz: 880.0
+        )
+        let dualAsset = AVURLAsset(url: dualURL)
+        let audioTracks = try await dualAsset.loadTracks(withMediaType: .audio)
+        check(audioTracks.count == 2, "#83: synthetic fixture contains 2 separate audio tracks (got \(audioTracks.count))")
+
+        let waveform = await RecordingAudioWaveformGenerator.generate(for: dualURL, bucketCount: 60)
+        check(waveform.count == 60, "#83: dual-track waveform generated 60 buckets (got \(waveform.count))")
+        let firstHalfMax = waveform[2..<25].max() ?? 0.0
+        let secondHalfMax = waveform[35..<58].max() ?? 0.0
+        check(firstHalfMax > 0.5, "#83: dual-track waveform captures track 1 energy in first half (got \(firstHalfMax))")
+        check(secondHalfMax > 0.5, "#83: dual-track waveform captures track 2 energy in second half (got \(secondHalfMax))")
+
+        // Also verify silent track 1 + audible track 2 still draws track 2's energy.
+        let silentFirstURL = tempDir.appending(path: "SilentFirstTrack.mp4")
+        try await generateSyntheticDualAudioTrackMP4(
+            at: silentFirstURL,
+            durationSeconds: 2.0,
+            track1FirstHalfHz: 0.0,
+            track1SecondHalfHz: 0.0,
+            track2FirstHalfHz: 440.0,
+            track2SecondHalfHz: 440.0
+        )
+        let silentFirstWave = await RecordingAudioWaveformGenerator.generate(for: silentFirstURL, bucketCount: 40)
+        check(silentFirstWave.count == 40, "#83: silent-first dual-track waveform generated 40 buckets")
+        let midPeak = silentFirstWave[4..<36].max() ?? 0.0
+        check(midPeak > 0.5, "#83: silent track 1 + audible track 2 draws track 2 waveform (got \(midPeak))")
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -12864,6 +13513,13 @@ struct RecordingCoreTestRunner {
         }
 
         do {
+            #if MACSNAP_RENDER_METRICS
+            if args.contains("--measure-editor-perf") {
+                try await runEditorPerformanceMeasurementIssue83()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
+            #endif
             try testEventLogSchemaAndPrivacy()
             try testEventLogSchemaVersionValidation()
             testCoordinateMapping()
@@ -12913,6 +13569,7 @@ struct RecordingCoreTestRunner {
             try testExportSheetIssue81(screenshotDir: exportSheetScreenshotDir)
             try testZoomSegmentEditingIssue77()
             try testEditorLayoutAndPolishIssue78(screenshotDir: editorLayoutScreenshotDir)
+            try await testEditorPerformanceAndWaveformIssue83()
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
