@@ -160,7 +160,7 @@ nonisolated enum RecordingExporter {
             path: "macsnap-writer-\(UUID().uuidString)",
             directoryHint: .isDirectory
         )
-        try? fm.createDirectory(at: writerStagingDir, withIntermediateDirectories: true)
+        let hasWriterStagingDir = (try? fm.createDirectory(at: writerStagingDir, withIntermediateDirectories: true)) != nil
         defer { try? fm.removeItem(at: writerStagingDir) }
 
         let writer: AVAssetWriter
@@ -170,7 +170,7 @@ nonisolated enum RecordingExporter {
             throw RecordingExportError.exportSessionCreationFailed(config.codec.title)
         }
         writer.shouldOptimizeForNetworkUse = true
-        writer.directoryForTemporaryFiles = writerStagingDir
+        if hasWriterStagingDir { writer.directoryForTemporaryFiles = writerStagingDir }
 
         let videoReaderOutput = AVAssetReaderVideoCompositionOutput(
             videoTracks: [videoInfo.track],
@@ -393,6 +393,12 @@ nonisolated enum RecordingExporter {
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: compressionProperties,
+            // Screen content is sRGB/Rec.709; tag it even when the source master isn't.
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+            ],
         ]
     }
 
