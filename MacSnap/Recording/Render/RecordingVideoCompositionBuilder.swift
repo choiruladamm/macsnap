@@ -50,7 +50,8 @@ nonisolated enum RecordingVideoCompositionBuilder {
     static func makeVideoComposition(
         videoTrackID: CMPersistentTrackID,
         duration: CMTime,
-        renderPlan: RecordingRenderPlan
+        renderPlan: RecordingRenderPlan,
+        compositor: RecordingVideoCompositor.Type = RecordingVideoCompositor.self
     ) -> AVMutableVideoComposition {
         let instruction = RecordingVideoCompositionInstruction(
             timeRange: CMTimeRange(start: .zero, duration: duration),
@@ -60,7 +61,7 @@ nonisolated enum RecordingVideoCompositionBuilder {
 
         let fps = max(1, min(120, Int(renderPlan.frameRate.rounded())))
         let composition = AVMutableVideoComposition()
-        composition.customVideoCompositorClass = RecordingVideoCompositor.self
+        composition.customVideoCompositorClass = compositor
         composition.renderSize = renderPlan.outputSize
         composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
         // Render at constant 1/fps intervals even when the VFR ScreenCaptureKit master holds static frames.

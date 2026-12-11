@@ -23,6 +23,8 @@ import VideoToolbox
 //
 // Also run 60s 1080p60 memory/cancel benchmark and/or export PR screenshot frames:
 //   ./scripts/run-recording-core-tests.sh --benchmark --save-screenshots docs/screenshots/recording-f8b
+// Export speed only (#106; 30 s 2940x1912@60 at source and 1080p). Set MACSNAP_TESTS_OPTIMIZE=1 for -O:
+//   MACSNAP_TESTS_OPTIMIZE=1 ./scripts/run-recording-core-tests.sh --export-speed-only
 
 nonisolated(unsafe) private var passedCount = 0
 nonisolated(unsafe) private var failedCount = 0
@@ -69,10 +71,12 @@ private func generateSyntheticMP4(
     frameCount: Int,
     includeAudioTone: Bool = false,
     renderWorkspacePattern: Bool = false,
-    renderMovingBand: Bool = false
+    renderMovingBand: Bool = false,
+    colorProperties: [String: String]? = nil,
+    renderColorBars: Bool = false
 ) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-    let videoSettings: [String: Any] = [
+    var videoSettings: [String: Any] = [
         AVVideoCodecKey: AVVideoCodecType.h264,
         AVVideoWidthKey: width,
         AVVideoHeightKey: height,
@@ -81,6 +85,9 @@ private func generateSyntheticMP4(
             AVVideoMaxKeyFrameIntervalKey: fps,
         ],
     ]
+    if let colorProperties {
+        videoSettings[AVVideoColorPropertiesKey] = colorProperties
+    }
     let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
     videoInput.expectsMediaDataInRealTime = false
 
@@ -131,6 +138,9 @@ private func generateSyntheticMP4(
     var baseImageBytes = [UInt8](repeating: 0, count: baseBytesPerRow * height)
     if renderWorkspacePattern {
         renderMockWorkspaceBackground(into: &baseImageBytes, width: width, height: height, bytesPerRow: baseBytesPerRow)
+        if renderColorBars {
+            renderSaturatedColorBars(into: &baseImageBytes, width: width, height: height, bytesPerRow: baseBytesPerRow)
+        }
     }
 
     // Prepare audio format description if tone requested.
@@ -285,6 +295,39 @@ private func generateSyntheticMP4(
 
 /// Draws a clean macOS-style synthetic workspace canvas with 4 distinctly colored quadrant cards
 /// so both human visual inspection and automated pixel-coverage assertions are unmistakable.
+/// Saturated bars (top 45%) and a red→blue gradient (bottom 20%) over the workspace pattern, so color
+/// handling changes show up on flat saturated areas (#106 review: cyan and yellow-green shifted).
+private func renderSaturatedColorBars(into bytes: inout [UInt8], width: Int, height: Int, bytesPerRow: Int) {
+    let bars: [(r: UInt8, g: UInt8, b: UInt8)] = [
+        (255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255),
+        (255, 0, 255), (255, 255, 0), (160, 230, 44), (255, 140, 0),
+    ]
+    let barsBottom = Int(Double(height) * 0.45)
+    for y in 0..<barsBottom {
+        let row = y * bytesPerRow
+        for x in 0..<width {
+            let bar = bars[min(bars.count - 1, x * bars.count / width)]
+            let off = row + x * 4
+            bytes[off] = bar.b
+            bytes[off + 1] = bar.g
+            bytes[off + 2] = bar.r
+            bytes[off + 3] = 255
+        }
+    }
+    let gradientTop = Int(Double(height) * 0.8)
+    for y in gradientTop..<height {
+        let row = y * bytesPerRow
+        for x in 0..<width {
+            let t = Double(x) / Double(max(1, width - 1))
+            let off = row + x * 4
+            bytes[off] = UInt8((255.0 * t).rounded())
+            bytes[off + 1] = 0
+            bytes[off + 2] = UInt8((255.0 * (1.0 - t)).rounded())
+            bytes[off + 3] = 255
+        }
+    }
+}
+
 private func renderMockWorkspaceBackground(into bytes: inout [UInt8], width: Int, height: Int, bytesPerRow: Int) {
     // Base neutral dark slate canvas + subtle 64px grid lines.
     for y in 0..<height {
@@ -16469,6 +16512,458 @@ private func testRecordingChromeIssue104(screenshotDir: URL?) throws {
     }
 }
 
+// MARK: - #106 review: MP4 colors match the pre-#106 BGRA path for every master color tagging
+
+private let colorTags709: [String: String] = [
+    AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+]
+/// Display P3 (P3 primaries, sRGB transfer), as recorded from a wide-gamut display.
+private let colorTagsP3: [String: String] = [
+    AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
+    AVVideoTransferFunctionKey: AVVideoTransferFunction_IEC_sRGB,
+    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+]
+private let colorTagsSRGBTransfer: [String: String] = [
+    AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+    AVVideoTransferFunctionKey: AVVideoTransferFunction_IEC_sRGB,
+    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+]
+
+/// The pre-#106 export path: BGRA decode, BGRA composite, VideoToolbox does RGB→YCbCr.
+nonisolated private final class LegacyBGRAVideoCompositor: RecordingVideoCompositor, @unchecked Sendable {
+    override class var sourcePixelFormat: OSType { kCVPixelFormatType_32BGRA }
+}
+
+/// Mean abs per-channel difference (0-255) and share of channel samples off by more than 8.
+private func colorDifference(_ a: CGImage, _ b: CGImage) -> (mean: Double, over8: Double)? {
+    guard a.width == b.width, a.height == b.height else { return nil }
+    let w = a.width, h = a.height
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    func pixels(_ image: CGImage) -> [UInt8]? {
+        var data = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? data : nil
+    }
+    guard let pa = pixels(a), let pb = pixels(b) else { return nil }
+    var total = 0
+    var over = 0
+    for i in 0..<pa.count where i % 4 != 3 {
+        let d = abs(Int(pa[i]) - Int(pb[i]))
+        total += d
+        if d > 8 { over += 1 }
+    }
+    let samples = Double(w * h * 3)
+    return (Double(total) / samples, Double(over) / samples)
+}
+
+private func testExportColorsMatchLegacyPathIssue106() async throws {
+    print("Running testExportColorsMatchLegacyPathIssue106...")
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-106-color-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    func frameImages(_ url: URL, composition: AVVideoComposition? = nil, times: [Double]) async throws -> [CGImage] {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        gen.videoComposition = composition
+        var images: [CGImage] = []
+        for t in times {
+            images.append(try await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image)
+        }
+        return images
+    }
+    func gifFrames(_ url: URL, indices: [Int]) -> [CGImage] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return [] }
+        return indices.compactMap { CGImageSourceCreateImageAtIndex(source, $0, nil) }
+    }
+    func worst(_ a: [CGImage], _ b: [CGImage], _ label: String) -> (mean: Double, over8: Double) {
+        check(a.count == b.count && !a.isEmpty, "#106 color [\(label)]: comparable frame sets (\(a.count) vs \(b.count))")
+        var result = (mean: 0.0, over8: 0.0)
+        for (x, y) in zip(a, b) {
+            guard let d = colorDifference(x, y) else {
+                check(false, "#106 color [\(label)]: same-size frames")
+                continue
+            }
+            result = (max(result.mean, d.mean), max(result.over8, d.over8))
+        }
+        return result
+    }
+
+    let width = 1280, height = 800, fps = 30, duration = 2.0
+    let times = [0.2, 1.0, 1.8]
+    let cases: [(String, [String: String], Bool)] = [
+        ("BT.709", colorTags709, false),
+        ("Display P3", colorTagsP3, false),
+        ("sRGB transfer", colorTagsSRGBTransfer, false),
+        ("Display P3 color bars", colorTagsP3, true),
+        ("BT.709 color bars", colorTags709, true),
+    ]
+    for (name, tags, bars) in cases {
+        let master = tempDir.appending(path: "Design review \(name).mp4")
+        try await generateSyntheticMP4(
+            at: master, width: width, height: height, fps: fps, frameCount: Int(duration) * fps,
+            renderWorkspacePattern: true, colorProperties: tags, renderColorBars: bars
+        )
+        var samples: [RecordingEventLog.CursorSample] = []
+        for t in stride(from: 0.0, through: duration, by: 0.1) {
+            samples.append(.init(t: t, x: 200 + t * 80, y: 150 + t * 40, inside: true))
+        }
+        let log = makeTestLog(width: width, height: height, duration: duration, fps: fps, cursorSamples: samples)
+        try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: master))
+
+        var framed = RecordingExportConfig.default
+        framed.frameStyle = .framedDefault
+        for (styleName, config) in [("plain", RecordingExportConfig.default), ("framed", framed)] {
+            let label = "\(name) \(styleName)"
+
+            // MP4: new 4:2:0-output compositor vs the pre-#106 BGRA path.
+            let legacyURL = tempDir.appending(path: "\(label) legacy.mp4")
+            let newURL = tempDir.appending(path: "\(label) new.mp4")
+            _ = try await RecordingExporter.export(
+                masterVideoURL: master, outputURL: legacyURL, config: config,
+                compositor: LegacyBGRAVideoCompositor.self
+            )
+            _ = try await RecordingExporter.export(masterVideoURL: master, outputURL: newURL, config: config)
+            let mp4 = worst(try await frameImages(legacyURL, times: times), try await frameImages(newURL, times: times), label)
+            print(String(format: "  [%@] MP4 vs legacy BGRA path: mean abs diff %.2f/255, %.2f%% of samples off by >8", label, mp4.mean, mp4.over8 * 100))
+            check(mp4.mean <= 1.8, "#106 color [\(label)]: MP4 mean abs diff vs legacy BGRA path <= 1.8 (got \(mp4.mean))")
+            check(mp4.over8 <= 0.025, "#106 color [\(label)]: MP4 <= 2.5% of samples off by >8 vs legacy BGRA path (got \(mp4.over8))")
+
+            // Preview: the editor's composition (base compositor) vs the legacy BGRA compositor.
+            let asset = AVURLAsset(url: master)
+            let info = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: asset)
+            let plan = RecordingRenderPlan.make(
+                eventLog: log, sourceSize: info.naturalSize, duration: info.duration.seconds,
+                frameRate: info.frameRate, config: config
+            )
+            func composition(_ compositor: RecordingVideoCompositor.Type) -> AVVideoComposition {
+                RecordingVideoCompositionBuilder.makeVideoComposition(
+                    videoTrackID: info.track.trackID, duration: info.duration, renderPlan: plan, compositor: compositor
+                )
+            }
+            let preview = worst(
+                try await frameImages(master, composition: composition(LegacyBGRAVideoCompositor.self), times: times),
+                try await frameImages(master, composition: composition(RecordingVideoCompositor.self), times: times),
+                "\(label) preview"
+            )
+            print(String(format: "  [%@] preview vs legacy BGRA path: mean abs diff %.2f/255", label, preview.mean))
+            check(preview.mean <= 0.5, "#106 color [\(label)]: preview mean abs diff vs legacy BGRA path <= 0.5 (got \(preview.mean))")
+
+            // GIF: default compositor vs the legacy BGRA compositor.
+            let legacyGIF = tempDir.appending(path: "\(label) legacy.gif")
+            let newGIF = tempDir.appending(path: "\(label) new.gif")
+            _ = try await RecordingGIFExporter.export(
+                masterVideoURL: master, outputURL: legacyGIF, renderConfig: config,
+                compositor: LegacyBGRAVideoCompositor.self
+            )
+            _ = try await RecordingGIFExporter.export(masterVideoURL: master, outputURL: newGIF, renderConfig: config)
+            let gif = worst(gifFrames(legacyGIF, indices: [0, 5, 10]), gifFrames(newGIF, indices: [0, 5, 10]), "\(label) GIF")
+            print(String(format: "  [%@] GIF vs legacy BGRA path: mean abs diff %.2f/255", label, gif.mean))
+            check(gif.mean <= 0.5, "#106 color [\(label)]: GIF mean abs diff vs legacy BGRA path <= 0.5 (got \(gif.mean))")
+        }
+    }
+}
+
+// MARK: - Issue #106: ~3K 30 s MP4 export speed benchmark + frame comparison
+
+private struct ExportSpeedRow {
+    let label: String
+    let outputSize: CGSize
+    let decodeSeconds: Double
+    let decodeRenderSeconds: Double
+    let exportSeconds: Double
+    let peakMemMB: Double
+    let memGrowthMB: Double
+    let progressSteps: Int
+}
+
+/// Reads every sample from `output` and returns the frame count and wall time.
+private func drainReaderOutput(asset: AVAsset, configure: (AVAssetReader) throws -> AVAssetReaderOutput) throws -> (frames: Int, seconds: Double) {
+    let reader = try AVAssetReader(asset: asset)
+    let output = try configure(reader)
+    output.alwaysCopiesSampleData = false
+    reader.add(output)
+    let start = ContinuousClock.now
+    guard reader.startReading() else { throw reader.error ?? NSError(domain: "Bench", code: 1) }
+    var frames = 0
+    while true {
+        let done: Bool = autoreleasepool {
+            guard output.copyNextSampleBuffer() != nil else { return true }
+            frames += 1
+            return false
+        }
+        if done { break }
+    }
+    if reader.status == .failed { throw reader.error ?? NSError(domain: "Bench", code: 2) }
+    let elapsed = start.duration(to: .now)
+    return (frames, Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18)
+}
+
+private func seconds(_ duration: Duration) -> Double {
+    Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+}
+
+/// Mean absolute per-channel difference (0...255) between two same-size images, drawn into sRGB RGBA8.
+private func meanAbsoluteDifference(_ a: CGImage, _ b: CGImage) -> Double? {
+    guard a.width == b.width, a.height == b.height else { return nil }
+    let w = a.width, h = a.height
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    func pixels(_ image: CGImage) -> [UInt8]? {
+        var data = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? data : nil
+    }
+    guard let pa = pixels(a), let pb = pixels(b) else { return nil }
+    var total = 0
+    for i in stride(from: 0, to: pa.count, by: 4) {
+        total += abs(Int(pa[i]) - Int(pb[i])) + abs(Int(pa[i + 1]) - Int(pb[i + 1])) + abs(Int(pa[i + 2]) - Int(pb[i + 2]))
+    }
+    return Double(total) / Double(w * h * 3)
+}
+
+private func benchmarkExportSpeed(
+    label: String,
+    masterURL: URL,
+    outputURL: URL,
+    config: RecordingExportConfig,
+    duration: Double
+) async throws -> ExportSpeedRow {
+    let asset = AVURLAsset(url: masterURL)
+    let info = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: asset)
+    let log = try RecordingEventLog.decodeJSON(Data(contentsOf: RecordingFileNaming.eventsSidecarURL(for: masterURL)))
+    let plan = RecordingRenderPlan.make(
+        eventLog: log,
+        sourceSize: info.naturalSize,
+        duration: info.duration.seconds,
+        frameRate: info.frameRate,
+        config: config
+    )
+
+    // Stage 1: decode only (source frames in the compositor's source pixel format).
+    let decode = try drainReaderOutput(asset: asset) { _ in
+        AVAssetReaderTrackOutput(track: info.track, outputSettings: RecordingVideoCompositor.pixelBufferAttributes(RecordingExporter.videoCompositor.sourcePixelFormat))
+    }
+    // Stage 2: decode + render/composite through the custom compositor, no encode.
+    let composition = RecordingVideoCompositionBuilder.makeVideoComposition(
+        videoTrackID: info.track.trackID,
+        duration: info.duration,
+        renderPlan: plan,
+        compositor: RecordingExporter.videoCompositor
+    )
+    let decodeRender = try drainReaderOutput(asset: asset) { _ in
+        let output = AVAssetReaderVideoCompositionOutput(videoTracks: [info.track], videoSettings: RecordingVideoCompositor.pixelBufferAttributes(RecordingExporter.videoCompositor.outputPixelFormat))
+        output.videoComposition = composition
+        return output
+    }
+
+    // Stage 3: full export (decode + render + encode + mux), with memory + progress sampling.
+    let startMem = currentPhysicalFootprintMB()
+    let samples = Mutex<[(Double, Double)]>([(0.0, startMem)])
+    let progressSteps = Mutex<Int>(0)
+    let exportStart = ContinuousClock.now
+    let result = try await RecordingExporter.export(
+        masterVideoURL: masterURL,
+        outputURL: outputURL,
+        config: config
+    ) { progress in
+        progressSteps.withLock { $0 += 1 }
+        samples.withLock { list in
+            if progress - (list.last?.0 ?? -1) >= 0.1 {
+                list.append((progress, currentPhysicalFootprintMB()))
+            }
+        }
+    }
+    let exportSeconds = seconds(exportStart.duration(to: .now))
+    let all = samples.withLock { $0 } + [(1.0, currentPhysicalFootprintMB())]
+    let mid = all.filter { $0.0 >= 0.2 && $0.0 <= 0.95 }.map(\.1)
+    let peak = all.map(\.1).max() ?? 0
+    let growth = (mid.last ?? 0) - (mid.first ?? 0)
+
+    check(decode.frames > 0 && decodeRender.frames > 0, "#106 [\(label)]: stage readers produced frames")
+    check(result.outputSize == plan.outputSize, "#106 [\(label)]: export output size matches plan")
+    let outDuration = try await AVURLAsset(url: result.outputURL).load(.duration).seconds
+    checkApprox(outDuration, duration, tolerance: 0.25, "#106 [\(label)]: output duration matches source")
+
+    return ExportSpeedRow(
+        label: label,
+        outputSize: plan.outputSize,
+        decodeSeconds: decode.seconds,
+        decodeRenderSeconds: decodeRender.seconds,
+        exportSeconds: exportSeconds,
+        peakMemMB: peak,
+        memGrowthMB: growth,
+        progressSteps: progressSteps.withLock { $0 }
+    )
+}
+
+/// Compares exported frames against a reference render of the same frame: the source frame decoded to
+/// BGRA, composed by `RecordingFrameRenderer`, and rendered through a fresh sRGB `CIContext` (the
+/// pre-#106 compositor path). Both sides go through the same image generator, so only render
+/// differences plus encode loss remain.
+private func compareExportedFrames(
+    masterURL: URL,
+    exportedURL: URL,
+    config: RecordingExportConfig,
+    times: [Double]
+) async throws -> [Double] {
+    let asset = AVURLAsset(url: masterURL)
+    let info = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: asset)
+    let log = try RecordingEventLog.decodeJSON(Data(contentsOf: RecordingFileNaming.eventsSidecarURL(for: masterURL)))
+    let plan = RecordingRenderPlan.make(
+        eventLog: log,
+        sourceSize: info.naturalSize,
+        duration: info.duration.seconds,
+        frameRate: info.frameRate,
+        config: config
+    )
+    let renderer = RecordingFrameRenderer()
+    let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    let context = CIContext(options: [.workingColorSpace: sRGB, .outputColorSpace: sRGB, .cacheIntermediates: false])
+
+    let sourceGen = AVAssetImageGenerator(asset: asset)
+    sourceGen.requestedTimeToleranceBefore = .zero
+    sourceGen.requestedTimeToleranceAfter = .zero
+    let outputGen = AVAssetImageGenerator(asset: AVURLAsset(url: exportedURL))
+    outputGen.requestedTimeToleranceBefore = .zero
+    outputGen.requestedTimeToleranceAfter = .zero
+
+    var diffs: [Double] = []
+    for t in times {
+        let cm = CMTime(seconds: t, preferredTimescale: 600)
+        let source = try await sourceGen.image(at: cm)
+        let exported = try await outputGen.image(at: cm).image
+        let composed = renderer.renderFrame(
+            sourceImage: CIImage(cgImage: source.image),
+            at: source.actualTime.seconds,
+            plan: plan
+        )
+        guard let reference = context.createCGImage(composed, from: CGRect(origin: .zero, size: plan.outputSize), format: .RGBA8, colorSpace: sRGB),
+              let diff = meanAbsoluteDifference(reference, exported) else {
+            check(false, "#106: could not build comparison frame at \(t)s")
+            continue
+        }
+        diffs.append(diff)
+    }
+    return diffs
+}
+
+private func testExportSpeedBenchmarkIssue106() async throws {
+    print("Running testExportSpeedBenchmarkIssue106 (generating 30s 2940x1912@60 synthetic recording)...")
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-106-bench-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let width = 2940
+    let height = 1912
+    let fps = 60
+    let duration = 30.0
+    let masterURL = tempDir.appending(path: "Quarterly report walkthrough.mp4")
+    let genStart = ContinuousClock.now
+    // P3-tagged like a recording from a wide-gamut display, so the timed path includes color tag propagation.
+    try await generateSyntheticMP4(
+        at: masterURL, width: width, height: height, fps: fps,
+        frameCount: Int(duration) * fps, includeAudioTone: true, renderWorkspacePattern: true,
+        colorProperties: colorTagsP3
+    )
+    print("  Generated master in \(genStart.duration(to: .now))")
+
+    // Cursor path (points, scale 2) + clicks so auto-zoom, cursor redraw and ripples are all active.
+    let pointW = Double(width) / 2.0
+    let pointH = Double(height) / 2.0
+    var samples: [RecordingEventLog.CursorSample] = []
+    for t in stride(from: 0.0, through: duration, by: 1.0 / 60.0) {
+        samples.append(.init(t: t, x: pointW * (0.5 + 0.35 * sin(t * 0.5)), y: pointH * (0.5 + 0.3 * cos(t * 0.4)), inside: true))
+    }
+    var events: [RecordingEventLog.InputEvent] = []
+    for i in 0..<6 {
+        let t = 2.0 + Double(i) * 4.5
+        let x = pointW * (i % 2 == 0 ? 0.25 : 0.75)
+        let y = pointH * (i % 3 == 0 ? 0.3 : 0.7)
+        events.append(.mouseDown(t: t, x: x, y: y, button: .left, clickCount: 1, inside: true))
+        events.append(.mouseUp(t: t + 0.1, x: x, y: y, button: .left, inside: true))
+    }
+    let log = makeTestLog(width: width, height: height, duration: duration, fps: fps, cursorSamples: samples, events: events)
+    try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: masterURL))
+
+    var framedConfig = RecordingExportConfig.default
+    framedConfig.frameStyle = .framedDefault
+    var p1080Config = RecordingExportConfig.default
+    p1080Config.resolution = .p1080
+
+    let cases: [(String, RecordingExportConfig)] = [
+        ("source H.264", .default),
+        ("source H.264 + frame", framedConfig),
+        ("1080p H.264", p1080Config),
+    ]
+    var rows: [ExportSpeedRow] = []
+    for (index, (label, config)) in cases.enumerated() {
+        let out = tempDir.appending(path: "Export \(index).mp4")
+        var row = try await benchmarkExportSpeed(label: label, masterURL: masterURL, outputURL: out, config: config, duration: duration)
+        if row.exportSeconds > duration {
+            // One retry: a busy machine can stall a single run (seen 26 s and 75 s one-offs under load).
+            print(String(format: "  [%@] first run took %.2f s; retrying once", label, row.exportSeconds))
+            try? fm.removeItem(at: out)
+            row = try await benchmarkExportSpeed(label: label, masterURL: masterURL, outputURL: out, config: config, duration: duration)
+        }
+        rows.append(row)
+        let diffs = try await compareExportedFrames(
+            masterURL: masterURL, exportedURL: out, config: config,
+            times: [0.5, 2.05, 6.6, 12.0, 21.5, 29.0]
+        )
+        let worst = diffs.max() ?? .infinity
+        print("  [\(label)] frame mean-abs-diff vs reference render (0-255): \(diffs.map { String(format: "%.2f", $0) }.joined(separator: ", "))")
+        // Mean abs diff includes H.264 loss and the image generator's 709→sRGB readback (~5/255 on this
+        // synthetic clip for both the pre- and post-#106 pipelines); a real render regression is far larger.
+        check(worst <= 6.5, "#106 [\(label)]: exported frames match reference render (worst mean abs diff \(worst))")
+        if let keepDir = ProcessInfo.processInfo.environment["MACSNAP_BENCH_KEEP_DIR"] {
+            let kept = URL(filePath: keepDir, directoryHint: .isDirectory).appending(path: "Export \(index).mp4")
+            try? fm.removeItem(at: kept)
+            try? fm.copyItem(at: out, to: kept)
+        }
+        try? fm.removeItem(at: out)
+    }
+
+    #if DEBUG
+    let build = "Debug (-Onone)"
+    #else
+    let build = "Release (-O)"
+    #endif
+    print("  Export speed, 30 s \(width)x\(height)@\(fps) P3-tagged master, \(build):")
+    print("  | case | output | decode | decode+render | full export | real-time factor | peak mem | mid-export growth | progress callbacks |")
+    for r in rows {
+        print(String(
+            format: "  | %@ | %dx%d | %.2f s | %.2f s | %.2f s | %.2fx | %.0f MB | %+.0f MB | %d |",
+            r.label, Int(r.outputSize.width), Int(r.outputSize.height),
+            r.decodeSeconds, r.decodeRenderSeconds, r.exportSeconds, duration / r.exportSeconds,
+            r.peakMemMB, r.memGrowthMB, r.progressSteps
+        ))
+    }
+    for r in rows {
+        check(r.exportSeconds <= duration, "#106 [\(r.label)]: 30 s export finishes in real time or faster (took \(r.exportSeconds) s)")
+        check(r.memGrowthMB < 150, "#106 [\(r.label)]: memory does not grow during export (\(r.memGrowthMB) MB)")
+        check(r.progressSteps >= 20, "#106 [\(r.label)]: progress advances in small steps (\(r.progressSteps) callbacks)")
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -16539,6 +17034,16 @@ struct RecordingCoreTestRunner {
                 exit(failedCount > 0 ? 1 : 0)
             }
             #endif
+            if args.contains("--export-color-only") {
+                try await testExportColorsMatchLegacyPathIssue106()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
+            if args.contains("--export-speed-only") {
+                try await testExportSpeedBenchmarkIssue106()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
             if args.contains("--redact-only") {
                 testSensitiveTextRulesIssue96()
                 try await testSensitiveRegionDetectorIssue96()
@@ -16631,11 +17136,13 @@ struct RecordingCoreTestRunner {
             testReframeTimelineIssue97()
             try testExportPresetResolverIssue97()
             try await testExportPresetOfflineExportsIssue97()
+            try await testExportColorsMatchLegacyPathIssue106()
             testSensitiveTextRulesIssue96()
             try await testSensitiveRegionDetectorIssue96()
             testScrollStitcherIssue95()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
+                try await testExportSpeedBenchmarkIssue106()
             }
         } catch {
             failedCount += 1

@@ -24,7 +24,14 @@ echo $$ > "$LOCK_DIR/pid"
 SCROLL_TIMING_BIN="$(mktemp "${TMPDIR:-/tmp}/macsnap-scroll-timing.XXXXXX")"
 trap 'rm -rf "$LOCK_DIR"; rm -f "$SCROLL_TIMING_BIN"' EXIT
 
+# MACSNAP_TESTS_OPTIMIZE=1 builds with -O (Release-like) for benchmark numbers; default is -Onone.
+OPT_FLAGS=(-Onone -DDEBUG)
+if [[ "${MACSNAP_TESTS_OPTIMIZE:-0}" == "1" ]]; then
+  OPT_FLAGS=(-O)
+fi
+
 swiftc \
+  "${OPT_FLAGS[@]}" \
   -swift-version 6 \
   -default-isolation MainActor \
   -enable-upcoming-feature NonisolatedNonsendingByDefault \
