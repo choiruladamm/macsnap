@@ -19079,11 +19079,9 @@ private func testElementAwareFramingIssue130() async throws {
                 lostClicks += 1
             }
             check(lostClicks == 0, "#130 fuzz \(seed) \(name): \(lostClicks) clicks pushed out of frame")
-            // The cursor is checked on held shots (camera at rest) within the pin window around a click (review S3:
-            // later samples no longer pin the shot), where the planner's guarantee applies.
-            let clickTimes = events.compactMap { event -> Double? in if case let .mouseDown(ct, _, _, _, _, _) = event { return ct }; return nil }
+            // The cursor is checked on held shots (camera at rest), where the planner's guarantee applies.
             var lostCursor = 0
-            for sample in log.cursorSamples where clickTimes.contains(where: { sample.t >= $0 - 0.5 && sample.t <= $0 + 1.0 }) {
+            for sample in log.cursorSamples {
                 let a = plainCam.cameraRect(at: sample.t), b = framedCam.cameraRect(at: sample.t)
                 let resting = plainCam.cameraRect(at: sample.t - 0.9) == a && framedCam.cameraRect(at: sample.t - 0.9) == b
                 if resting && inside(a, sample.x, sample.y) && !inside(b, sample.x, sample.y) { lostCursor += 1 }
@@ -19100,12 +19098,19 @@ private func testElementAwareFramingIssue130() async throws {
     }
     let keys = stride(from: 2.0, through: 5.0, by: 0.12).map { RecordingEventLog.InputEvent.keyDown(t: $0) }
     let keyboardOnly = makeTestLog(duration: 10, cursorSamples: parkedCursorSamples([(0.0, 1700, 900)], duration: 10), events: keys)
+    // Clicks only re-aims typing at the caret. Follow's shots follow the pointer, and with the pointer parked in the
+    // shot the caret cannot be framed without pushing the pointer out (re-review: the cursor counts), so Follow
+    // keeps today's plan.
     for (name, cfg) in styles {
         let segments = ZoomPlanner.plan(log: withAccessibility(keyboardOnly, carets: carets), config: cfg)
         let cam = ZoomCameraTimeline(duration: 10, videoSize: CGSize(width: 1920, height: 1080), segments: segments, cursorSamples: keyboardOnly.cursorSamples)
         let r = cam.cameraRect(at: 3.5)
-        check(r.width < 0.99 && 400.0 / 1920 > r.x && 460.0 / 1920 < r.x + r.width && 300.0 / 1080 > r.y && 300.0 / 1080 < r.y + r.height,
-              "#130 \(name): keyboard-only typing is framed on the caret, not the parked pointer (got \(r))")
+        if name == "clicks" {
+            check(r.width < 0.99 && 400.0 / 1920 > r.x && 460.0 / 1920 < r.x + r.width && 300.0 / 1080 > r.y && 300.0 / 1080 < r.y + r.height,
+                  "#130 clicks: keyboard-only typing is framed on the caret, not the parked pointer (got \(r))")
+        } else {
+            check(segments == ZoomPlanner.plan(log: keyboardOnly, config: cfg), "#130 follow: keyboard-only typing keeps today's plan")
+        }
     }
     // #140: click a field, park the pointer far away, type: the typed text stays in frame through the last key.
     let fieldCarets = stride(from: 1.5, through: 5.0, by: 0.5).enumerated().map { i, t in
@@ -19176,6 +19181,17 @@ private func testElementAwareFramingReviewIssue130() async throws {
         for p in points where resting(p.t) && inside(plain.cameraRect(at: p.t), p.x, p.y) && !inside(ax.cameraRect(at: p.t), p.x, p.y) {
             return "lost point (\(p.x), \(p.y)) at \(p.t)"
         }
+        // The cursor too, except while a caret logged within the typing hold is in the shot (#140: typed text
+        // outranks an idle pointer).
+        let caretList = axLog.caretBounds ?? []
+        for sample in plainLog.cursorSamples where sample.inside && resting(sample.t)
+            && inside(plain.cameraRect(at: sample.t), sample.x, sample.y) && !inside(ax.cameraRect(at: sample.t), sample.x, sample.y) {
+            let r = ax.cameraRect(at: sample.t)
+            if !caretList.contains(where: { $0.t <= sample.t + ZoomPlanner.caretLeadSeconds && sample.t - $0.t <= ZoomPlanner.typingIdleZoomOutSeconds
+                && inside(r, $0.frame.x + $0.frame.width / 2, $0.frame.y + $0.frame.height / 2) }) {
+                return "lost cursor (\(sample.x), \(sample.y)) at \(sample.t)"
+            }
+        }
         return nil
     }
     func parked(_ stops: [(t: Double, x: Double, y: Double)], _ d: Double) -> [RecordingEventLog.CursorSample] { parkedCursorSamples(stops, duration: d) }
@@ -19213,12 +19229,19 @@ private func testElementAwareFramingReviewIssue130() async throws {
         check(both == plain, "#130 M2 \(name): a conflicting element shift is skipped")
     }
 
-    // S3: a cursor that wanders inside the shot long after the click no longer pins it.
-    let wander = makeTestLog(duration: 9, cursorSamples: parked([(0, 1000, 540), (3.5, 480, 540)], 9), events: click(2.0, 1000, 540))
+    // Re-review: a pointer working inside the shot long after the click still pins it (the element is not framed
+    // rather than the pointer pushed out), for element and caret shifts alike.
+    let wander = makeTestLog(duration: 9, cursorSamples: parked([(0, 1000, 540), (2.4, 480, 540)], 9), events: click(2.0, 1000, 540))
+    let farCaret = [RecordingEventLog.CaretBounds(t: 2.6, frame: .init(x: 1650, y: 532, width: 0, height: 16))]
     for (name, cfg) in styles {
-        let cam = ZoomCameraTimeline(duration: 9, videoSize: size, segments: ZoomPlanner.plan(log: withAccessibility(wander, elements: fieldElement), config: cfg), cursorSamples: wander.cursorSamples)
-        let r = cam.cameraRect(at: 3.0)
-        check(r.width < 0.99 && r.x + r.width >= 1580.0 / 1920 - 1e-6, "#130 S3 \(name): later cursor wandering does not block framing the field (got \(r))")
+        let plain = ZoomPlanner.plan(log: wander, config: cfg)
+        for (label, axLog) in [("element", withAccessibility(wander, elements: fieldElement)), ("caret", withAccessibility(wander, carets: farCaret))] {
+            let planned = ZoomPlanner.plan(log: axLog, config: cfg)
+            let cam = ZoomCameraTimeline(duration: 9, videoSize: size, segments: planned, cursorSamples: wander.cursorSamples)
+            check(planned == plain && inside(cam.cameraRect(at: 2.7), 480, 540),
+                  "#130 \(name): \(label) shift never pushes the working pointer out of the held shot")
+            check(neverWeaker(wander, axLog, cfg) == nil, "#130 \(name): \(label) never weaker incl. cursor")
+        }
     }
 
     // S-race: roles a click often swaps (menu item, other) are not framed.

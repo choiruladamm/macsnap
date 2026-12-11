@@ -20,10 +20,11 @@ import Foundation
 /// Both styles: a double-click is framed one palette step tighter, a right-click frames the context
 /// menu area down-right of it, and no zoom-out is followed by a zoom-in within ~1 s of full frame.
 ///
-/// Element-aware (#130, only when the log carries Accessibility data): typing is aimed at the logged caret
-/// instead of the last click, unless that plan would be weaker (lower zoom, or a click or caret lost) than the
-/// plan without it; then a held shot shifts the minimum needed to show clicked elements and carets, never
-/// changing zoom or timing. Without that data the plan is unchanged.
+/// Element-aware (#130, only when the log carries Accessibility data): in Clicks only, typing is aimed at the
+/// logged caret instead of the last click, unless that plan would be weaker (lower zoom, or a click, caret or
+/// cursor lost) than the plan without it; then, in both styles, a held shot shifts the minimum needed to show
+/// clicked elements and carets without changing zoom or timing or losing anything it shows. Without that data
+/// the plan is unchanged.
 nonisolated enum ZoomPlanner {
     private struct FocusWaypoint {
         let time: Double
@@ -241,11 +242,11 @@ nonisolated enum ZoomPlanner {
     private static let elementClickMatchSeconds = 0.002
     /// #130: gap kept between a framed element and the shot edge, as a fraction of the shot.
     private static let elementFramePad = 0.02
-    /// #130: cursor samples this long before/after a click in a held shot pin it; later ones may leave.
-    private static let elementCursorPin = (before: 0.5, after: 1.0)
     /// #130: a logged caret rect larger than this (fraction of the frame) is not a caret.
     private static let maxCaretHeightFraction = 0.08
     private static let maxCaretWidthFraction = 0.25
+    /// #130: the shot may move onto the typed text this long before the caret is logged.
+    static let caretLeadSeconds = 1.0
 
     // Follow-cursor constants
     private static let followMotionSpeedThreshold = 0.05
@@ -283,7 +284,8 @@ nonisolated enum ZoomPlanner {
             return []
         }
 
-        // #130: caret data may only re-aim typing; a plan it makes weaker than the plan without it is dropped.
+        // #130 (Clicks only; Follow's shots follow the pointer, so a caret cannot re-aim them): caret data may only
+        // re-aim typing, and a plan it makes weaker than the plan without it is dropped for the whole log.
         let carets = accessibilityCarets(in: log)
         func planStyle(carets: [(t: Double, focus: ZoomFocusPoint)]) -> [ZoomSegment] {
             switch config.style {
@@ -294,8 +296,7 @@ nonisolated enum ZoomPlanner {
                     videoHeight: height,
                     duration: rawDuration,
                     config: config,
-                    outcomes: outcomes,
-                    carets: carets
+                    outcomes: outcomes
                 )
                 return bridgeShortFullFrameGaps(segments)
             case .clicks:
@@ -313,7 +314,7 @@ nonisolated enum ZoomPlanner {
             }
         }
         var segments = planStyle(carets: [])
-        if !carets.isEmpty {
+        if !carets.isEmpty && config.style == .clicks {
             let aimed = planStyle(carets: carets)
             if !isWeaker(aimed, than: segments, log: log, carets: carets) {
                 segments = aimed
@@ -346,8 +347,10 @@ nonisolated enum ZoomPlanner {
         return CameraRect.clamped(centerX: focus.x, centerY: focus.y, zoom: segment.targetZoomLevel(at: t))
     }
 
-    /// #130: `candidate` is weaker than `base` when it zooms out further at any moment (10 Hz), or loses a click or
-    /// caret that `base` framed.
+    /// #130: `candidate` is weaker than `base` when it zooms out further at any moment (10 Hz), or loses a click,
+    /// caret or cursor sample that `base` framed. A cursor sample is exempt while a caret logged within the typing
+    /// hold (or up to `caretLeadSeconds` ahead, the move onto the text) is in `candidate`'s shot: typed text
+    /// outranks an idle pointer (#140).
     private static func isWeaker(
         _ candidate: [ZoomSegment],
         than base: [ZoomSegment],
@@ -367,15 +370,26 @@ nonisolated enum ZoomPlanner {
                 points.append((ct, ZoomFocusPoint(x: x / width, y: y / height)))
             }
         }
-        return points.contains { point in
-            isPoint(point.focus, insideRect: plannedRect(base, at: point.t), margin: 0.0)
-                && !isPoint(point.focus, insideRect: plannedRect(candidate, at: point.t), margin: 0.0)
+        func lost(_ point: ZoomFocusPoint, at t: Double) -> Bool {
+            isPoint(point, insideRect: plannedRect(base, at: t), margin: 0.0)
+                && !isPoint(point, insideRect: plannedRect(candidate, at: t), margin: 0.0)
+        }
+        if points.contains(where: { lost($0.focus, at: $0.t) }) { return true }
+        return log.cursorSamples.contains { sample in
+            guard sample.inside, sample.t.isFinite, sample.x.isFinite, sample.y.isFinite else { return false }
+            let point = ZoomFocusPoint(x: sample.x / width, y: sample.y / height)
+            guard lost(point, at: sample.t) else { return false }
+            let rect = plannedRect(candidate, at: sample.t)
+            return !carets.contains {
+                $0.t <= sample.t + caretLeadSeconds && sample.t - $0.t <= typingIdleZoomOutSeconds
+                    && isPoint($0.focus, insideRect: rect, margin: 0.0)
+            }
         }
     }
 
     /// #130: shifts each held shot (one pose, across keyframes and adjacent segments) the minimum needed to show the
     /// elements clicked and the carets logged during it. Zoom and timing never change. A click in the shot's safe
-    /// area stays in it, a caret or a cursor sample near a click (`elementCursorPin`) that is in the shot stays in it.
+    /// area stays in it, and a caret or cursor sample that is in the shot stays in it.
     /// Elements larger than the shot's inner 80% (window-sized), not under their click, or of a role a click often
     /// changes (`other`, `menuItem`) are ignored. When elements and carets cannot all be shown, elements alone, then
     /// carets alone are tried; otherwise the shot stays put. With no AX data the segments are returned unchanged.
@@ -460,8 +474,8 @@ nonisolated enum ZoomPlanner {
             }
             guard !elementBoxes.allSatisfy(shows) || !caretBoxes.isEmpty else { continue }
 
-            // Constraints every candidate keeps: each click in the safe area, each shown caret and each shown cursor
-            // sample within `elementCursorPin` of a click stays in the shot.
+            // Constraints every candidate keeps: each click in the safe area, and each shown caret and cursor sample
+            // stays in the shot for the whole hold.
             var keeps: [Box] = shownCarets.map { ($0.focus.x, $0.focus.x, $0.focus.y, $0.focus.y) }
             let holdClicks = clicks.filter { $0.t >= start && $0.t <= end }
             for click in holdClicks {
@@ -469,9 +483,7 @@ nonisolated enum ZoomPlanner {
                 guard margin > 0 || isPoint(click.point, insideRect: rect, margin: 0.0) else { continue }
                 keeps.append((click.point.x - margin, click.point.x + margin, click.point.y - margin, click.point.y + margin))
             }
-            for sample in cursor where sample.t >= start && sample.t <= end
-                && holdClicks.contains(where: { sample.t >= $0.t - elementCursorPin.before && sample.t <= $0.t + elementCursorPin.after })
-                && isPoint(sample.point, insideRect: rect, margin: 0.0) {
+            for sample in cursor where sample.t >= start && sample.t <= end && isPoint(sample.point, insideRect: rect, margin: 0.0) {
                 keeps.append((sample.point.x, sample.point.x, sample.point.y, sample.point.y))
             }
             func origin(showing targets: [Box]) -> (x: Double, y: Double)? {
@@ -2193,8 +2205,7 @@ nonisolated enum ZoomPlanner {
         videoHeight: Double,
         duration: Double,
         config: ZoomPlannerConfig,
-        outcomes: [ZoomActionOutcome],
-        carets: [(t: Double, focus: ZoomFocusPoint)]
+        outcomes: [ZoomActionOutcome]
     ) -> [ZoomSegment] {
         let normalizedSamples = normalizeCursorSamples(
             log.cursorSamples,
@@ -2212,7 +2223,7 @@ nonisolated enum ZoomPlanner {
             includeDwells: false,
             outcomes: outcomes,
             scaleFactor: log.video.scaleFactor,
-            carets: carets
+            carets: []
         )
         let motionIntervals = extractPurposefulMotionIntervals(samples: normalizedSamples)
 
