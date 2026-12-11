@@ -14488,6 +14488,19 @@ private func checkRedactRuleTable(_ table: [(line: String, expected: [(Sensitive
     }
 }
 
+/// SplitMix64: deterministic so the statistical rule checks can't flake.
+private struct RedactSeededRNG: RandomNumberGenerator {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
 private func testSensitiveTextRulesIssue96() {
     check(redactSampleToken.count == 40, "#96: token sample is ghp_ + 36 chars")
     checkRedactRuleTable(redactSamples.map { ("\($0.label) \($0.text) (updated weekly)", [($0.kind, $0.text)]) }, "issue samples")
@@ -14505,6 +14518,22 @@ private func testSensitiveTextRulesIssue96() {
         ("Write to ops@example.com. Then call", [(.email, "ops@example.com")]),
     ], "format variants")
 
+    // Email: any case without spaces; a spaced dot only before a common lowercase TLD.
+    checkRedactRuleTable([
+        ("Mail Ops@Example.Com today", [(.email, "Ops@Example.Com")]),
+        ("Mail ops@example.Com today", [(.email, "ops@example.Com")]),
+        ("Mail ops@example .com today", [(.email, "ops@example .com")]),
+        ("Mail ops@example. io today", [(.email, "ops@example. io")]),
+        ("Please contact ops@example. Then we follow up", []),
+        ("Please contact ops@example. then we follow up", []),
+        ("ops@example. comments are closed", []),
+        ("Reach dev@team. OK thanks", []),
+        ("ping @team. Join the call", []),
+        ("meet at 10@room. ok", []),
+        ("font Inter@2x.woff ok", []),
+        ("release v2@3.0 notes", []),
+    ], "email case and spacing")
+
     // Cards: neighbouring digits must not hide a valid card.
     checkRedactRuleTable([
         ("Ref 4242-4242-4242-4242 ok", [(.cardNumber, "4242-4242-4242-4242")]),
@@ -14515,6 +14544,28 @@ private func testSensitiveTextRulesIssue96() {
         ("Amex 3782 822463 10005 exp 09/27", [(.cardNumber, "3782 822463 10005")]),
         ("Ref 4000 0566 5566 5556 ok", [(.cardNumber, "4000 0566 5566 5556")]),
     ], "cards")
+
+    // Digit tables, tracking numbers, ID rows and phone rows are not cards.
+    checkRedactRuleTable([
+        ("Tracking 9400 1111 2222 3333 4444 55 shipped", []),
+        ("Tracking 9400 1000 0000 0000 0000 00 shipped", []),
+        ("Order IDs 1001 2002 3003 4004 5005 6006 7007", []),
+        ("Serial 1234 5678 9012 3456 7890", []),
+        ("Batch 4242 4242 4242 4242 4242 done", []),
+        ("Lot 7777 4242 4242 4242 4242 done", []),
+        ("Card 4242 4242 4242 4242 123 done", []),
+    ], "digit tables")
+    let phoneRow = "Phones 555 0100 555 0101 555 0102 555 0103"
+    check(!SensitiveTextRules.matches(in: phoneRow).contains { $0.kind == .cardNumber }, "#96: phone row is not a card")
+    var digitTableRNG = RedactSeededRNG(seed: 96)
+    for groupCount in [5, 6, 8] {
+        var cardHits = 0
+        for _ in 0..<2000 {
+            let row = (0..<groupCount).map { _ in String(format: "%04d", Int.random(in: 0...9999, using: &digitTableRNG)) }
+            if SensitiveTextRules.matches(in: "Ref \(row.joined(separator: " ")) ok").contains(where: { $0.kind == .cardNumber }) { cardHits += 1 }
+        }
+        check(cardHits <= 20, "#96: rows of \(groupCount) random 4-digit groups rarely read as cards (\(cardHits)/2000)")
+    }
 
     // API keys: vendor prefixes and random strings in; code names and paths out.
     checkRedactRuleTable([
@@ -14535,6 +14586,8 @@ private func testSensitiveTextRulesIssue96() {
         ("key ASIAIOSFODNN7EXAMPLE set", [(.apiKey, "ASIAIOSFODNN7EXAMPLE")]),
         ("key AIzaSyAb3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zA set", [(.apiKey, "AIzaSyAb3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zA")]),
         ("key x9Qm4Lr7Tz2Wb8Kc5Nv3Hd6Jf1Sg0Ypa set", [(.apiKey, "x9Qm4Lr7Tz2Wb8Kc5Nv3Hd6Jf1Sg0Ypa")]),
+        ("AWS secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", [(.apiKey, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")]),
+        ("secret 8f3kQ2mZr7xT4vNw9pL1sY6hB0cJ5dGa", [(.apiKey, "8f3kQ2mZr7xT4vNw9pL1sY6hB0cJ5dGa")]),
     ], "api keys")
 
     // Checksum failures, code names, paths and look-alikes are rejected.
@@ -14550,7 +14603,28 @@ private func testSensitiveTextRulesIssue96() {
         ("Edit src/components/UserProfileCard2/index next", []),
         ("Asset icon@2x.png and logo@3x.jpg exported", []),
         ("Tracking 123456789012345678901234 shipped", []),
+        ("uuid 123e4567-e89b-12d3-a456-426614174000 ok", []),
+        ("sha256 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08", []),
+        ("class NSAccessibilityCustomRotorItemResult2D now", []),
+        ("const AUTH_TOKEN_REFRESH_INTERVAL_MS_2024_V2 = 3", []),
+        ("Edit Sources/QuarterlyReport/Views/SummaryView2.swift now", []),
     ], "rejections")
+
+    // Recall on random secrets (fixed seed): fully covered as one key.
+    var secretRNG = RedactSeededRNG(seed: 66)
+    let alphanumeric = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    let base64 = alphanumeric + ["+", "/"]
+    for (name, alphabet, length) in [("alnum32", alphanumeric, 32), ("alnum40", alphanumeric, 40), ("alnum64", alphanumeric, 64), ("base64-40", base64, 40)] {
+        var found = 0
+        let trials = 2000
+        for _ in 0..<trials {
+            let secret = String((0..<length).map { _ in alphabet.randomElement(using: &secretRNG)! })
+            let line = "key \(secret) set"
+            if redactMatchedStrings(line).contains(where: { $0.0 == .apiKey && $0.1 == secret }) { found += 1 }
+        }
+        check(Double(found) / Double(trials) >= 0.95, "#96: random \(name) secrets detected ≥ 95% (\(found)/\(trials))")
+        print("#96: random \(name) secret recall \(found)/\(trials)")
+    }
     check(SensitiveTextRules.isLuhnValid("4242424242424242"), "#96: Luhn accepts test card")
     check(!SensitiveTextRules.isLuhnValid("4242424242424241"), "#96: Luhn rejects off-by-one card")
     check(SensitiveTextRules.isIBANValid("GB82WEST12345698765432"), "#96: mod-97 accepts sample IBAN")
@@ -14620,8 +14694,11 @@ private func checkRedactRegions(_ regions: [SensitiveRegion], sampleInk: [CGRect
         check(!hits.isEmpty, "#96 \(context): \(sample.kind) region overlaps drawn text (regions: \(regions.map(\.kind)))")
         guard let hit = hits.first else { continue }
         check(hit.rect.contains(ink.integral), "#96 \(context): \(sample.kind) rect \(hit.rect) covers the ink \(ink.integral)")
-        check(hit.rect.width <= ink.width + ink.height * 3,
-              "#96 \(context): \(sample.kind) rect \(hit.rect) hugs the sample \(ink), not the whole line")
+        // Each side stays within one ink height of the ink (Vision's line box + padding; caps and
+        // digits have short ink, so the bound is per-side ink height, not the full line).
+        let tight = ink.insetBy(dx: -ink.height, dy: -ink.height)
+        check(tight.contains(hit.rect),
+              "#96 \(context): \(sample.kind) rect \(hit.rect) hugs the sample ink \(ink.integral) (bound \(tight.integral))")
     }
     check(regions.count == redactSamples.count, "#96 \(context): no extra regions (got \(regions.count): \(regions.map(\.kind)))")
 }
@@ -14663,7 +14740,27 @@ private func testSensitiveRegionDetectorIssue96() async throws {
     let proseRegions = try await SensitiveRegionDetector.regions(in: proseImage)
     check(proseRegions.isEmpty, "#96: prose image yields zero regions (got \(proseRegions.map(\.kind)))")
 
-    check(SensitiveRegionDetector.tiles(for: CGSize(width: 3840, height: 2160)).count == 1, "#96: 4K is not tiled")
+    check(SensitiveRegionDetector.tiles(for: CGSize(width: 2560, height: 1600)).count == 1, "#96: 2560x1600 is not tiled")
+    check(SensitiveRegionDetector.tiles(for: CGSize(width: 3456, height: 2234)).count == 4, "#96: 3456x2234 splits into 2×2 tiles")
+    check(SensitiveRegionDetector.tiles(for: CGSize(width: 3840, height: 2160)).count == 4, "#96: 4K splits into 2×2 tiles")
+
+    // MacBook Pro full-screen captures with small (20 px) text, plus prose-only controls.
+    for retinaSize in [CGSize(width: 3456, height: 2234), CGSize(width: 3024, height: 1964)] {
+        let name = "\(Int(retinaSize.width))x\(Int(retinaSize.height)) 20 px"
+        let (retina, retinaInk) = renderRedactFixture(size: retinaSize, fontSize: 20, rows: denseRedactRows(size: retinaSize, fontSize: 20))
+        clock = ContinuousClock.now
+        let retinaRegions = try await SensitiveRegionDetector.regions(in: retina)
+        print("#96: dense \(name) detection: \(retinaRegions.count) regions in \(ContinuousClock.now - clock)")
+        checkRedactRegions(retinaRegions, sampleInk: retinaInk, context: "dense \(name)")
+
+        let proseOnly = (0..<Int(retinaSize.height / 32)).map { row in
+            [RedactFixtureRow(x: 80, prefix: redactProseLines[row % redactProseLines.count]),
+             RedactFixtureRow(x: retinaSize.width / 2 + 200, prefix: redactProseLines[(row + 2) % redactProseLines.count])]
+        }
+        let (proseControl, _) = renderRedactFixture(size: retinaSize, fontSize: 20, rows: proseOnly)
+        let controlRegions = try await SensitiveRegionDetector.regions(in: proseControl)
+        check(controlRegions.isEmpty, "#96: \(name) prose-only control yields zero regions (got \(controlRegions.map(\.kind)))")
+    }
     let fiveKTiles = SensitiveRegionDetector.tiles(for: CGSize(width: 5120, height: 2880))
     check(fiveKTiles.count == 4, "#96: 5K splits into 2×2 tiles (got \(fiveKTiles.count))")
     check(fiveKTiles.reduce(CGRect.null) { $0.union($1) } == CGRect(x: 0, y: 0, width: 5120, height: 2880), "#96: tiles cover the 5K image")
