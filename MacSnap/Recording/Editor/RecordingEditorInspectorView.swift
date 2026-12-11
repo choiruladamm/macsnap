@@ -32,8 +32,8 @@ struct RecordingEditorInspectorView: View {
         #if MACSNAP_RENDER_METRICS
         let _ = RecordingEditorRenderMetrics.inspectorBody += 1
         #endif
-        // Keyed on the kind of context, not the segment id, so switching between two segments
-        // updates in place instead of replaying the slide.
+        // Keyed on recording vs. selection, not the segment id or selection kind, so switching
+        // between two segments, or between a segment and trim, updates in place instead of sliding.
         ZStack {
             VStack(spacing: 0) {
                 if let title = context.title {
@@ -43,11 +43,11 @@ struct RecordingEditorInspectorView: View {
                 inspectorForm
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(context)
+            .id(context == .recording)
             .transition(transition(for: context))
         }
         .clipped()
-        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.2), value: context)
+        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.2), value: context == .recording)
         .frame(width: Self.width)
         .background(.background.secondary, ignoresSafeAreaEdges: [])
         .onAppear(perform: syncDraftsFromModel)
@@ -86,16 +86,19 @@ struct RecordingEditorInspectorView: View {
             .help("Back to recording settings (Esc)")
             .accessibilityLabel("Back to recording settings")
 
-            Spacer(minLength: 4)
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 4)
+            Spacer()
 
             Button("Done", action: backToRecording)
                 .help("Done editing \(title.lowercased()), back to recording settings (Esc)")
                 .accessibilityLabel("Done editing \(title.lowercased())")
+        }
+        // Overlay, not between spacers, so the title stays centred although the back button is
+        // wider than Done.
+        .overlay {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
         }
         .buttonStyle(.borderless)
         .controlSize(.small)
