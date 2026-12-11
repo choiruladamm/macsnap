@@ -9,9 +9,10 @@ import Vision
 /// - On tiled images, a value wider than `tileOverlap.width` (768 px) that straddles a vertical
 ///   tile seam can be missed.
 /// - Text under about 18 px on 5K-class captures (8 pt @2x) can still be missed.
-/// - Cancellation stops new tiles from starting and the call throws promptly, but Vision's
-///   Swift API has no way to abort a request already running: up to `maxConcurrentTiles`
-///   in-flight tile requests may finish their work in the background.
+/// - Vision's Swift API can't abort a running request. On cancellation no new tile starts; the
+///   call throws `CancellationError` once its in-flight tiles (at most `maxConcurrentTiles`,
+///   about 0.1–0.3 s each) finish, and their results are dropped. A process-wide gate keeps
+///   in-flight Vision tiles at `maxConcurrentTiles` across all scans, cancelled ones included.
 nonisolated enum SensitiveRegionDetector {
     /// Above this many pixels, OCR runs per tile. Vision silently drops small text on one-pass
     /// frames from about 3K up (3456×2234 at 16–20 px reads 0–1 of 3 values, with stray hits from
@@ -22,12 +23,13 @@ nonisolated enum SensitiveRegionDetector {
     /// Neighbouring tiles share this much, so a value cut by one seam is whole in the next:
     /// wide horizontally (whole tokens), more than one tall text line vertically.
     static let tileOverlap = CGSize(width: 768, height: 128)
-    /// Tiles in flight at once. More adds peak memory without speed (Vision saturates).
+    /// Vision tile requests in flight at once, per scan and process-wide. More adds peak memory
+    /// without speed (Vision saturates).
     static let maxConcurrentTiles = 4
 
     /// Returns one region per matched substring (character-range box, not the whole line),
     /// padded to cover the ink and clamped to the image, in reading order. Throws
-    /// `CancellationError` when the calling task is cancelled, including mid-request.
+    /// `CancellationError` when the calling task is cancelled (see the limits above).
     @concurrent
     static func regions(in image: CGImage) async throws -> [SensitiveRegion] {
         let imageBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
@@ -131,14 +133,26 @@ nonisolated enum SensitiveRegionDetector {
         request.recognitionLevel = .accurate
         // Correction rewrites tokens toward dictionary words, which breaks keys and IBANs.
         request.usesLanguageCorrection = false
-        let observations: [RecognizedTextObservation]
-        do {
-            observations = try await request.perform(on: image)
-        } catch {
-            // Vision reports a cancelled task as `VisionError.requestCancelled`.
-            if Task.isCancelled { throw CancellationError() }
-            throw error
+        // Vision keeps working after a cancelled `perform` returns, so the request runs in its
+        // own task (not cancelled with ours) that holds a process-wide permit until Vision is done.
+        // Cancelled scans therefore count against new ones, and at most `maxConcurrentTiles`
+        // requests ever run at once.
+        await tileGate.acquire()
+        if Task.isCancelled {
+            await tileGate.release()
+            throw CancellationError()
         }
+        let work = Task { [request] () -> Result<[RecognizedTextObservation], any Error> in
+            let result: Result<[RecognizedTextObservation], any Error>
+            do {
+                result = .success(try await request.perform(on: image))
+            } catch {
+                result = .failure(error)
+            }
+            await tileGate.release()
+            return result
+        }
+        let observations = try await work.value.get()
         try Task.checkCancellation()
 
         let size = CGSize(width: image.width, height: image.height)
@@ -152,6 +166,32 @@ nonisolated enum SensitiveRegionDetector {
             }
         }
         return regions
+    }
+
+    private static let tileGate = TileGate(permits: maxConcurrentTiles)
+
+    /// Async counting semaphore shared by every scan in the process.
+    private actor TileGate {
+        private var available: Int
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(permits: Int) { available = permits }
+
+        func acquire() async {
+            if available > 0 {
+                available -= 1
+                return
+            }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        func release() {
+            if waiters.isEmpty {
+                available += 1
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
     }
 
     /// `.accurate` boxes sit about a pixel inside the ink; grow by a share of the text height.
