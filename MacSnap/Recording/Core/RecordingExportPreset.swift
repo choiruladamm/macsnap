@@ -35,11 +35,12 @@ nonisolated enum RecordingExportPreset: String, CaseIterable, Codable, Identifia
     /// - Parameters:
     ///   - base: The user's current render settings; presets keep its zoom, cursor, frame style and
     ///     shortcut options and override only the encoding/framing that defines the preset.
-    ///   - socialAspect: Framing used by `.social`.
+    ///   - socialAspect: Framing used by `.social`; `nil` picks `RecordingExportAspect.socialDefault(for:)`
+    ///     (16:9 for landscape sources, 1:1 for portrait).
     func resolve(
         source: RecordingExportSourceInfo,
         base: RecordingExportConfig = .default,
-        socialAspect: RecordingExportAspect = .wide16x9
+        socialAspect: RecordingExportAspect? = nil
     ) -> RecordingExportPresetPlan {
         switch self {
         case .social:
@@ -47,7 +48,7 @@ nonisolated enum RecordingExportPreset: String, CaseIterable, Codable, Identifia
             config.codec = .h264
             config.resolution = .p1080
             config.frameRate = nil
-            config.aspect = socialAspect
+            config.aspect = socialAspect ?? .socialDefault(for: source.size)
             return .mp4(
                 renderConfig: config,
                 source: source,
@@ -63,6 +64,8 @@ nonisolated enum RecordingExportPreset: String, CaseIterable, Codable, Identifia
             config.aspect = nil
             return .mp4(renderConfig: config, source: source)
         case .original:
+            // Original means "as recorded": always source resolution and fps, even when the user's
+            // current settings say 1080p. The user's codec and look settings are kept.
             var config = base
             config.resolution = .source
             config.frameRate = nil

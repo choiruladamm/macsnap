@@ -2,6 +2,10 @@ import CoreGraphics
 import Foundation
 
 /// Concrete export settings and size estimate an export preset resolves to for one clip.
+///
+/// UI note: check both `fitsSizeTarget` and `exceedsGIFDurationCap`. They are independent and can
+/// fail together (e.g. a 300 s 3440×1440 clip as README GIF): the size target is a soft warning,
+/// the GIF duration cap makes `RecordingGIFExporter` throw.
 nonisolated struct RecordingExportPresetPlan: Equatable, Sendable {
     var format: RecordingExportFormat
     /// Render settings: the MP4 exporter's `config`, or the GIF exporter's `renderConfig`.

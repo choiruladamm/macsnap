@@ -3,16 +3,22 @@ import Foundation
 
 /// Pure geometry for aspect reframing: picks the crop of a target aspect inside the source (or inside
 /// the current zoom camera) that keeps the focus in frame and never leaves the source bounds.
+/// `RecordingReframeTimeline` feeds it the eased and the exact zoom-plan focus per frame.
 nonisolated enum RecordingReframeGeometry {
     /// Largest crop of `aspect` (in pixels) inside `container`, centred on `focus` and clamped so it
     /// stays inside `container` and the unit square. `nil` focus centres the crop in `container`.
+    ///
+    /// When `anchor` is given, the crop is then shifted (as little as possible) so it contains
+    /// `anchor` clamped into `container`. The crop always spans the full container in one
+    /// dimension, so any anchor inside the container ends up inside the crop.
     ///
     /// All rects are normalized top-left source coordinates, like `CameraRect`.
     static func cropRect(
         sourceSize: CGSize,
         aspect: RecordingExportAspect,
         focus: ZoomFocusPoint?,
-        within container: CameraRect = .fullFrame
+        within container: CameraRect = .fullFrame,
+        keeping anchor: ZoomFocusPoint? = nil
     ) -> CameraRect {
         let srcW = finitePositive(Double(sourceSize.width))
         let srcH = finitePositive(Double(sourceSize.height))
@@ -35,39 +41,16 @@ nonisolated enum RecordingReframeGeometry {
 
         let fx = finiteOr(focus?.x ?? .nan, cx + cw * 0.5)
         let fy = finiteOr(focus?.y ?? .nan, cy + ch * 0.5)
-        let x = clamp(fx - w * 0.5, cx, cx + cw - w)
-        let y = clamp(fy - h * 0.5, cy, cy + ch - h)
-        return CameraRect(x: x, y: y, width: w, height: h)
-    }
+        var x = clamp(fx - w * 0.5, cx, cx + cw - w)
+        var y = clamp(fy - h * 0.5, cy, cy + ch - h)
 
-    /// Reframes the zoom camera viewport at one frame to `aspect`.
-    ///
-    /// Full-frame camera (no zoom) gives a centre crop. A zoomed camera centres the crop on the zoom
-    /// focus; when the camera is pinned against a source edge (focus near that edge) the crop slides
-    /// toward the same edge, so the focus stays in frame. Depends only on the smoothed camera rect, so
-    /// the crop moves as smoothly as the camera does.
-    static func reframedCamera(
-        _ camera: CameraRect,
-        sourceSize: CGSize,
-        aspect: RecordingExportAspect
-    ) -> CameraRect {
-        cropRect(sourceSize: sourceSize, aspect: aspect, focus: estimatedFocus(in: camera), within: camera)
-    }
-
-    /// Point at the same relative position inside `camera` as `camera` sits inside the frame.
-    ///
-    /// ponytail: estimates focus from the camera rect alone; the focus is guaranteed inside the crop
-    /// while the crop spans at least half the camera (1:1 on sources up to 2:1, 16:9 on sources wider
-    /// than 8:9). Pass the planner's focus through the render plan if ultrawide 1:1 needs it.
-    static func estimatedFocus(in camera: CameraRect) -> ZoomFocusPoint {
-        func axis(_ origin: Double, _ span: Double) -> Double {
-            let safeSpan = clamp(finiteOr(span, 1.0), 1e-4, 1.0)
-            let safeOrigin = clamp(finiteOr(origin, 0.0), 0.0, 1.0 - safeSpan)
-            let slack = 1.0 - safeSpan
-            let u = slack > 1e-6 ? safeOrigin / slack : 0.5
-            return safeOrigin + u * safeSpan
+        if let anchor {
+            let ax = clamp(finiteOr(anchor.x, cx + cw * 0.5), cx, cx + cw)
+            let ay = clamp(finiteOr(anchor.y, cy + ch * 0.5), cy, cy + ch)
+            x = clamp(x, max(cx, ax - w), min(cx + cw - w, ax))
+            y = clamp(y, max(cy, ay - h), min(cy + ch - h, ay))
         }
-        return ZoomFocusPoint(x: axis(camera.x, camera.width), y: axis(camera.y, camera.height))
+        return CameraRect(x: x, y: y, width: w, height: h)
     }
 
     /// Even-rounded pixel size of the largest `aspect` crop of the full source frame.

@@ -73,9 +73,12 @@ nonisolated final class RecordingFrameRenderer: Sendable {
         let zoomCameraRect = plan.autoZoomEnabled
             ? plan.cameraTimeline.cameraRect(at: time)
             : .fullFrame
-        let cameraRect = plan.aspect.map {
-            RecordingReframeGeometry.reframedCamera(zoomCameraRect, sourceSize: srcSize, aspect: $0)
-        } ?? zoomCameraRect
+        let cameraRect: CameraRect
+        if let aspect = plan.aspect, let reframe = plan.reframeTimeline {
+            cameraRect = reframe.cropRect(camera: zoomCameraRect, at: time, sourceSize: srcSize, aspect: aspect)
+        } else {
+            cameraRect = zoomCameraRect
+        }
 
         let contentRect = resolvedContentRect(
             outputSize: plan.outputSize,
