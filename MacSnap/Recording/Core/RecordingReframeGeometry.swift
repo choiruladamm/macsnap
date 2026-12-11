@@ -3,7 +3,7 @@ import Foundation
 
 /// Pure geometry for aspect reframing: picks the crop of a target aspect inside the source (or inside
 /// the current zoom camera) that keeps the focus in frame and never leaves the source bounds.
-/// `RecordingReframeTimeline` feeds it the eased and the exact zoom-plan focus per frame.
+/// `RecordingReframeTimeline` bakes the per-frame crop centre that export feeds into `cropRect`.
 nonisolated enum RecordingReframeGeometry {
     /// Largest crop of `aspect` (in pixels) inside `container`, centred on `focus` and clamped so it
     /// stays inside `container` and the unit square. `nil` focus centres the crop in `container`.

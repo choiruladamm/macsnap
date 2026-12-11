@@ -18,7 +18,7 @@ nonisolated struct RecordingRenderPlan: Sendable {
     let showKeyboardShortcuts: Bool
     /// Output aspect reframing applied on top of the zoom camera; `nil` keeps the source framing.
     let aspect: RecordingExportAspect?
-    /// Eased + exact zoom-plan focus for reframing; built only when `aspect` is set.
+    /// Baked reframe crop path following the zoom-plan focus; built only when `aspect` is set.
     let reframeTimeline: RecordingReframeTimeline?
 
     /// Resolves the output frame rate for a render plan.
@@ -116,11 +116,13 @@ nonisolated struct RecordingRenderPlan: Sendable {
             shortcutTimeline: shortcutTimeline,
             showKeyboardShortcuts: config.showKeyboardShortcuts && !shortcutTimeline.isEmpty,
             aspect: config.aspect,
-            reframeTimeline: config.aspect.map { _ in
+            reframeTimeline: config.aspect.map {
                 RecordingReframeTimeline(
                     duration: safeDuration,
                     segments: activeSegments,
-                    cameraTimeline: config.autoZoomEnabled ? cameraTimeline : nil
+                    cameraTimeline: config.autoZoomEnabled ? cameraTimeline : nil,
+                    sourceSize: sourceSize,
+                    aspect: $0
                 )
             }
         )

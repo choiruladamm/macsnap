@@ -80,21 +80,24 @@ nonisolated enum RecordingExportPreset: String, CaseIterable, Codable, Identifia
         source: RecordingExportSourceInfo,
         base: RecordingExportConfig
     ) -> RecordingExportPresetPlan {
-        var smallest: RecordingExportPresetPlan?
+        // GIF frames keep source framing at the GIF fps; MP4-only overrides would pillarbox.
+        var render = base
+        render.aspect = nil
+        render.frameRate = nil
+        func plan(width: Int, fps: Int) -> RecordingExportPresetPlan {
+            .gif(
+                renderConfig: render,
+                gifConfig: RecordingGIFExportConfig(maxWidth: width, frameRate: fps, loopCount: 0),
+                source: source,
+                sizeTargetBytes: readmeGIFSizeTargetBytes
+            )
+        }
         for fps in readmeGIFFrameRateSteps {
             for width in readmeGIFWidthSteps {
-                let gifConfig = RecordingGIFExportConfig(maxWidth: width, frameRate: fps, loopCount: 0)
-                let plan = RecordingExportPresetPlan.gif(
-                    renderConfig: base,
-                    gifConfig: gifConfig,
-                    source: source,
-                    sizeTargetBytes: readmeGIFSizeTargetBytes
-                )
-                if plan.fitsSizeTarget { return plan }
-                smallest = plan
+                let candidate = plan(width: width, fps: fps)
+                if candidate.fitsSizeTarget { return candidate }
             }
         }
-        // Loops above always run at least once.
-        return smallest!
+        return plan(width: readmeGIFWidthSteps.last ?? RecordingGIFExportConfig.minWidth, fps: readmeGIFFrameRateSteps.last ?? 10)
     }
 }

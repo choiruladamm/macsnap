@@ -11,6 +11,6 @@ nonisolated struct RecordingExportSourceInfo: Equatable, Sendable {
     var hasAudioTrack: Bool
 
     var roundedFrameRate: Int {
-        frameRate.isFinite ? min(max(Int(frameRate.rounded()), 1), 120) : 60
+        frameRate.isFinite ? RecordingExportConfig.clampedFrameRate(Int(frameRate.rounded())) : 60
     }
 }

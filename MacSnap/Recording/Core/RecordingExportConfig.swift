@@ -61,9 +61,17 @@ nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
         self.aspect = try container.decodeIfPresent(RecordingExportAspect.self, forKey: .aspect)
     }
 
-    /// Output frame rate override clamped to a sane encoder range, or `nil` for the source rate.
+    /// Frame rates export accepts; the render plan ignores overrides at or below 1 fps.
+    static let supportedFrameRates = 2...120
+
+    /// Clamps `fps` into `supportedFrameRates`.
+    static func clampedFrameRate(_ fps: Int) -> Int {
+        min(max(fps, supportedFrameRates.lowerBound), supportedFrameRates.upperBound)
+    }
+
+    /// Output frame rate override clamped to `supportedFrameRates`, or `nil` for the source rate.
     var resolvedFrameRateOverride: Double? {
-        frameRate.map { Double(min(max($0, 1), 120)) }
+        frameRate.map { Double(Self.clampedFrameRate($0)) }
     }
 
     func resolvedOutputSize(for sourceSize: CGSize) -> CGSize {
