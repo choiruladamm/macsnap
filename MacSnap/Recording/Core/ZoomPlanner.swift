@@ -203,7 +203,7 @@ nonisolated enum ZoomPlanner {
     /// so the camera zooms out no sooner than this after the last key-down, in both modes.
     static let typingIdleZoomOutSeconds = 3.2
     private static let followMinUnzoomedSegmentGapSeconds = 3.4
-    private static let followOutroZoomOutMarginSeconds = 0.65
+    private static let followOutroZoomOutMarginSeconds = ZoomCameraTimeline.maxZoomOutTransitionDuration + 0.1
     private static let followGridStepSeconds = 0.05
     private static let followFastTransitSpeed = 0.30
     private static let followFastTransitMaxDuration = 1.30
@@ -1173,7 +1173,17 @@ nonisolated enum ZoomPlanner {
                 let prevFocus = prev.focus(at: prev.endTime)
                 let nextFocus = shots[0].center
                 let sameArea = isWithinViewport(nextFocus, of: prevFocus, zoom: config.zoomLevel)
-                let requiredGap = sameArea ? sameAreaAntiPumpGap(for: config) : max(0.0, config.antiPumpMinGapSeconds)
+                // The gap must also hold the previous segment's zoom-out (slower than a zoom-in) plus shot stillness.
+                let zoomOutDuration = ZoomCameraTimeline.transitionDuration(
+                    fromCenter: prevFocus,
+                    fromZoom: prev.targetZoomLevel(at: prev.endTime),
+                    toCenter: .center,
+                    toZoom: 1.0
+                )
+                let requiredGap = max(
+                    sameArea ? sameAreaAntiPumpGap(for: config) : max(0.0, config.antiPumpMinGapSeconds),
+                    zoomOutDuration + minShotStillnessSeconds
+                )
                 let currentGap = adjustedStart - prev.endTime
                 if currentGap > 0.02 && currentGap < requiredGap - 1e-6 {
                     let desiredPrevEnd = adjustedStart - requiredGap - 1e-4

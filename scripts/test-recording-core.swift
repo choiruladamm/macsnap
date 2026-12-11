@@ -4716,6 +4716,190 @@ private func testEditorTrimAndSegmentOperations() {
     check(gif2.lastPathComponent == "Demo 2.gif", "Second GIF export avoids collision -> Demo 2.gif")
 }
 
+/// #128: smootherstep transitions, slower zoom-out, span-space zoom, one auto render path,
+/// no truncated transitions, and old configs with removed planner keys still decode.
+private func testZoomCameraFeelIssue128() throws {
+    print("Running testZoomCameraFeelIssue128...")
+    let size = CGSize(width: 1920, height: 1080)
+    let duration = 20.0
+    let autoSegments = [
+        ZoomSegment(startTime: 1.0, endTime: 4.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.3, y: 0.4), source: .click),
+        ZoomSegment(
+            startTime: 13.0, endTime: 17.0, zoomLevel: 2.2, focus: ZoomFocusPoint(x: 0.7, y: 0.6),
+            focusKeyframes: [ZoomFocusKeyframe(time: 15.0, focus: ZoomFocusPoint(x: 0.4, y: 0.3))],
+            source: .click
+        ),
+    ]
+    let manual = ZoomSegment(startTime: 7.0, endTime: 10.0, zoomLevel: 2.5, focus: ZoomFocusPoint(x: 0.5, y: 0.5), source: .manual)
+    let autoOnly = ZoomCameraTimeline(duration: duration, videoSize: size, segments: autoSegments, cursorSamples: [])
+    let mixed = ZoomCameraTimeline(duration: duration, videoSize: size, segments: autoSegments + [manual], cursorSamples: [])
+
+    // (a) One manual segment leaves auto motion outside its range ±0.5 s bit-identical.
+    var mismatches = 0
+    var manualDiffers = false
+    var t = 0.0
+    while t <= duration {
+        let a = autoOnly.cameraRect(at: t), m = mixed.cameraRect(at: t)
+        if t < manual.startTime - 0.5 || t > manual.endTime + 0.5 {
+            if a != m { mismatches += 1 }
+        } else if a != m {
+            manualDiffers = true
+        }
+        t += 1.0 / 60.0
+    }
+    check(mismatches == 0, "#128: manual segment leaves auto rects outside its range ±0.5 s unchanged (\(mismatches) differ)")
+    check(manualDiffers, "#128: manual segment still drives the camera inside its range")
+    checkApprox(mixed.cameraRect(at: 8.5).zoomLevel, 2.5, tolerance: 0.02, "#128: manual segment settles on its zoom")
+
+    // (b) No auto transition is shorter than minTransitionDuration, even with cuts 0.1 s apart.
+    let crowded = [
+        ZoomSegment(
+            startTime: 1.0, endTime: 3.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.3, y: 0.3),
+            focusKeyframes: [
+                ZoomFocusKeyframe(time: 1.1, focus: ZoomFocusPoint(x: 0.6, y: 0.6)),
+                ZoomFocusKeyframe(time: 1.2, focus: ZoomFocusPoint(x: 0.4, y: 0.7)),
+                ZoomFocusKeyframe(time: 2.0, focus: ZoomFocusPoint(x: 0.7, y: 0.3)),
+            ],
+            source: .click
+        ),
+        ZoomSegment(startTime: 3.1, endTime: 3.4, zoomLevel: 1.8, focus: ZoomFocusPoint(x: 0.2, y: 0.8), source: .click),
+    ]
+    let transitions = ZoomCameraTimeline.scheduledAutoTransitions(segments: crowded)
+    check(!transitions.isEmpty, "#128: crowded cuts still schedule transitions")
+    check(transitions.allSatisfy { $0.duration >= ZoomCameraTimeline.minTransitionDuration - 1e-9 },
+          "#128: no auto transition shorter than minTransitionDuration (\(transitions.map(\.duration)))")
+    check(zip(transitions, transitions.dropFirst()).allSatisfy { $0.start + $0.duration <= $1.start + 1e-9 },
+          "#128: auto transitions never overlap")
+    check(transitions.count < 6, "#128: earlier close cuts are skipped (\(transitions.count) transitions)")
+    let crowdedCam = ZoomCameraTimeline(duration: 6.0, videoSize: size, segments: crowded, cursorSamples: [])
+    checkApprox(crowdedCam.cameraRect(at: 5.9).width, 1.0, tolerance: 1e-9, "#128: crowded timeline ends on full frame")
+
+    // (c) Zoom-out to full frame is slower than the matching zoom-in, within the clear cap.
+    let spot = ZoomFocusPoint(x: 0.3, y: 0.4)
+    let zoomIn = ZoomCameraTimeline.transitionDuration(fromCenter: .center, fromZoom: 1.0, toCenter: spot, toZoom: 2.0)
+    let zoomOut = ZoomCameraTimeline.transitionDuration(fromCenter: spot, fromZoom: 2.0, toCenter: .center, toZoom: 1.0)
+    checkApprox(zoomOut, zoomIn * ZoomCameraTimeline.zoomOutDurationFactor, tolerance: 1e-9, "#128: zoom-out is 1.25x the zoom-in")
+    check(zoomOut > zoomIn, "#128: zoom-out takes longer than zoom-in")
+    let bigOut = ZoomCameraTimeline.transitionDuration(fromCenter: ZoomFocusPoint(x: 0.9, y: 0.9), fromZoom: 3.0, toCenter: .center, toZoom: 1.0)
+    check(bigOut <= ZoomCameraTimeline.maxZoomOutTransitionDuration + 1e-9, "#128: zoom-out stays under its cap (\(bigOut))")
+    // Baked: the camera is still moving later after segment end than after segment start.
+    let single = ZoomCameraTimeline(
+        duration: 8.0, videoSize: size,
+        segments: [ZoomSegment(startTime: 1.0, endTime: 4.0, zoomLevel: 2.0, focus: spot, source: .click)],
+        cursorSamples: []
+    )
+    check(single.cameraRect(at: 1.0 + zoomIn + 0.02).width < 0.5 + 1e-9, "#128: baked zoom-in done after its duration")
+    check(single.cameraRect(at: 4.0 + zoomIn + 0.02).width < 1.0 - 1e-4, "#128: baked zoom-out still moving when a zoom-in would be done")
+    checkApprox(single.cameraRect(at: 4.0 + zoomOut + 0.02).width, 1.0, tolerance: 1e-9, "#128: baked zoom-out done after its duration")
+
+    // Smootherstep + span space: rect matches shotCutRect, midpoint span is the span average,
+    // and corners travel in straight lines.
+    let cut = 1.0
+    for probe in stride(from: 1.0, through: 1.0 + zoomIn, by: 0.05) {
+        let baked = single.cameraRect(at: probe)
+        let predicted = ZoomCameraTimeline.shotCutRect(at: probe, cutTime: cut, fromCenter: .center, fromZoom: 1.0, toCenter: spot, toZoom: 2.0)
+        check(abs(baked.x - predicted.x) < 1e-3 && abs(baked.width - predicted.width) < 1e-3,
+              "#128: shotCutRect matches the baked curve at t=\(probe)")
+    }
+    let mid = ZoomCameraTimeline.shotCutRect(at: cut + zoomIn / 2, cutTime: cut, fromCenter: .center, fromZoom: 1.0, toCenter: spot, toZoom: 2.0)
+    checkApprox(mid.width, 0.75, tolerance: 1e-9, "#128: zoom interpolates in span space (midpoint span = average span)")
+    let early = ZoomCameraTimeline.shotCutRect(at: cut + zoomIn * 0.1, cutTime: cut, fromCenter: .center, fromZoom: 1.0, toCenter: spot, toZoom: 2.0)
+    checkApprox((1.0 - early.width) / (1.0 - 0.5) * 1000, 1000 * (0.1 * 0.1 * 0.1 * (0.1 * (0.1 * 6 - 15) + 10)), tolerance: 1e-6, "#128: quintic smootherstep progress")
+    let endRect = CameraRect.clamped(centerX: spot.x, centerY: spot.y, zoom: 2.0)
+    let progress = (1.0 - mid.width) / 0.5
+    checkApprox(mid.x, endRect.x * progress, tolerance: 1e-9, "#128: left edge moves in a straight line")
+    checkApprox(mid.y + mid.height, 1.0 + (endRect.y + endRect.height - 1.0) * progress, tolerance: 1e-9, "#128: bottom edge moves in a straight line")
+
+    // Review fix 1: manual -> adjacent auto hands off straight to the auto shot, no pump out to wide.
+    func zoomRange(_ cam: ZoomCameraTimeline, _ from: Double, _ to: Double) -> (min: Double, max: Double, maxStep: Double) {
+        var lo = Double.infinity, hi = 0.0, maxStep = 0.0
+        var prev = cam.cameraRect(at: from)
+        var tt = from
+        while tt <= to + 1e-9 {
+            let r = cam.cameraRect(at: tt)
+            lo = min(lo, r.zoomLevel); hi = max(hi, r.zoomLevel)
+            maxStep = max(maxStep, abs(r.x - prev.x), abs(r.y - prev.y), abs(r.width - prev.width))
+            prev = r
+            tt += 1.0 / 60.0
+        }
+        return (lo, hi, maxStep)
+    }
+    let handoffFocus = ZoomFocusPoint(x: 0.4, y: 0.45)
+    let handoff = ZoomCameraTimeline(duration: 10.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 4.0, zoomLevel: 2.5, focus: handoffFocus, source: .manual),
+        ZoomSegment(startTime: 4.0, endTime: 8.0, zoomLevel: 2.0, focus: handoffFocus, source: .click),
+    ], cursorSamples: [])
+    let handoffRange = zoomRange(handoff, 3.5, 6.0)
+    check(handoffRange.min >= 2.0 - 1e-3, "#128: manual 2.5x -> adjacent auto 2.0x never dips below 2.0x (min \(handoffRange.min))")
+    checkApprox(handoff.cameraRect(at: 6.0).zoomLevel, 2.0, tolerance: 1e-6, "#128: handoff settles on the auto shot")
+    let sameShot = ZoomCameraTimeline(duration: 10.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 4.0, zoomLevel: 2.0, focus: handoffFocus, source: .manual),
+        ZoomSegment(startTime: 4.0, endTime: 8.0, zoomLevel: 2.0, focus: handoffFocus, source: .click),
+    ], cursorSamples: [])
+    let sameRange = zoomRange(sameShot, 3.5, 6.0)
+    check(sameRange.min >= 2.0 - 1e-3 && sameRange.maxStep < 1e-3, "#128: same pose across manual -> auto handoff does not move (min \(sameRange.min), step \(sameRange.maxStep))")
+
+    // Review fix 2: a manual segment starting mid-release does not jump.
+    let backToBack = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 3.0, zoomLevel: 3.0, focus: ZoomFocusPoint(x: 0.3, y: 0.3), source: .manual),
+        ZoomSegment(startTime: 3.3, endTime: 5.0, zoomLevel: 3.0, focus: ZoomFocusPoint(x: 0.7, y: 0.7), source: .manual),
+    ], cursorSamples: [])
+    let reentry = zoomRange(backToBack, 3.0, 3.8)
+    check(reentry.maxStep < 0.05, "#128: manual segment starting mid-release moves smoothly (max step \(reentry.maxStep))")
+
+    // Review fix 4: auto segments 0.2 s apart pan straight across instead of starting a zoom-out.
+    let nearSegments = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 3.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.3, y: 0.3), source: .click),
+        ZoomSegment(startTime: 3.2, endTime: 6.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.7, y: 0.6), source: .click),
+    ], cursorSamples: [])
+    let nearRange = zoomRange(nearSegments, 2.5, 4.5)
+    check(nearRange.min >= 2.0 - 1e-6, "#128: segments 0.2 s apart keep 2.0x across the gap (min \(nearRange.min))")
+    // Keyframes 0.2 s apart: the later shot starts on time and settles before a click 0.88 s later.
+    let lateKeyframe = ZoomFocusPoint(x: 0.7, y: 0.3)
+    let trimmed = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: [
+        ZoomSegment(
+            startTime: 3.0, endTime: 6.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.3, y: 0.6),
+            focusKeyframes: [
+                ZoomFocusKeyframe(time: 3.8, focus: ZoomFocusPoint(x: 0.5, y: 0.5)),
+                ZoomFocusKeyframe(time: 4.0, focus: lateKeyframe),
+            ],
+            source: .click
+        ),
+    ], cursorSamples: [])
+    let atClick = trimmed.cameraRect(at: 4.88)
+    check(atClick == trimmed.cameraRect(at: 4.80) && abs(atClick.center.x - 0.7) < 1e-6,
+          "#128: later keyframe shot is settled before the click at 4.88 s (center \(atClick.center))")
+
+    // Review fix 3: Follow recordings end on full frame.
+    let datasetDir = recordingFixturesDirectory().deletingLastPathComponent().appending(path: "zoom-dataset", directoryHint: .isDirectory)
+    let datasetFiles = (try? FileManager.default.contentsOfDirectory(at: datasetDir, includingPropertiesForKeys: nil)) ?? []
+    var endsZoomed: [String] = []
+    var datasetCount = 0
+    for file in datasetFiles where file.lastPathComponent.hasSuffix(".events.json") {
+        let log = try RecordingEventLog.decodeJSON(Data(contentsOf: file))
+        datasetCount += 1
+        let segments = ZoomPlanner.plan(log: log, config: .forSensitivity(.medium, zoomLevel: 2.5, style: .follow))
+        let cam = ZoomCameraTimeline(
+            duration: log.video.duration,
+            videoSize: CGSize(width: log.video.width, height: log.video.height),
+            segments: segments, cursorSamples: log.cursorSamples
+        )
+        if cam.cameraRect(at: log.video.duration).width < 1.0 - 1e-9 { endsZoomed.append(file.lastPathComponent) }
+    }
+    check(datasetCount == 10 && endsZoomed.isEmpty, "#128: Follow 2.5x ends on full frame on all \(datasetCount) dataset recordings (zoomed: \(endsZoomed))")
+
+    // (d) Old planner config JSON with the removed keys still decodes (and re-encodes without them).
+    let current = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: .clicks)
+    var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(current)) as! [String: Any]
+    check(legacy["bigJumpDistance"] == nil && legacy["adaptiveZoomMargin"] == nil, "#128: removed planner keys are no longer encoded")
+    legacy["adaptiveZoomMargin"] = 0.14
+    legacy["adaptiveZoomWindowSeconds"] = 2.0
+    legacy["bigJumpDistance"] = 0.4
+    legacy["bigJumpZoomFactor"] = 0.82
+    let legacyDecoded = try JSONDecoder().decode(ZoomPlannerConfig.self, from: JSONSerialization.data(withJSONObject: legacy))
+    check(legacyDecoded == current, "#128: planner config JSON with removed keys decodes")
+}
+
 private func testEditProjectFileAndVersionMigration() throws {
     print("Running testEditProjectFileAndVersionMigration...")
 
@@ -15606,7 +15790,11 @@ private func testExportPresetResolverIssue97() throws {
     check(reloaded == .default && reloaded.frameRate == nil && reloaded.aspect == nil, "#97: pre-#97 config JSON decodes to the default with no overrides")
     let sortedEncoder = JSONEncoder()
     sortedEncoder.outputFormatting = [.sortedKeys]
-    check(String(decoding: try sortedEncoder.encode(reloaded), as: UTF8.self) == preIssue97JSON, "#97: default config re-encodes byte-identical to the pre-#97 payload")
+    // #128 removed four dead planner keys; everything else re-encodes byte-identical.
+    let preIssue97WithoutRemovedKeys = preIssue97JSON
+        .replacingOccurrences(of: #""adaptiveZoomMargin":0.14,"adaptiveZoomWindowSeconds":2,"#, with: "")
+        .replacingOccurrences(of: #""bigJumpDistance":0.4,"bigJumpZoomFactor":0.82,"#, with: "")
+    check(String(decoding: try sortedEncoder.encode(reloaded), as: UTF8.self) == preIssue97WithoutRemovedKeys, "#97: default config re-encodes byte-identical to the pre-#97 payload minus #128's removed keys")
 }
 
 private func unwrap<T>(_ value: T?, _ message: String) throws -> T {
@@ -17775,6 +17963,7 @@ struct RecordingCoreTestRunner {
             try await testSyntheticVideoAndLibraryIntegration()
             testEditorTrimAndSegmentOperations()
             try testEditProjectFileAndVersionMigration()
+            try testZoomCameraFeelIssue128()
             try testEditorModelUndoRedoAndPersistence()
             try testEditorC1SliderUndoSessionsAndDiscreteEdits()
             try await testEditorC2UndoClearingOnSwitchAndC6ExternalUndoObservation()
