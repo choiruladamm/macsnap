@@ -2934,7 +2934,7 @@ private func testFollowCursorAndClicksOnlyIssue41() throws {
     let fixturesDir = recordingFixturesDirectory()
 
     // 1. ZoomStyle & Codable backward compatibility
-    check(AppPreferences.defaultRecordingZoomStyle == .follow, "Default recordingZoomStyle must be .follow")
+    check(AppPreferences.defaultRecordingZoomStyle == .clicks, "Default recordingZoomStyle must be .clicks")
     check(ZoomPlannerConfig.default.style == .follow, "ZoomPlannerConfig.default style must be .follow")
     do {
         let unknownStyle = try JSONDecoder().decode(ZoomStyle.self, from: Data("\"unknown_future_style\"".utf8))
