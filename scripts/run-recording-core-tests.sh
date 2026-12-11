@@ -42,6 +42,10 @@ swiftc \
   "$ROOT_DIR/MacSnap/SaveFolderStore.swift" \
   "$ROOT_DIR/MacSnap/ScreenPermission.swift" \
   "$ROOT_DIR/MacSnap/BarcodeReader.swift" \
+  "$ROOT_DIR/MacSnap/ScrollCapture/Core/ScrollStitcherConfig.swift" \
+  "$ROOT_DIR/MacSnap/ScrollCapture/Core/ScrollStitchAppendResult.swift" \
+  "$ROOT_DIR/MacSnap/ScrollCapture/Core/ScrollRowSignatures.swift" \
+  "$ROOT_DIR/MacSnap/ScrollCapture/Core/ScrollStitcher.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingSourceMode.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCaptureFilterOptions.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCaptureAppDescriptor.swift" \
