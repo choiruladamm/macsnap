@@ -172,12 +172,15 @@ nonisolated enum ZoomPlanner {
     }
 
     private struct FollowSpan {
+        /// Earliest zoom-in cut: one move ahead of `pathStartTime` so the move can land before the action.
         var startTime: Double
+        /// Opening action minus lead-in: the cursor path (and the first shot's framing) starts here, so
+        /// the cursor's approach before the action never pulls the frame (#127).
+        var pathStartTime: Double
         var lastActivityTime: Double
         var endTime: Double
         var primarySource: ZoomSegment.Source
         var initialFocus: ZoomFocusPoint
-        var startsWithDiscrete: Bool
         var clickTimes: [Double]
         var discreteWaypoints: [FocusWaypoint]
     }
@@ -208,6 +211,8 @@ nonisolated enum ZoomPlanner {
     private static let contextMenuHeight = 0.20
     /// Clicks only: cursor outside the zoomed frame this long inside a session makes the camera widen or re-frame.
     private static let cursorLostReframeSeconds = 1.0
+    /// Clicks only: the shortest hold after the last action when the cursor leaves the shot early.
+    private static let cursorLeftMinHoldSeconds = 0.9
 
     // Follow-cursor constants
     private static let followMotionSpeedThreshold = 0.05
@@ -1289,8 +1294,10 @@ nonisolated enum ZoomPlanner {
                     toCenter: .center,
                     toZoom: 1.0
                 )
+                // `adjustedStart` already includes the zoom-in move, so only the zoom-out and ~1 s of full
+                // frame must fit here (`otherAreaAntiPumpGap` budgets both moves for session gaps).
                 let requiredGap = max(
-                    sameArea ? sameAreaAntiPumpGap(for: config) : otherAreaAntiPumpGap(for: config),
+                    sameArea ? sameAreaAntiPumpGap(for: config) : max(0.0, config.antiPumpMinGapSeconds),
                     zoomOutDuration + minShotStillnessSeconds
                 )
                 let currentGap = adjustedStart - prev.endTime
@@ -1450,12 +1457,13 @@ nonisolated enum ZoomPlanner {
         }
         let earliestEnd = max(
             segmentStart + config.minSegmentDurationSeconds,
-            lastActivityTime + minTrimmedTailSeconds,
+            lastActivityTime + cursorLeftMinHoldSeconds,
             settle + minShotStillnessSeconds
         )
         guard earliestEnd < segmentEnd else { return segmentEnd }
         let rect = CameraRect.clamped(centerX: last.center.x, centerY: last.center.y, zoom: last.zoom)
-        let firstIndex = samples.firstIndex { $0.t > lastActivityTime } ?? samples.count
+        // Scan from the hold floor: a brief graze outside before it does not end the shot.
+        let firstIndex = samples.firstIndex { $0.t >= earliestEnd } ?? samples.count
         for sample in samples[firstIndex...] {
             if sample.t >= segmentEnd { break }
             if sample.inside && !isPoint(sample.focus, insideRect: rect, margin: 0.0) {
@@ -1507,6 +1515,12 @@ nonisolated enum ZoomPlanner {
                   sample.t >= activeSettle + minShotStillnessSeconds else { continue }
 
             let next = active + 1 < result.count ? result[active + 1] : nil
+            // The cursor already waits in the next shot: cut to it now instead of holding an empty frame.
+            if let next, sample.t > shot.actionEndTime, next.cutTime > sample.t,
+               isPointInsideShot(sample.focus, center: next.center, zoom: next.zoom, margin: 0.0) {
+                result[active + 1].cutTime = sample.t
+                continue
+            }
             var zoom = shot.zoom - palette.wideZoom >= minIntraSessionZoomDelta - 1e-6 ? palette.wideZoom : shot.zoom
             if let next, abs(next.zoom - zoom) > 1e-6, abs(next.zoom - zoom) < minIntraSessionZoomDelta - 1e-6 {
                 zoom = shot.zoom
@@ -1717,7 +1731,7 @@ nonisolated enum ZoomPlanner {
             merged = compacted
         }
 
-        return tightenDoubleClickShots(merged, waypoints: sorted, palette: palette)
+        return tightenDoubleClickShots(merged, waypoints: sorted, palette: palette, settleLead: max(0.0, config.leadInSeconds))
     }
 
     /// A double-click gets a tighter shot than a single click (#127): a shot holding one is framed one
@@ -1726,7 +1740,8 @@ nonisolated enum ZoomPlanner {
     private static func tightenDoubleClickShots(
         _ shots: [ClickShot],
         waypoints: [FocusWaypoint],
-        palette: ZoomPalette
+        palette: ZoomPalette,
+        settleLead: Double
     ) -> [ClickShot] {
         func makeShot(_ wps: [FocusWaypoint], zoom: Double) -> ClickShot {
             let points = wps.map(\.focus.clampedUnit)
@@ -1767,8 +1782,25 @@ nonisolated enum ZoomPlanner {
                 run.append(wp)
             }
             let after = inShot.filter { $0.time >= doubleClick.time }.dropFirst(run.count)
+            let runShot = makeShot(run, zoom: tighter)
+            // Split only when the tighter shot can settle `settleLead` before the double-click, given the
+            // ~1 s stillness after the previous shot lands (about `settleLead` before its first action);
+            // otherwise the camera would still be moving when the double-click lands.
+            if let prevShot = before.isEmpty ? result.last : makeShot(before, zoom: shot.zoom) {
+                let move = ZoomCameraTimeline.transitionDuration(
+                    fromCenter: prevShot.center,
+                    fromZoom: prevShot.zoom,
+                    toCenter: runShot.center,
+                    toZoom: runShot.zoom
+                )
+                let earliestLanding = prevShot.actionStartTime - settleLead + minShotStillnessSeconds + move
+                if earliestLanding > doubleClick.time - settleLead + 1e-6 {
+                    result.append(shot)
+                    continue
+                }
+            }
             if !before.isEmpty { result.append(makeShot(before, zoom: shot.zoom)) }
-            result.append(makeShot(run, zoom: tighter))
+            result.append(runShot)
             if !after.isEmpty { result.append(makeShot(Array(after), zoom: shot.zoom)) }
         }
         return result
@@ -1954,11 +1986,15 @@ nonisolated enum ZoomPlanner {
         config: ZoomPlannerConfig
     ) -> [FollowSpan] {
         var spans: [FollowSpan] = []
+        /// Latest motion interval that had no span to extend; a discrete action opening a span while
+        /// that motion is still going on picks it up (motion that began just before the click).
+        var pendingMotion: ActivityInterval?
 
         for activity in activities {
             // Room for the zoom-in move to land before the opening action (#127: only discrete
             // actions open spans now, so nothing earlier pulls the start ahead of the click).
-            let initialStart = max(0.0, activity.startTime - config.leadInSeconds - ZoomCameraTimeline.maxTransitionDuration)
+            let pathStart = max(0.0, activity.startTime - config.leadInSeconds)
+            let initialStart = max(0.0, pathStart - ZoomCameraTimeline.maxTransitionDuration)
             let idleHold = activity.source == .typing
                 ? max(followIdleZoomOutSeconds, typingIdleZoomOutSeconds)
                 : followIdleZoomOutSeconds
@@ -1967,7 +2003,10 @@ nonisolated enum ZoomPlanner {
             if !activity.isDiscrete {
                 // Purposeful motion may extend or steer an active span but never opens one (#127):
                 // only a click, drag, scroll burst or typing burst can start a zoom.
-                guard var last = spans.last, activity.startTime <= last.endTime else { continue }
+                guard var last = spans.last, activity.startTime <= last.endTime else {
+                    pendingMotion = activity
+                    continue
+                }
                 last.lastActivityTime = max(last.lastActivityTime, activity.endTime)
                 last.endTime = max(last.endTime, min(duration, activity.endTime + followMotionHoldSeconds))
                 spans[spans.count - 1] = last
@@ -1982,18 +2021,22 @@ nonisolated enum ZoomPlanner {
                 last.clickTimes.append(contentsOf: activity.clickTimes)
                 spans[spans.count - 1] = last
             } else {
-                spans.append(
-                    FollowSpan(
-                        startTime: initialStart,
-                        lastActivityTime: activity.endTime,
-                        endTime: candidateEnd,
-                        primarySource: activity.source,
-                        initialFocus: activity.focus,
-                        startsWithDiscrete: activity.isDiscrete,
-                        clickTimes: activity.clickTimes,
-                        discreteWaypoints: []
-                    )
+                var span = FollowSpan(
+                    startTime: initialStart,
+                    pathStartTime: pathStart,
+                    lastActivityTime: activity.endTime,
+                    endTime: candidateEnd,
+                    primarySource: activity.source,
+                    initialFocus: activity.focus,
+                    clickTimes: activity.clickTimes,
+                    discreteWaypoints: []
                 )
+                if let motion = pendingMotion, motion.endTime >= activity.startTime {
+                    span.lastActivityTime = max(span.lastActivityTime, motion.endTime)
+                    span.endTime = max(span.endTime, min(duration, motion.endTime + followMotionHoldSeconds))
+                }
+                pendingMotion = nil
+                spans.append(span)
             }
         }
 
@@ -2099,7 +2142,7 @@ nonisolated enum ZoomPlanner {
                 }
             } else {
                 let path = buildFollowPath(
-                    start: spanStart,
+                    start: min(max(spanStart, span.pathStartTime), activeEnd),
                     end: activeEnd,
                     insideSamples: insideSamples,
                     discreteWaypoints: span.discreteWaypoints,
@@ -2110,7 +2153,6 @@ nonisolated enum ZoomPlanner {
                     spanStart: spanStart,
                     spanEnd: spanEnd,
                     minStart: minStart,
-                    startsWithDiscrete: span.startsWithDiscrete,
                     palette: palette,
                     settleLead: settleLead
                 )
@@ -2379,7 +2421,6 @@ nonisolated enum ZoomPlanner {
         spanStart: Double,
         spanEnd: Double,
         minStart: Double,
-        startsWithDiscrete: Bool,
         palette: ZoomPalette,
         settleLead: Double
     ) -> [FollowShot] {
@@ -2567,11 +2608,9 @@ nonisolated enum ZoomPlanner {
         var shot0Start = spanStart
         if let firstClick = filtered[0].firstClickTime {
             let neededForClick = max(minStart, max(0.0, firstClick - entryDuration - settleLead))
-            if startsWithDiscrete || (firstClick - spanStart) < 0.85 {
-                // Land just before the click, no earlier: the span opens up to one move ahead of its
-                // first action (#127), and zooming in sooner only frames the cursor's approach poorly.
-                shot0Start = min(neededForClick, spanStart + max(0.0, ZoomCameraTimeline.maxTransitionDuration - entryDuration))
-            }
+            // Land just before the click, no earlier: the span opens up to one move ahead of its
+            // first action (#127), and zooming in sooner only frames the cursor's approach poorly.
+            shot0Start = min(neededForClick, spanStart + max(0.0, ZoomCameraTimeline.maxTransitionDuration - entryDuration))
         }
         filtered[0].cutTime = shot0Start
 

@@ -2119,16 +2119,103 @@ private func testPlannerLogicIssue127() {
     check(rectContains(walkCamera.cameraRect(at: 3.5), x: 1700.0 / 1920.0, y: 900.0 / 1080.0), "#127 Clicks: camera re-framed on the cursor after > 1 s out")
     check(Double(cursorOutTicks) <= 1.6 * 60.0, "#127 Clicks: cursor out of frame only until the re-frame (\(cursorOutTicks) ticks)")
 
-    //    After the last action, the camera zooms out as soon as the cursor leaves the held shot.
-    let leaveAfterClick = makeTestLog(
-        duration: 10.0,
-        cursorSamples: parkedCursorSamples([(0.0, 400, 300), (1.6, 1700, 900)], duration: 10.0),
-        events: [.mouseDown(t: 1.0, x: 400, y: 300, button: .left, clickCount: 1, inside: true)]
+    //    After the last action, the camera zooms out as soon as the cursor leaves the held shot, but
+    //    never sooner than ~0.9 s after that action.
+    for (leaveAt, expectedEnd) in [(1.3, 1.9), (2.0, 2.0)] {
+        let leaveAfterClick = makeTestLog(
+            duration: 10.0,
+            cursorSamples: parkedCursorSamples([(0.0, 400, 300), (leaveAt, 1700, 900)], duration: 10.0),
+            events: [.mouseDown(t: 1.0, x: 400, y: 300, button: .left, clickCount: 1, inside: true)]
+        )
+        if let seg = ZoomPlanner.plan(log: leaveAfterClick, config: clicks).first {
+            checkApprox(seg.endTime, expectedEnd, tolerance: 0.02, "#127 Clicks: cursor leaving at \(leaveAt) s zooms out at \(expectedEnd) s")
+        } else {
+            check(false, "#127 Clicks: click with cursor leaving still zooms")
+        }
+    }
+
+    // 7. Opening click right after a fast flick: the frame is fit on the click, not on where the cursor
+    //    was before the flick (review of #135).
+    let flickSamples: [RecordingEventLog.CursorSample] = stride(from: 0.0, through: 8.0, by: 1.0 / 60.0).map { t in
+        let u = min(max((t - 1.65) / 0.3, 0.0), 1.0)
+        let eased = u * u * (3.0 - 2.0 * u)
+        return .init(t: t, x: 300 + 1200 * eased, y: 900 - 600 * eased, inside: true)
+    }
+    let flickLog = makeTestLog(
+        duration: 8.0,
+        cursorSamples: flickSamples,
+        events: [
+            .mouseDown(t: 2.0, x: 1500, y: 300, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 2.08, x: 1500, y: 300, button: .left, inside: true),
+        ]
     )
-    if let seg = ZoomPlanner.plan(log: leaveAfterClick, config: clicks).first {
-        checkApprox(seg.endTime, 1.6, tolerance: 0.02, "#127 Clicks: zoom out when the cursor leaves after the last action")
-    } else {
-        check(false, "#127 Clicks: click with cursor leaving still zooms")
+    for (name, cfg) in [("follow", follow), ("clicks", clicks)] {
+        let camera = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: ZoomPlanner.plan(log: flickLog, config: cfg), cursorSamples: [])
+        let rect = camera.cameraRect(at: 2.0)
+        check(rect.zoomLevel >= 1.2 && rectContains(rect, x: 1500.0 / 1920.0, y: 300.0 / 1080.0),
+              "#127 \(name): click after a 0.3 s flick is zoomed and in frame (rect \(rect))")
+    }
+
+    // 8. Follow: motion already going on when the opening click lands keeps the span open.
+    let motionSamples: [RecordingEventLog.CursorSample] = stride(from: 0.0, through: 10.0, by: 1.0 / 60.0).map { t in
+        .init(t: t, x: 400 + 600 * min(max((t - 1.8) / 4.2, 0.0), 1.0), y: 500, inside: true)
+    }
+    let clickInMotion = makeTestLog(
+        duration: 10.0,
+        cursorSamples: motionSamples,
+        events: [.mouseDown(t: 2.0, x: 400 + 600 * (0.2 / 4.2), y: 500, button: .left, clickCount: 1, inside: true)]
+    )
+    let inMotionSegs = ZoomPlanner.plan(log: clickInMotion, config: follow)
+    check(inMotionSegs.count == 1 && (inMotionSegs.last?.endTime ?? 0) >= 6.0,
+          "#127 Follow: motion that began before the opening click extends the span (segments \(inMotionSegs.map { ($0.startTime, $0.endTime) }))")
+
+    // 9. Clicks: a cursor that grazes out of the held shot for a moment does not end the zoom early.
+    let grazeLog = makeTestLog(
+        duration: 8.0,
+        cursorSamples: parkedCursorSamples([(0.0, 960, 540), (2.1, 1850, 1000), (2.4, 960, 540)], duration: 8.0),
+        events: [.mouseDown(t: 2.0, x: 960, y: 540, button: .left, clickCount: 1, inside: true)]
+    )
+    let grazeSegs = ZoomPlanner.plan(log: grazeLog, config: clicks)
+    check(grazeSegs.count == 1 && (grazeSegs.first?.endTime ?? 0) >= 2.9,
+          "#127 Clicks: brief graze out of frame keeps the zoom (segments \(grazeSegs.map { ($0.startTime, $0.endTime) }))")
+
+    // 10. Clicks: pointer already waits at the next click, so the camera moves there after ~1 s instead
+    //     of holding an empty frame until the next cut.
+    for gap in [3.1, 3.3, 3.5] {
+        let waitLog = makeTestLog(
+            duration: 10.0,
+            cursorSamples: parkedCursorSamples([(0.0, 400, 300), (1.6, 1700, 900)], duration: 10.0),
+            events: [
+                .mouseDown(t: 1.0, x: 400, y: 300, button: .left, clickCount: 1, inside: true),
+                .mouseDown(t: 1.0 + gap, x: 1700, y: 900, button: .left, clickCount: 1, inside: true),
+            ]
+        )
+        let camera = ZoomCameraTimeline(duration: 10.0, videoSize: size, segments: ZoomPlanner.plan(log: waitLog, config: clicks), cursorSamples: [])
+        var outTicks = 0
+        for t in stride(from: 1.6, through: 10.0, by: 1.0 / 60.0) {
+            let rect = camera.cameraRect(at: t)
+            if rect.width < 0.999 && !rectContains(rect, x: 1700.0 / 1920.0, y: 900.0 / 1080.0) { outTicks += 1 }
+        }
+        check(Double(outTicks) <= 1.6 * 60.0, "#127 Clicks gap \(gap): zoomed frame without the waiting pointer \(outTicks) ticks")
+        let rect = camera.cameraRect(at: 1.0 + gap)
+        check(rect.zoomLevel >= 1.2 && rectContains(rect, x: 1700.0 / 1920.0, y: 900.0 / 1080.0), "#127 Clicks gap \(gap): next click zoomed and in frame")
+    }
+
+    // 11. Double-click shortly after another click: no camera move during the double-click.
+    let dblAfterClick = makeTestLog(
+        duration: 8.0,
+        events: [
+            .mouseDown(t: 1.0, x: 150, y: 150, button: .left, clickCount: 1, inside: true),
+            .mouseDown(t: 2.0, x: 1100, y: 700, button: .left, clickCount: 2, inside: true),
+        ]
+    )
+    for (name, cfg) in [("follow", follow), ("clicks", clicks)] {
+        let camera = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: ZoomPlanner.plan(log: dblAfterClick, config: cfg), cursorSamples: [])
+        let settled = camera.cameraRect(at: 2.0 - 0.18)
+        let atClick = camera.cameraRect(at: 2.0)
+        let still = abs(settled.x - atClick.x) < 0.002 && abs(settled.y - atClick.y) < 0.002 && abs(settled.width - atClick.width) < 0.002
+        check(still && rectContains(atClick, x: 1100.0 / 1920.0, y: 700.0 / 1080.0),
+              "#127 \(name): camera settled and in frame at a double-click 1 s after a click (\(settled) → \(atClick))")
     }
 }
 
@@ -3907,9 +3994,7 @@ private func testShotCameraIssue43() throws {
         Expectation(fixture: "window-mode-clicks-16s", maxMoves: 7, followZoomIns: 1, clicksZoomIns: 1),
         Expectation(fixture: "finder-tutorial-clicks-25s", maxMoves: nil, followZoomIns: 1, clicksZoomIns: 1),
         // No key events (Input Monitoring off): typing looks idle, so two sessions in both modes.
-        // #127: the opening click follows a 0.5 s jump from the far corner, which now happens during the
-        // zoom-in move (Follow no longer zooms on the motion before it) while zoomed time halves.
-        Expectation(fixture: "textedit-typing-27s", maxMoves: nil, followZoomIns: 2, clicksZoomIns: 2, followCursorInViewMin: 93.0),
+        Expectation(fixture: "textedit-typing-27s", maxMoves: nil, followZoomIns: 2, clicksZoomIns: 2),
         // Clicks only: the click and scroll bursts are 8.2 s and 6.4 s apart (>= 3 s), so three sessions.
         Expectation(fixture: "finder-scroll-read-31s", maxMoves: nil, followZoomIns: 1, clicksZoomIns: 3),
         // #127: the 3.3 s click and the 18.8 s click are 15 s apart; Follow no longer holds through the motion between.
