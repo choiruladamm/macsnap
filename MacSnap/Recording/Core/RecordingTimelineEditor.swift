@@ -386,11 +386,12 @@ nonisolated enum RecordingTimelineEditor {
         eventLog: RecordingEventLog?,
         plannerConfig: ZoomPlannerConfig,
         in project: RecordingEditProject,
-        totalDuration: Double
+        totalDuration: Double,
+        outcomes: [ZoomActionOutcome] = []
     ) -> RecordingEditProject {
         let kept = project.segments.filter(\.isKeptOnReplan).sorted { $0.startTime < $1.startTime }
         let planned: [ZoomSegment] = if let eventLog {
-            ZoomPlanner.plan(log: eventLog, config: plannerConfig)
+            ZoomPlanner.plan(log: eventLog, config: plannerConfig, outcomes: outcomes)
         } else {
             []
         }

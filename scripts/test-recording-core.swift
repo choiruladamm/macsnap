@@ -18533,6 +18533,239 @@ private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
     }
 }
 
+// MARK: - Issue #129: outcome-aware zoom
+
+/// Writes an H.264 MP4 whose frames `draw` paints into a top-left-origin CGContext (no audio).
+private func generateDrawnMP4(
+    at url: URL,
+    width: Int,
+    height: Int,
+    fps: Int,
+    duration: Double,
+    draw: (CGContext, Double) -> Void
+) async throws {
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        AVVideoCodecKey: AVVideoCodecType.h264,
+        AVVideoWidthKey: width,
+        AVVideoHeightKey: height,
+        AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: width * height * 3, AVVideoMaxKeyFrameIntervalKey: fps],
+    ])
+    input.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height,
+    ])
+    writer.add(input)
+    guard writer.startWriting() else { throw writer.error ?? NSError(domain: "DrawnVideo", code: 1) }
+    writer.startSession(atSourceTime: .zero)
+    let frameCount = Int((duration * Double(fps)).rounded())
+    for frame in 0..<frameCount {
+        while !input.isReadyForMoreMediaData {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        guard let pool = adaptor.pixelBufferPool else { throw NSError(domain: "DrawnVideo", code: 2) }
+        var bufferOut: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &bufferOut)
+        guard let buffer = bufferOut else { throw NSError(domain: "DrawnVideo", code: 3) }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let ctx = CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer),
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )!
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+        draw(ctx, Double(frame) / Double(fps))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
+    }
+    input.markAsFinished()
+    await writer.finishWriting()
+    if writer.status != .completed { throw writer.error ?? NSError(domain: "DrawnVideo", code: 4) }
+}
+
+private func testOutcomeAwareZoomIssue129() async throws {
+    print("Running testOutcomeAwareZoomIssue129...")
+    let gw = ZoomActionOutcome.gridWidth, gh = ZoomActionOutcome.gridHeight
+    let base = (0..<(gw * gh)).map { Float(($0 * 37) % 100) / 400 + 0.3 }
+    func painted(_ grid: [Float], cols: Range<Int>, rows: Range<Int>, value: Float = 0.95) -> [Float] {
+        var g = grid
+        for r in rows { for c in cols { g[r * gw + c] = value } }
+        return g
+    }
+    let action = ZoomActionOutcome.Action(down: 2.0, up: 2.08, focus: ZoomFocusPoint(x: 0.3, y: 0.4))
+
+    // 1. Synthetic grids, one per classification.
+    let none = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, base), (2.48, painted(base, cols: 60..<62, rows: 0..<2))])
+    check(none.kind == .noChange && none.changedRect == nil, "#129 grid: a caret-sized blip is no change (got \(none.kind))")
+    let popover = painted(base, cols: 19..<30, rows: 14..<24)
+    let local = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, popover), (2.48, popover)])
+    check(local.kind == .local, "#129 grid: popover next to the click is local (got \(local.kind))")
+    if let r = local.changedRect {
+        check(abs(r.x - 19.0 / 64) < 1e-9 && abs(r.y - 14.0 / 36) < 1e-9 && abs(r.width - 11.0 / 64) < 1e-9 && abs(r.height - 10.0 / 36) < 1e-9,
+              "#129 grid: local changed rect is the painted box (got \(r))")
+    }
+    check(local.settleTime == action.up, "#129 grid: a change already final at the first frame settles at release (got \(local.settleTime))")
+    let remote = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, painted(base, cols: 50..<62, rows: 28..<34))])
+    check(remote.kind == .remote, "#129 grid: change far from the click is remote (got \(remote.kind))")
+    let full = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, painted(base, cols: 0..<64, rows: 0..<36, value: 0.05))])
+    check(full.kind == .fullScreen, "#129 grid: whole-frame change is full screen (got \(full.kind))")
+    let half = painted(base, cols: 19..<25, rows: 14..<24)
+    let animated = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, half), (2.48, popover), (2.88, popover), (3.48, popover)])
+    check(animated.kind == .local && abs(animated.settleTime - 2.48) < 1e-9, "#129 grid: settle is the first frame matching the final one (got \(animated.settleTime))")
+
+    // 2. Sampling stays inside the frame budget and never looks past the next press.
+    var manyEvents: [RecordingEventLog.InputEvent] = []
+    for i in 0..<120 {
+        let t = 0.5 + Double(i) * 0.5
+        manyEvents.append(.mouseDown(t: t, x: 400, y: 300, button: .left, clickCount: 1, inside: true))
+        manyEvents.append(.mouseUp(t: t + 0.08, x: 400, y: 300, button: .left, inside: true))
+    }
+    let manyLog = makeTestLog(duration: 61.0, events: manyEvents)
+    let plan = ZoomActionOutcome.samplePlan(actions: ZoomActionOutcome.actions(in: manyLog), duration: 61.0)
+    let frames = plan.reduce(0) { $0 + 1 + $1.after.count }
+    check(frames <= ZoomActionOutcome.maxFrames && plan.count >= 40, "#129 budget: \(frames) frames for \(plan.count) of 120 clicks")
+    check(plan.allSatisfy { item in item.after.allSatisfy { $0 < item.action.down + 0.5 } }, "#129 budget: after-frames stop before the next press")
+
+    // 3. Planner: no outcomes is unchanged; each outcome kind changes the plan as specified.
+    let follow = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: .follow)
+    let clicks = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: .clicks)
+    let styles = [("follow", follow), ("clicks", clicks)]
+    for url in (try? FileManager.default.contentsOfDirectory(at: URL(filePath: "scripts/fixtures/zoom-dataset"), includingPropertiesForKeys: nil)) ?? []
+    where url.lastPathComponent.hasSuffix(".events.json") {
+        guard let data = try? Data(contentsOf: url), let log = try? RecordingEventLog.makeDecoder().decode(RecordingEventLog.self, from: data) else { continue }
+        for (name, cfg) in styles {
+            check(ZoomPlanner.plan(log: log, config: cfg, outcomes: []) == ZoomPlanner.plan(log: log, config: cfg),
+                  "#129 \(name) \(url.lastPathComponent): empty outcomes plan identically")
+        }
+    }
+
+    func click(_ t: Double, _ x: Double, _ y: Double) -> [RecordingEventLog.InputEvent] {
+        [.mouseDown(t: t, x: x, y: y, button: .left, clickCount: 1, inside: true), .mouseUp(t: t + 0.08, x: x, y: y, button: .left, inside: true)]
+    }
+    let departing = makeTestLog(
+        duration: 8.0,
+        cursorSamples: parkedCursorSamples([(0.0, 600, 400), (2.3, 1500, 900)], duration: 8.0),
+        events: click(2.0, 600, 400)
+    )
+    let parked = makeTestLog(duration: 8.0, cursorSamples: parkedCursorSamples([(0.0, 600, 400)], duration: 8.0), events: click(2.0, 600, 400))
+    let noChange = [ZoomActionOutcome(time: 2.0, kind: .noChange, changedRect: nil, settleTime: 2.08)]
+    for (name, cfg) in styles {
+        check(!ZoomPlanner.plan(log: departing, config: cfg).isEmpty, "#129 \(name): without outcomes the departing click still zooms")
+        check(ZoomPlanner.plan(log: departing, config: cfg, outcomes: noChange).isEmpty, "#129 \(name): no-change click left at once opens no zoom")
+        check(!ZoomPlanner.plan(log: parked, config: cfg, outcomes: noChange).isEmpty, "#129 \(name): no-change click the cursor stays on still zooms")
+    }
+
+    // Full-screen change: zoom out once it settles, well inside the usual hold, also mid-session.
+    let twoClicks = makeTestLog(
+        duration: 10.0,
+        cursorSamples: parkedCursorSamples([(0.0, 600, 400), (1.9, 650, 420)], duration: 10.0),
+        events: click(1.0, 600, 400) + click(2.0, 650, 420)
+    )
+    let fullOutcome = [ZoomActionOutcome(time: 2.0, kind: .fullScreen, changedRect: .fullFrame, settleTime: 2.3)]
+    for (name, cfg) in styles {
+        let before = ZoomPlanner.plan(log: twoClicks, config: cfg)
+        let after = ZoomPlanner.plan(log: twoClicks, config: cfg, outcomes: fullOutcome)
+        let endBefore = before.last?.endTime ?? 0, endAfter = after.last?.endTime ?? 0
+        check(after.count == 1 && endAfter < endBefore - 0.3 && endAfter <= 2.3 + 0.3 + 0.01,
+              "#129 \(name): full-screen change zooms out after it settles (end \(endBefore) -> \(endAfter))")
+    }
+
+    // Slow local change: hold until it settles plus the usual beat.
+    let slow = [ZoomActionOutcome(time: 2.0, kind: .local, changedRect: CameraRect(x: 0.3, y: 0.35, width: 0.08, height: 0.1), settleTime: 3.48)]
+    for (name, cfg) in styles {
+        let end = ZoomPlanner.plan(log: parked, config: cfg, outcomes: slow).last?.endTime ?? 0
+        let plainEnd = ZoomPlanner.plan(log: parked, config: cfg).last?.endTime ?? 0
+        check(end >= 3.48 + 0.9 && end > plainEnd, "#129 \(name): hold runs until the UI settles plus a beat (end \(plainEnd) -> \(end))")
+    }
+
+    // 4. Offline E2E on a generated video: a popover next to the first click, then a page change.
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue129-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+    let videoURL = tempDir.appending(path: "Settings walkthrough.mp4")
+    let popoverRect = CGRect(x: 1000, y: 560, width: 420, height: 380)
+    try await generateDrawnMP4(at: videoURL, width: 1920, height: 1080, fps: 30, duration: 7.0) { ctx, t in
+        if t < 4.2 {
+            ctx.setFillColor(red: 0.85, green: 0.86, blue: 0.88, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 1920, height: 1080))
+            ctx.setFillColor(red: 0.35, green: 0.4, blue: 0.5, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 360, height: 1080))
+            if t >= 2.2 {
+                ctx.setFillColor(red: 0.1, green: 0.12, blue: 0.16, alpha: 1)
+                ctx.fill(popoverRect)
+            }
+        } else {
+            ctx.setFillColor(red: 0.08, green: 0.1, blue: 0.3, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        }
+    }
+    let e2eLog = makeTestLog(
+        duration: 7.0,
+        fps: 30,
+        cursorSamples: parkedCursorSamples([(0.0, 980, 540), (3.5, 1100, 600)], duration: 7.0),
+        events: click(2.0, 980, 540) + click(4.0, 1100, 600)
+    )
+    let outcomes = await ZoomActionOutcome.analyze(videoURL: videoURL, log: e2eLog)
+    check(outcomes.map(\.kind) == [.local, .fullScreen], "#129 E2E: popover is local, page change is full screen (got \(outcomes.map(\.kind)))")
+    let missing = await ZoomActionOutcome.analyze(videoURL: tempDir.appending(path: "gone.mp4"), log: e2eLog)
+    check(missing.isEmpty, "#129 E2E: a missing master yields no outcomes")
+    for (name, cfg) in styles {
+        let segs = ZoomPlanner.plan(log: e2eLog, config: cfg, outcomes: outcomes)
+        let plain = ZoomPlanner.plan(log: e2eLog, config: cfg)
+        let camera = ZoomCameraTimeline(duration: 7.0, videoSize: CGSize(width: 1920, height: 1080), segments: segs, cursorSamples: e2eLog.cursorSamples)
+        let r = camera.cameraRect(at: 3.2)
+        let framed = r.width < 0.999 && r.x <= popoverRect.minX / 1920 + 1e-3 && r.x + r.width >= popoverRect.maxX / 1920 - 1e-3
+            && r.y <= popoverRect.minY / 1080 + 1e-3 && r.y + r.height >= popoverRect.maxY / 1080 - 1e-3
+        check(framed, "#129 E2E \(name): zoomed shot frames the popover at 3.2 s (rect \(r))")
+        let end = segs.last?.endTime ?? 0
+        check(end - 4.08 < cfg.idleZoomOutSeconds && end < (plain.last?.endTime ?? 0),
+              "#129 E2E \(name): page change zooms out within the hold (end \(end), without outcomes \(plain.last?.endTime ?? 0))")
+    }
+}
+
+/// 60 s 1080p60 master with a click every second: outcome analysis time on this Mac (#129 budget ~1.5 s).
+private func benchmarkOutcomeAnalysisIssue129() async throws {
+    print("Running benchmarkOutcomeAnalysisIssue129 (60s 1080p60)...")
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue129-bench-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+    let videoURL = tempDir.appending(path: "Quarterly report review.mp4")
+    try await generateDrawnMP4(at: videoURL, width: 1920, height: 1080, fps: 60, duration: 60.0) { ctx, t in
+        ctx.setFillColor(red: 0.85, green: 0.86, blue: 0.88, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        let step = Int(t)
+        ctx.setFillColor(red: 0.2, green: 0.3, blue: 0.5, alpha: 1)
+        ctx.fill(CGRect(x: 200 + (step % 6) * 250, y: 200 + (step % 4) * 180, width: 300, height: 200))
+    }
+    var events: [RecordingEventLog.InputEvent] = []
+    for i in 0..<59 {
+        let t = 0.5 + Double(i)
+        events.append(.mouseDown(t: t, x: 400, y: 300, button: .left, clickCount: 1, inside: true))
+        events.append(.mouseUp(t: t + 0.08, x: 400, y: 300, button: .left, inside: true))
+    }
+    let log = makeTestLog(duration: 60.0, fps: 60, events: events)
+    let clock = ContinuousClock()
+    var outcomes: [ZoomActionOutcome] = []
+    let elapsed = await clock.measure { outcomes = await ZoomActionOutcome.analyze(videoURL: videoURL, log: log) }
+    let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+    print(String(format: "  #129 outcome analysis: 60 s 1080p60, %d clicks -> %d outcomes in %.3f s", events.count / 2, outcomes.count, seconds))
+    check(!outcomes.isEmpty && seconds < 1.5, "#129 bench: 60 s 1080p analysis under 1.5 s (got \(seconds) s)")
+
+    let task = Task.detached { await ZoomActionOutcome.analyze(videoURL: videoURL, log: log) }
+    task.cancel()
+    let cancelled = await task.value
+    check(cancelled.isEmpty, "#129 bench: cancelled analysis returns no outcomes")
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -18677,6 +18910,7 @@ struct RecordingCoreTestRunner {
             try testShotCameraIssue43()
             try testRecordingGapsIssue45()
             testPlannerLogicIssue127()
+            try await testOutcomeAwareZoomIssue129()
             if args.contains("--planner-only") {
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
@@ -18742,6 +18976,7 @@ struct RecordingCoreTestRunner {
             try await testLibraryFolderWatcherIssue119()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
+                try await benchmarkOutcomeAnalysisIssue129()
                 try await testExportSpeedBenchmarkIssue106()
             }
         } catch {

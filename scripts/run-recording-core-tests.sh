@@ -90,6 +90,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomFocusKeyframe.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomSegment.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomPlannerConfig.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/ZoomActionOutcome.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomPlanner.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/CameraRect.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/CriticallyDampedSpring.swift" \
