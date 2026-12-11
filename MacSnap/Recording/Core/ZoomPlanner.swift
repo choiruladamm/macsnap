@@ -19,6 +19,12 @@ import Foundation
 ///
 /// Both styles: a double-click is framed one palette step tighter, a right-click frames the context
 /// menu area down-right of it, and no zoom-out is followed by a zoom-in within ~1 s of full frame.
+///
+/// Element-aware (#130, only when the log carries Accessibility data): in Clicks only, typing is aimed at the
+/// logged caret instead of the last click, unless that plan would be weaker (lower zoom, or a click, caret or
+/// cursor lost) than the plan without it; then, in both styles, a held shot shifts the minimum needed to show
+/// clicked elements and carets without changing zoom or timing or losing anything it shows. Without that data
+/// the plan is unchanged.
 nonisolated enum ZoomPlanner {
     private struct FocusWaypoint {
         let time: Double
@@ -230,6 +236,17 @@ nonisolated enum ZoomPlanner {
     private static let noChangeDeparturePoints = 120.0
     /// #129: hold after a full-screen change settles before zooming out to show the new screen.
     private static let fullScreenChangeHoldSeconds = 0.7
+    /// #130: a caret logged this long before a typing burst's first key still places it.
+    private static let caretLookbackSeconds = 0.6
+    /// #130: element-to-click time match (both carry the click's own host time).
+    private static let elementClickMatchSeconds = 0.002
+    /// #130: gap kept between a framed element and the shot edge, as a fraction of the shot.
+    private static let elementFramePad = 0.02
+    /// #130: a logged caret rect larger than this (fraction of the frame) is not a caret.
+    private static let maxCaretHeightFraction = 0.08
+    private static let maxCaretWidthFraction = 0.25
+    /// #130: the shot may move onto the typed text this long before the caret is logged.
+    static let caretLeadSeconds = 1.0
 
     // Follow-cursor constants
     private static let followMotionSpeedThreshold = 0.05
@@ -267,29 +284,258 @@ nonisolated enum ZoomPlanner {
             return []
         }
 
-        switch config.style {
-        case .follow:
-            let segments = planFollow(
-                log: log,
-                videoWidth: width,
-                videoHeight: height,
-                duration: rawDuration,
-                config: config,
-                outcomes: outcomes
-            )
-            return bridgeShortFullFrameGaps(segments)
-        case .clicks:
-            // Clicks only bridges at the session level (`bridgePumpingSessions`) so back-to-back
-            // sessions keep their predictive cut timing.
-            return planClicks(
-                log: log,
-                videoWidth: width,
-                videoHeight: height,
-                duration: rawDuration,
-                config: config,
-                outcomes: outcomes
+        // #130 (Clicks only; Follow's shots follow the pointer, so a caret cannot re-aim them): caret data may only
+        // re-aim typing, and a plan it makes weaker than the plan without it is dropped for the whole log.
+        let carets = accessibilityCarets(in: log)
+        func planStyle(carets: [(t: Double, focus: ZoomFocusPoint)]) -> [ZoomSegment] {
+            switch config.style {
+            case .follow:
+                let segments = planFollow(
+                    log: log,
+                    videoWidth: width,
+                    videoHeight: height,
+                    duration: rawDuration,
+                    config: config,
+                    outcomes: outcomes
+                )
+                return bridgeShortFullFrameGaps(segments)
+            case .clicks:
+                // Clicks only bridges at the session level (`bridgePumpingSessions`) so back-to-back
+                // sessions keep their predictive cut timing.
+                return planClicks(
+                    log: log,
+                    videoWidth: width,
+                    videoHeight: height,
+                    duration: rawDuration,
+                    config: config,
+                    outcomes: outcomes,
+                    carets: carets
+                )
+            }
+        }
+        var segments = planStyle(carets: [])
+        if !carets.isEmpty && config.style == .clicks {
+            let aimed = planStyle(carets: carets)
+            if !isWeaker(aimed, than: segments, log: log, carets: carets) {
+                segments = aimed
+            }
+        }
+        return frameAccessibilityTargets(segments, log: log, carets: carets)
+    }
+
+    /// #130: logged caret positions (normalized), sorted by time. A rect taller than a few lines or wider than a
+    /// quarter of the frame is a selection or a bogus read, not a caret, and is dropped.
+    private static func accessibilityCarets(in log: RecordingEventLog) -> [(t: Double, focus: ZoomFocusPoint)] {
+        let width = Double(log.video.width)
+        let height = Double(log.video.height)
+        return (log.caretBounds ?? []).compactMap { caret -> (t: Double, focus: ZoomFocusPoint)? in
+            let f = caret.frame
+            let x = f.x + f.width * 0.5
+            let y = f.y + f.height * 0.5
+            guard caret.t.isFinite, caret.t >= 0, caret.t <= log.video.duration, x.isFinite, y.isFinite,
+                  f.height > 0, f.height <= height * maxCaretHeightFraction, f.width >= 0, f.width <= width * maxCaretWidthFraction,
+                  x >= 0, x <= width, y >= 0, y <= height else { return nil }
+            return (caret.t, ZoomFocusPoint(x: x / width, y: y / height))
+        }
+        .sorted { $0.t < $1.t }
+    }
+
+    /// Planned (not eased) camera rect at `t`; full frame outside every segment.
+    private static func plannedRect(_ segments: [ZoomSegment], at t: Double) -> CameraRect {
+        guard let segment = segments.first(where: { $0.contains(time: t) }) else { return .fullFrame }
+        let focus = segment.focus(at: t)
+        return CameraRect.clamped(centerX: focus.x, centerY: focus.y, zoom: segment.targetZoomLevel(at: t))
+    }
+
+    /// #130: `candidate` is weaker than `base` when it zooms out further at any moment (10 Hz), or loses a click,
+    /// caret or cursor sample that `base` framed. A cursor sample is exempt while a caret logged within the typing
+    /// hold (or up to `caretLeadSeconds` ahead, the move onto the text) is in `candidate`'s shot: typed text
+    /// outranks an idle pointer (#140).
+    private static func isWeaker(
+        _ candidate: [ZoomSegment],
+        than base: [ZoomSegment],
+        log: RecordingEventLog,
+        carets: [(t: Double, focus: ZoomFocusPoint)]
+    ) -> Bool {
+        var t = 0.0
+        while t <= log.video.duration {
+            if plannedRect(candidate, at: t).width > plannedRect(base, at: t).width + 1e-6 { return true }
+            t += 0.1
+        }
+        let width = Double(log.video.width)
+        let height = Double(log.video.height)
+        var points = carets
+        for event in log.events {
+            if case let .mouseDown(ct, x, y, _, _, inside) = event, inside, ct.isFinite, x.isFinite, y.isFinite {
+                points.append((ct, ZoomFocusPoint(x: x / width, y: y / height)))
+            }
+        }
+        func lost(_ point: ZoomFocusPoint, at t: Double) -> Bool {
+            isPoint(point, insideRect: plannedRect(base, at: t), margin: 0.0)
+                && !isPoint(point, insideRect: plannedRect(candidate, at: t), margin: 0.0)
+        }
+        if points.contains(where: { lost($0.focus, at: $0.t) }) { return true }
+        return log.cursorSamples.contains { sample in
+            guard sample.inside, sample.t.isFinite, sample.x.isFinite, sample.y.isFinite else { return false }
+            let point = ZoomFocusPoint(x: sample.x / width, y: sample.y / height)
+            guard lost(point, at: sample.t) else { return false }
+            let rect = plannedRect(candidate, at: sample.t)
+            return !carets.contains {
+                $0.t <= sample.t + caretLeadSeconds && sample.t - $0.t <= typingIdleZoomOutSeconds
+                    && isPoint($0.focus, insideRect: rect, margin: 0.0)
+            }
+        }
+    }
+
+    /// #130: shifts each held shot (one pose, across keyframes and adjacent segments) the minimum needed to show the
+    /// elements clicked and the carets logged during it. Zoom and timing never change. A click in the shot's safe
+    /// area stays in it, and a caret or cursor sample that is in the shot stays in it.
+    /// Elements larger than the shot's inner 80% (window-sized), not under their click, or of a role a click often
+    /// changes (`other`, `menuItem`) are ignored. When elements and carets cannot all be shown, elements alone, then
+    /// carets alone are tried; otherwise the shot stays put. With no AX data the segments are returned unchanged.
+    private static func frameAccessibilityTargets(
+        _ segments: [ZoomSegment],
+        log: RecordingEventLog,
+        carets: [(t: Double, focus: ZoomFocusPoint)]
+    ) -> [ZoomSegment] {
+        guard !segments.isEmpty, !(log.elementFrames ?? []).isEmpty || !carets.isEmpty else { return segments }
+        let width = Double(log.video.width)
+        let height = Double(log.video.height)
+        var clicks: [(t: Double, point: ZoomFocusPoint)] = []
+        for event in log.events {
+            if case let .mouseDown(t, x, y, _, _, inside) = event, inside, t.isFinite,
+               x.isFinite, y.isFinite, x >= 0, x <= width, y >= 0, y <= height {
+                clicks.append((t, ZoomFocusPoint(x: x / width, y: y / height)))
+            }
+        }
+        let tolerance = 2.0
+        let elements: [(t: Double, rect: CameraRect)] = (log.elementFrames ?? []).compactMap { element in
+            let f = element.frame
+            guard element.role != .other, element.role != .menuItem,
+                  f.x.isFinite, f.y.isFinite, f.width.isFinite, f.height.isFinite, f.width > 0, f.height > 0,
+                  let click = clicks.first(where: { abs($0.t - element.t) <= elementClickMatchSeconds }),
+                  click.point.x * width >= f.x - tolerance, click.point.x * width <= f.x + f.width + tolerance,
+                  click.point.y * height >= f.y - tolerance, click.point.y * height <= f.y + f.height + tolerance
+            else { return nil }
+            return (click.t, CameraRect(x: f.x / width, y: f.y / height, width: f.width / width, height: f.height / height))
+        }
+        guard !elements.isEmpty || !carets.isEmpty else { return segments }
+        let cursor = log.cursorSamples.filter { $0.inside && $0.t.isFinite && $0.x.isFinite && $0.y.isFinite }
+            .map { (t: $0.t, point: ZoomFocusPoint(x: $0.x / width, y: $0.y / height)) }
+
+        // Each shot as (segment, keyframe or nil for the segment's own focus), grouped into holds of one pose.
+        typealias Shot = (segment: Int, keyframe: Int?, start: Double, end: Double, rect: CameraRect)
+        var holds: [[Shot]] = []
+        for (segmentIndex, segment) in segments.enumerated() {
+            var shots: [Shot] = []
+            if segment.focusKeyframes.isEmpty {
+                let rect = CameraRect.clamped(centerX: segment.focus.x, centerY: segment.focus.y, zoom: segment.zoomLevel)
+                shots.append((segmentIndex, nil, segment.startTime, segment.endTime, rect))
+            } else {
+                let keyframes = segment.focusKeyframes
+                for (index, keyframe) in keyframes.enumerated() {
+                    let zoom = keyframe.zoomFactor.map { max(1.0, segment.zoomLevel * min(max($0, 0.1), 1.0)) } ?? segment.zoomLevel
+                    let rect = CameraRect.clamped(centerX: keyframe.focus.x, centerY: keyframe.focus.y, zoom: zoom)
+                    let start = index == 0 ? segment.startTime : keyframe.time
+                    let end = index + 1 < keyframes.count ? keyframes[index + 1].time : segment.endTime
+                    shots.append((segmentIndex, index, start, end, rect))
+                }
+            }
+            for shot in shots {
+                if let last = holds.last?.last, last.rect == shot.rect, shot.start - last.end <= 0.02 {
+                    holds[holds.count - 1].append(shot)
+                } else {
+                    holds.append([shot])
+                }
+            }
+        }
+
+        var result = segments
+        var changed = Set<Int>()
+        for hold in holds {
+            let rect = hold[0].rect
+            let start = hold[0].start
+            let end = hold[hold.count - 1].end
+            let span = rect.width
+            guard span < 1.0 - 1e-6 else { continue }
+            let pad = span * elementFramePad
+            let caretPad = span * shotSafeMargin
+            let inner = span * (1.0 - 2.0 * shotSafeMargin)
+            typealias Box = (minX: Double, maxX: Double, minY: Double, maxY: Double)
+            let elementBoxes: [Box] = elements.filter {
+                $0.t >= start && $0.t <= end && $0.rect.width + 2 * pad <= inner && $0.rect.height + 2 * pad <= inner
+            }.map { ($0.rect.x - pad, $0.rect.x + $0.rect.width + pad, $0.rect.y - pad, $0.rect.y + $0.rect.height + pad) }
+            let holdCarets = carets.filter { $0.t >= start && $0.t <= end }
+            let shownCarets = holdCarets.filter { isPoint($0.focus, insideRect: rect, margin: 0.0) }
+            let caretBoxes: [Box] = holdCarets.filter { !isPoint($0.focus, insideRect: rect, margin: 0.0) }
+                .map { ($0.focus.x - caretPad, $0.focus.x + caretPad, $0.focus.y - caretPad, $0.focus.y + caretPad) }
+            func shows(_ box: Box) -> Bool {
+                box.minX >= rect.x - 1e-9 && box.maxX <= rect.x + span + 1e-9 && box.minY >= rect.y - 1e-9 && box.maxY <= rect.y + span + 1e-9
+            }
+            guard !elementBoxes.allSatisfy(shows) || !caretBoxes.isEmpty else { continue }
+
+            // Constraints every candidate keeps: each click in the safe area, and each shown caret and cursor sample
+            // stays in the shot for the whole hold.
+            var keeps: [Box] = shownCarets.map { ($0.focus.x, $0.focus.x, $0.focus.y, $0.focus.y) }
+            let holdClicks = clicks.filter { $0.t >= start && $0.t <= end }
+            for click in holdClicks {
+                let margin = isPoint(click.point, insideRect: rect, margin: shotSafeMargin) ? span * shotSafeMargin : 0.0
+                guard margin > 0 || isPoint(click.point, insideRect: rect, margin: 0.0) else { continue }
+                keeps.append((click.point.x - margin, click.point.x + margin, click.point.y - margin, click.point.y + margin))
+            }
+            for sample in cursor where sample.t >= start && sample.t <= end && isPoint(sample.point, insideRect: rect, margin: 0.0) {
+                keeps.append((sample.point.x, sample.point.x, sample.point.y, sample.point.y))
+            }
+            func origin(showing targets: [Box]) -> (x: Double, y: Double)? {
+                var lo = (x: 0.0, y: 0.0)
+                var hi = (x: 1.0 - span, y: 1.0 - span)
+                for box in keeps + targets {
+                    lo.x = max(lo.x, min(1.0, box.maxX) - span)
+                    hi.x = min(hi.x, max(0.0, box.minX))
+                    lo.y = max(lo.y, min(1.0, box.maxY) - span)
+                    hi.y = min(hi.y, max(0.0, box.minY))
+                }
+                guard lo.x <= hi.x + 1e-9, lo.y <= hi.y + 1e-9 else { return nil }
+                return (min(max(rect.x, lo.x), hi.x), min(max(rect.y, lo.y), hi.y))
+            }
+            guard let shifted = origin(showing: elementBoxes + caretBoxes)
+                ?? (caretBoxes.isEmpty ? nil : origin(showing: elementBoxes))
+                ?? (elementBoxes.isEmpty ? nil : origin(showing: caretBoxes)),
+                abs(shifted.x - rect.x) + abs(shifted.y - rect.y) > 1e-9 else { continue }
+            let center = ZoomFocusPoint(x: shifted.x + span * 0.5, y: shifted.y + span * 0.5)
+            for shot in hold {
+                if let keyframe = shot.keyframe {
+                    let old = result[shot.segment].focusKeyframes[keyframe]
+                    result[shot.segment].focusKeyframes[keyframe] = ZoomFocusKeyframe(
+                        time: old.time, focus: center, zoomFactor: old.zoomFactor, isPanEaseOut: old.isPanEaseOut
+                    )
+                    if keyframe == 0 { result[shot.segment].focus = center }
+                } else {
+                    result[shot.segment].focus = center
+                }
+                changed.insert(shot.segment)
+            }
+        }
+        for index in changed {
+            let segment = result[index]
+            result[index] = ZoomSegment(
+                id: deterministicUUID(
+                    index: index,
+                    startTime: segment.startTime,
+                    endTime: segment.endTime,
+                    zoomLevel: segment.zoomLevel,
+                    focus: segment.focus,
+                    keyframes: segment.focusKeyframes
+                ),
+                startTime: segment.startTime,
+                endTime: segment.endTime,
+                zoomLevel: segment.zoomLevel,
+                focus: segment.focus,
+                focusKeyframes: segment.focusKeyframes,
+                source: segment.source
             )
         }
+        return result
     }
 
     /// Follow anti-pump (#127): when a zoom-out would leave under `minFullFrameSeconds` of full frame before
@@ -335,7 +581,8 @@ nonisolated enum ZoomPlanner {
         videoHeight: Double,
         duration: Double,
         config: ZoomPlannerConfig,
-        outcomes: [ZoomActionOutcome]
+        outcomes: [ZoomActionOutcome],
+        carets: [(t: Double, focus: ZoomFocusPoint)]
     ) -> [ZoomSegment] {
         let triggers = extractTriggers(
             events: log.events,
@@ -346,7 +593,8 @@ nonisolated enum ZoomPlanner {
             config: config,
             includeDwells: true,
             outcomes: outcomes,
-            scaleFactor: log.video.scaleFactor
+            scaleFactor: log.video.scaleFactor,
+            carets: carets
         )
         guard !triggers.isEmpty else { return [] }
 
@@ -363,7 +611,8 @@ nonisolated enum ZoomPlanner {
                 duration: duration
             ),
             duration: duration,
-            config: config
+            config: config,
+            carets: carets
         )
     }
 
@@ -413,7 +662,8 @@ nonisolated enum ZoomPlanner {
         config: ZoomPlannerConfig,
         includeDwells: Bool,
         outcomes: [ZoomActionOutcome],
-        scaleFactor: Double
+        scaleFactor: Double,
+        carets: [(t: Double, focus: ZoomFocusPoint)]
     ) -> [AttentionTrigger] {
         let pointsWide = videoWidth / max(1.0, scaleFactor)
         let pointsHigh = videoHeight / max(1.0, scaleFactor)
@@ -571,7 +821,8 @@ nonisolated enum ZoomPlanner {
         // 1c. Extract typing bursts.
         let bursts = extractTypingBursts(keyTimes: keyTimes, maxGap: config.typingBurstMaxGapSeconds)
         for burst in bursts where burst.count >= config.typingBurstMinKeyCount {
-            let focus = resolveTypingFocus(
+            // #130: the logged caret replaces the guess; it moves the focus only, never adds waypoints.
+            let focus = caretFocus(forBurst: (burst.start, burst.end), carets: carets) ?? resolveTypingFocus(
                 at: burst.start,
                 clicks: clicksForCaret,
                 samples: normalizedSamples,
@@ -944,6 +1195,16 @@ nonisolated enum ZoomPlanner {
         return bursts
     }
 
+    /// #130: caret at a burst's first key: the latest logged up to `caretLookbackSeconds` before it, else the
+    /// first logged during the burst.
+    private static func caretFocus(
+        forBurst burst: (start: Double, end: Double),
+        carets: [(t: Double, focus: ZoomFocusPoint)]
+    ) -> ZoomFocusPoint? {
+        carets.last { $0.t <= burst.start && $0.t >= burst.start - caretLookbackSeconds }?.focus
+            ?? carets.first { $0.t > burst.start && $0.t <= burst.end }?.focus
+    }
+
     private static func resolveTypingFocus(
         at time: Double,
         clicks: [(t: Double, focus: ZoomFocusPoint)],
@@ -1256,7 +1517,8 @@ nonisolated enum ZoomPlanner {
         from sessions: [MutableSession],
         samples: [NormalizedSample],
         duration: Double,
-        config: ZoomPlannerConfig
+        config: ZoomPlannerConfig,
+        carets: [(t: Double, focus: ZoomFocusPoint)]
     ) -> [ZoomSegment] {
         var segments: [ZoomSegment] = []
         segments.reserveCapacity(sessions.count)
@@ -1452,7 +1714,8 @@ nonisolated enum ZoomPlanner {
                 segmentEnd: end,
                 firstShotSettle: scheduled[0].cutTime + entryDuration,
                 sessionLastActivity: session.lastActivityTime,
-                palette: palette
+                palette: palette,
+                carets: carets
             )
             let earlyEnd = zoomOutWhenCursorLeaves(
                 scheduled,
@@ -1460,7 +1723,8 @@ nonisolated enum ZoomPlanner {
                 lastActivityTime: session.lastActivityTime,
                 segmentStart: adjustedStart,
                 segmentEnd: end,
-                config: config
+                config: config,
+                carets: carets
             )
             // Only zoom out early when it cannot pump against the next session.
             if nextSessionStart - earlyEnd >= otherAreaAntiPumpGap(for: config) {
@@ -1518,7 +1782,8 @@ nonisolated enum ZoomPlanner {
         lastActivityTime: Double,
         segmentStart: Double,
         segmentEnd: Double,
-        config: ZoomPlannerConfig
+        config: ZoomPlannerConfig,
+        carets: [(t: Double, focus: ZoomFocusPoint)]
     ) -> Double {
         guard let last = shots.last else { return segmentEnd }
         var settle = last.cutTime
@@ -1531,13 +1796,17 @@ nonisolated enum ZoomPlanner {
                 toZoom: last.zoom
             )
         }
-        let earliestEnd = max(
+        var earliestEnd = max(
             segmentStart + config.minSegmentDurationSeconds,
             lastActivityTime + cursorLeftMinHoldSeconds,
             settle + minShotStillnessSeconds
         )
-        guard earliestEnd < segmentEnd else { return segmentEnd }
         let rect = CameraRect.clamped(centerX: last.center.x, centerY: last.center.y, zoom: last.zoom)
+        // #130/#140: typed text the logged caret shows in the shot keeps it for the typing hold.
+        if let lastCaret = carets.last(where: { $0.t >= settle && $0.t < segmentEnd && isPoint($0.focus, insideRect: rect, margin: 0.0) }) {
+            earliestEnd = max(earliestEnd, lastCaret.t + typingIdleZoomOutSeconds)
+        }
+        guard earliestEnd < segmentEnd else { return segmentEnd }
         // The cursor must stay out for `cursorLeftConfirmSeconds` in a row: a brief graze does not end the shot.
         var outsideSince: Double?
         let firstIndex = samples.firstIndex { $0.t >= settle } ?? samples.count
@@ -1567,7 +1836,8 @@ nonisolated enum ZoomPlanner {
         segmentEnd: Double,
         firstShotSettle: Double,
         sessionLastActivity: Double,
-        palette: ZoomPalette
+        palette: ZoomPalette,
+        carets: [(t: Double, focus: ZoomFocusPoint)]
     ) -> [ClickShot] {
         guard let firstShot = shots.first, !samples.isEmpty else { return shots }
         var result = shots
@@ -1619,7 +1889,11 @@ nonisolated enum ZoomPlanner {
             if wideFit.fits {
                 points = withCursor
                 center = wideFit.center
-            } else if actionsDone {
+            } else if actionsDone && !carets.contains(where: {
+                // #130/#140: a caret logged in the shot within the typing hold keeps the typed text framed
+                // instead of re-framing on an idle pointer parked elsewhere.
+                $0.t <= sample.t && sample.t - $0.t <= typingIdleZoomOutSeconds && isPoint($0.focus, insideRect: rect, margin: 0.0)
+            }) {
                 points = [sample.focus]
                 center = fitPoints(points, zoom: zoom, margin: shotSafeMargin).center
             } else {
@@ -1948,7 +2222,8 @@ nonisolated enum ZoomPlanner {
             config: config,
             includeDwells: false,
             outcomes: outcomes,
-            scaleFactor: log.video.scaleFactor
+            scaleFactor: log.video.scaleFactor,
+            carets: []
         )
         let motionIntervals = extractPurposefulMotionIntervals(samples: normalizedSamples)
 

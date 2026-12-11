@@ -48,6 +48,8 @@ struct RecordingSettingsView: View {
     @State private var microphoneStatus = MicrophonePermission.authorizationStatus
     @State private var hasInputMonitoring = InputMonitoringPermission.isGranted
     @AppStorage("recordingInputMonitoringRequested") private var requestedInputMonitoring = false
+    @State private var hasAccessibility = AccessibilityPermission.isGranted
+    @AppStorage("recordingAccessibilityRequested") private var requestedAccessibility = false
 
     var body: some View {
         Form {
@@ -186,7 +188,10 @@ struct RecordingSettingsView: View {
             RecordingCursorAndEventsSettingsSection(
                 hasInputMonitoring: hasInputMonitoring,
                 requestedInputMonitoring: requestedInputMonitoring,
-                onRequestInputMonitoring: requestInputMonitoring
+                onRequestInputMonitoring: requestInputMonitoring,
+                hasAccessibility: hasAccessibility,
+                requestedAccessibility: requestedAccessibility,
+                onRequestAccessibility: requestAccessibility
             )
         }
         .formStyle(.grouped)
@@ -212,9 +217,16 @@ struct RecordingSettingsView: View {
         hasInputMonitoring = InputMonitoringPermission.isGranted
     }
 
+    private func requestAccessibility() {
+        requestedAccessibility = true
+        AccessibilityPermission.request()
+        hasAccessibility = AccessibilityPermission.isGranted
+    }
+
     private func refreshPermissions() {
         microphoneStatus = MicrophonePermission.authorizationStatus
         hasInputMonitoring = InputMonitoringPermission.isGranted
+        hasAccessibility = AccessibilityPermission.isGranted
     }
 
     private func observeAppActivation() async {

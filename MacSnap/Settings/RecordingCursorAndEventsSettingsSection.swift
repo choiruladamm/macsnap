@@ -19,6 +19,10 @@ struct RecordingCursorAndEventsSettingsSection: View {
     let requestedInputMonitoring: Bool
     let onRequestInputMonitoring: () -> Void
     var onOpenInputMonitoringSettings: () -> Void = { InputMonitoringPermission.openSettings() }
+    var hasAccessibility = false
+    var requestedAccessibility = false
+    var onRequestAccessibility: () -> Void = {}
+    var onOpenAccessibilitySettings: () -> Void = { AccessibilityPermission.openSettings() }
 
     var body: some View {
         Section("Cursor & Events") {
@@ -54,6 +58,24 @@ struct RecordingCursorAndEventsSettingsSection: View {
                 Text("Lets auto-zoom follow the text you type. Only key-press timing is recorded, never what you type.")
                 if requestedInputMonitoring && !hasInputMonitoring {
                     Text("Switch on MacSnap in Privacy & Security → Input Monitoring. If it stays off here, quit and reopen MacSnap.")
+                }
+            }
+
+            LabeledContent {
+                if hasAccessibility {
+                    Label("Enabled", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                } else if requestedAccessibility {
+                    Button("Open Accessibility…", action: onOpenAccessibilitySettings)
+                } else {
+                    Button("Allow…", action: onRequestAccessibility)
+                        .accessibilityLabel("Allow element-aware zoom")
+                }
+            } label: {
+                Text("Element-aware zoom (optional)")
+                Text("Lets auto-zoom frame the button or field you click and the text cursor while you type. Only their position, size and kind are recorded, never their names or contents.")
+                if requestedAccessibility && !hasAccessibility {
+                    Text("Switch on MacSnap in Privacy & Security → Accessibility. If it stays off here, quit and reopen MacSnap.")
                 }
             }
 
