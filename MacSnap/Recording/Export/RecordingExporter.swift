@@ -29,12 +29,6 @@ nonisolated enum RecordingExporter {
     /// encoder takes frames without a BGRA→YUV conversion (#106).
     static let videoCompositor: RecordingVideoCompositor.Type = RecordingVideoCompositorYUV.self
 
-    /// Pixel format of composed frames handed from the compositor to the encoder.
-    static let compositionOutputPixelBufferAttributes: [String: any Sendable] = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(RecordingVideoCompositorYUV.outputPixelFormat),
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-    ]
-
     static let missingEventLogWarning = "Cursor and zoom data wasn’t found — exported without cursor or auto-zoom."
     static let unreadableEventLogFallbackWarning = "Exported without cursor or auto-zoom because cursor and zoom data couldn’t be read."
 
@@ -76,6 +70,7 @@ nonisolated enum RecordingExporter {
     ///   - allowExportWithoutEventLog: When `false` (default), an unreadable or unsupported `.events.json`
     ///     throws instead of silently exporting without cursor and zoom. Set to `true` only after explicit user confirmation.
     ///   - fileMover: File move operation used to commit the temporary export file to its final destination.
+    ///   - compositor: Compositor class; tests pass a legacy BGRA compositor to compare output colors.
     ///   - onProgress: Progress callback receiving values in `0.0...1.0`.
     @concurrent
     static func export(
@@ -87,6 +82,7 @@ nonisolated enum RecordingExporter {
         config: RecordingExportConfig = .default,
         allowExportWithoutEventLog: Bool = false,
         fileMover: FileMover = .live,
+        compositor: RecordingVideoCompositor.Type = videoCompositor,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> RecordingExportResult {
         try Task.checkCancellation()
@@ -130,7 +126,7 @@ nonisolated enum RecordingExporter {
             videoTrackID: videoInfo.track.trackID,
             duration: videoInfo.duration,
             renderPlan: renderPlan,
-            compositor: videoCompositor
+            compositor: compositor
         )
 
         let destinationFolder = (outputURL ?? masterVideoURL).deletingLastPathComponent()
@@ -185,7 +181,7 @@ nonisolated enum RecordingExporter {
 
         let videoReaderOutput = AVAssetReaderVideoCompositionOutput(
             videoTracks: [videoInfo.track],
-            videoSettings: compositionOutputPixelBufferAttributes
+            videoSettings: RecordingVideoCompositor.pixelBufferAttributes(compositor.outputPixelFormat)
         )
         videoReaderOutput.videoComposition = videoComposition
         videoReaderOutput.alwaysCopiesSampleData = false

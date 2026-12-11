@@ -38,21 +38,25 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
     }
 
     /// Pixel format the compositor asks the decoder for.
-    static let sourcePixelBufferFormat: [String: any Sendable] = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-    ]
-
-    let sourcePixelBufferAttributes: [String: any Sendable]? = RecordingVideoCompositor.sourcePixelBufferFormat
+    class var sourcePixelFormat: OSType { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }
 
     /// Pixel format of composed output frames.
     class var outputPixelFormat: OSType { kCVPixelFormatType_32BGRA }
 
-    var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+    /// Metal-compatible pixel buffer attributes for `format`.
+    static func pixelBufferAttributes(_ format: OSType) -> [String: any Sendable] {
         [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(Self.outputPixelFormat),
+            kCVPixelBufferPixelFormatTypeKey as String: Int(format),
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
+    }
+
+    var sourcePixelBufferAttributes: [String: any Sendable]? {
+        Self.pixelBufferAttributes(Self.sourcePixelFormat)
+    }
+
+    var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+        Self.pixelBufferAttributes(Self.outputPixelFormat)
     }
 
     /// A started GPU render and its destination buffer.
@@ -143,10 +147,12 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
 
                 let outputBounds = CGRect(origin: .zero, size: instruction.renderPlan.outputSize)
                 if CVPixelBufferGetPlaneCount(outputBuffer) > 0 {
-                    // Same values the encoder is tagged with, so Core Image's RGB→YCbCr uses BT.709.
-                    CVBufferSetAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
-                    CVBufferSetAttachment(outputBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-                    CVBufferSetAttachment(outputBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+                    // Carry the source's color tags so Core Image writes YCbCr in the same space the
+                    // pre-#106 BGRA path handed VideoToolbox; tagging 709 here shifted P3/sRGB masters.
+                    CVBufferPropagateAttachments(sourceBuffer, outputBuffer)
+                    if CVBufferCopyAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, nil) == nil {
+                        CVBufferSetAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+                    }
                 }
                 let destination = CIRenderDestination(pixelBuffer: outputBuffer)
                 destination.colorSpace = self.colorSpace
@@ -183,6 +189,8 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
         renderQueue.sync {
             activeCancelCount.withLock { $0 = max(0, $0 - 1) }
         }
+        // Renders already started on the GPU finish here, so none completes after cancel returns.
+        completionQueue.sync {}
     }
 }
 
