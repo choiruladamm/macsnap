@@ -4,22 +4,30 @@ import Vision
 /// Finds sensitive text in an image: Vision OCR, then `SensitiveTextRules` per recognised line.
 /// Runs off the main actor, keeps nothing after it returns, and never logs or writes the text.
 ///
-/// Limits: a value wrapped across two OCR lines is not joined, so each half is judged alone.
-/// On tiled (larger than 4K) images, a value wider than `tileOverlap.width` that straddles a
-/// vertical tile seam can be missed.
+/// Limits:
+/// - A value wrapped across two OCR lines is not joined, so each half is judged alone.
+/// - On tiled images, a value wider than `tileOverlap.width` (768 px) that straddles a vertical
+///   tile seam can be missed.
+/// - Text under about 18 px on 5K-class captures (8 pt @2x) can still be missed.
+/// - Cancellation stops new tiles from starting and the call throws promptly, but Vision's
+///   Swift API has no way to abort a request already running: up to `maxConcurrentTiles`
+///   in-flight tile requests may finish their work in the background.
 nonisolated enum SensitiveRegionDetector {
-    /// Above this many pixels, OCR runs per tile. Vision silently returns little or nothing
-    /// for small text on 5K-class images, while ≤ 4K frames read reliably.
-    static let maxUntiledPixelCount = 3840 * 2160
+    /// Above this many pixels, OCR runs per tile. Vision silently drops small text on one-pass
+    /// frames from about 3K up (3456×2234 at 16–20 px reads 0–1 of 3 values, with stray hits from
+    /// garbled digits), while 2560×1600 and smaller read reliably.
+    static let maxUntiledPixelCount = 2560 * 1600
     /// Target tile size before overlap is added.
     static let tileSize = CGSize(width: 2560, height: 1440)
-    /// Tiles overlap so a line cut by one seam is whole in the neighbour: wide horizontally
-    /// (whole tokens), at least one tall text line vertically.
+    /// Neighbouring tiles share this much, so a value cut by one seam is whole in the next:
+    /// wide horizontally (whole tokens), more than one tall text line vertically.
     static let tileOverlap = CGSize(width: 768, height: 128)
+    /// Tiles in flight at once. More adds peak memory without speed (Vision saturates).
+    static let maxConcurrentTiles = 4
 
     /// Returns one region per matched substring (character-range box, not the whole line),
-    /// padded to cover the ink and clamped to the image. Throws `CancellationError` when the
-    /// calling task is cancelled, including mid-request.
+    /// padded to cover the ink and clamped to the image, in reading order. Throws
+    /// `CancellationError` when the calling task is cancelled, including mid-request.
     @concurrent
     static func regions(in image: CGImage) async throws -> [SensitiveRegion] {
         let imageBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
@@ -30,27 +38,46 @@ nonisolated enum SensitiveRegionDetector {
                 SensitiveRegion(kind: $0.kind, rect: padded($0.rect, within: imageBounds))
             }
         }
-        // Tiles share the source pixels (`cropping` makes no copy) and run concurrently.
-        let perTile = try await withThrowingTaskGroup(of: [SensitiveRegion].self) { group in
-            for tileRect in tileRects {
-                guard let tile = image.cropping(to: tileRect) else { continue }
+        // Sliding window: at most `maxConcurrentTiles` requests; tiles share the source pixels
+        // (`cropping` makes no copy). Nothing new starts once the task is cancelled.
+        let hits = try await withThrowingTaskGroup(of: [TileHit].self) { group in
+            var pending = tileRects[...]
+            var hits: [TileHit] = []
+            func startNext() throws {
+                try Task.checkCancellation()
+                guard let tileRect = pending.popFirst() else { return }
+                guard let tile = image.cropping(to: tileRect) else { return try startNext() }
                 group.addTask {
-                    try await recognise(in: tile).map {
-                        SensitiveRegion(kind: $0.kind, rect: $0.rect.offsetBy(dx: tileRect.minX, dy: tileRect.minY))
+                    try await recognise(in: tile).map { region in
+                        let rect = region.rect.offsetBy(dx: tileRect.minX, dy: tileRect.minY)
+                        return TileHit(
+                            region: SensitiveRegion(kind: region.kind, rect: rect),
+                            seamDistance: seamDistance(of: rect, in: tileRect, imageBounds: imageBounds)
+                        )
                     }
                 }
             }
-            return try await group.reduce(into: []) { $0.append($1) }
+            for _ in 0..<maxConcurrentTiles { try startNext() }
+            while let tileHits = try await group.next() {
+                hits += tileHits
+                try startNext()
+            }
+            return hits
         }
-        var regions: [SensitiveRegion] = []
-        for region in perTile.joined() {
-            merge(SensitiveRegion(kind: region.kind, rect: padded(region.rect, within: imageBounds)), into: &regions)
+        // A value inside a tile overlap is found twice (once possibly cut at a seam): keep the
+        // copy furthest from its tile's seams, then pad.
+        var kept: [TileHit] = []
+        for hit in hits.sorted(by: { $0.seamDistance > $1.seamDistance })
+            where !kept.contains(where: { isSameValue($0.region, hit.region) }) {
+            kept.append(hit)
         }
-        // Tiles finish in any order; return reading order.
-        return regions.sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
+        return kept
+            .map { SensitiveRegion(kind: $0.region.kind, rect: padded($0.region.rect, within: imageBounds)) }
+            .sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
     }
 
     /// Tile rects in top-left pixel space; a single full-image rect when no tiling is needed.
+    /// Each seam sits in the middle of a `tileOverlap`-sized band shared by both tiles.
     static func tiles(for size: CGSize) -> [CGRect] {
         let bounds = CGRect(origin: .zero, size: size)
         guard size.width * size.height > CGFloat(maxUntiledPixelCount) else { return [bounds] }
@@ -62,8 +89,8 @@ nonisolated enum SensitiveRegionDetector {
         for row in 0..<rows {
             for column in 0..<columns {
                 let rect = CGRect(
-                    x: CGFloat(column) * stepX - (column > 0 ? tileOverlap.width / 2 : 0),
-                    y: CGFloat(row) * stepY - (row > 0 ? tileOverlap.height / 2 : 0),
+                    x: CGFloat(column) * stepX - tileOverlap.width / 2,
+                    y: CGFloat(row) * stepY - tileOverlap.height / 2,
                     width: stepX + tileOverlap.width,
                     height: stepY + tileOverlap.height
                 )
@@ -71,6 +98,31 @@ nonisolated enum SensitiveRegionDetector {
             }
         }
         return rects
+    }
+
+    private struct TileHit {
+        let region: SensitiveRegion
+        /// Distance from the hit to the nearest edge of its tile that is a seam (not an image edge).
+        let seamDistance: CGFloat
+    }
+
+    private static func seamDistance(of rect: CGRect, in tile: CGRect, imageBounds: CGRect) -> CGFloat {
+        var distances: [CGFloat] = []
+        if tile.minX > imageBounds.minX { distances.append(rect.minX - tile.minX) }
+        if tile.maxX < imageBounds.maxX { distances.append(tile.maxX - rect.maxX) }
+        if tile.minY > imageBounds.minY { distances.append(rect.minY - tile.minY) }
+        if tile.maxY < imageBounds.maxY { distances.append(tile.maxY - rect.maxY) }
+        return distances.min() ?? .greatestFiniteMagnitude
+    }
+
+    /// Same kind and mostly overlapping: one value seen by two tiles. Neighbouring values whose
+    /// boxes merely touch stay apart.
+    private static func isSameValue(_ lhs: SensitiveRegion, _ rhs: SensitiveRegion) -> Bool {
+        guard lhs.kind == rhs.kind else { return false }
+        let overlap = lhs.rect.intersection(rhs.rect)
+        guard !overlap.isNull else { return false }
+        let smaller = min(lhs.rect.width * lhs.rect.height, rhs.rect.width * rhs.rect.height)
+        return overlap.width * overlap.height >= smaller * 0.5
     }
 
     /// Unpadded regions for one image, in its own top-left pixel space.
@@ -105,22 +157,5 @@ nonisolated enum SensitiveRegionDetector {
     /// `.accurate` boxes sit about a pixel inside the ink; grow by a share of the text height.
     static func padded(_ rect: CGRect, within bounds: CGRect) -> CGRect {
         rect.insetBy(dx: -rect.height * 0.15, dy: -rect.height * 0.2).integral.intersection(bounds)
-    }
-
-    /// Same-kind hits that mostly overlap (one value seen by two tiles, possibly cut in one)
-    /// collapse into their union. Neighbouring values whose padding merely touches stay apart.
-    private static func merge(_ region: SensitiveRegion, into regions: inout [SensitiveRegion]) {
-        func isSameValue(_ other: SensitiveRegion) -> Bool {
-            guard other.kind == region.kind else { return false }
-            let overlap = other.rect.intersection(region.rect)
-            guard !overlap.isNull else { return false }
-            let smaller = min(other.rect.width * other.rect.height, region.rect.width * region.rect.height)
-            return overlap.width * overlap.height >= smaller * 0.5
-        }
-        if let index = regions.firstIndex(where: isSameValue) {
-            regions[index] = SensitiveRegion(kind: region.kind, rect: regions[index].rect.union(region.rect))
-        } else {
-            regions.append(region)
-        }
     }
 }

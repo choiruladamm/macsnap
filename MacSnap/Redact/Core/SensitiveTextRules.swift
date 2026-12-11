@@ -16,14 +16,29 @@ nonisolated enum SensitiveTextRules {
 
     // MARK: - Email
 
-    /// Tolerates one space around domain dots (OCR often reads `example. com`); the TLD must be
-    /// all lower or all upper case so a following sentence isn't pulled in. Skips asset names
-    /// like `icon@2x.png`.
+    /// Plain addresses in any letter case. OCR often reads `example. com`, so a spaced dot is also
+    /// accepted, but only before a common lowercase TLD that isn't followed by more letters
+    /// (`ops@example. com` yes, `ops@example. then` / `dev@team. OK` no). Skips asset names like
+    /// `icon@2x.png`.
     static func emails(in text: String) -> [SensitiveTextMatch] {
-        text.ranges(of: #/[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?: ?\. ?[A-Za-z0-9\-]+)* ?\. ?(?:[a-z]{2,}|[A-Z]{2,})/#)
+        let plain = text.ranges(of: #/[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}/#)
+        let spaced = text.ranges(of: #/[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?: ?\. ?[A-Za-z0-9\-]+)* ?\. ?([a-z]{2,4})(?![A-Za-z])/#)
+            .filter { range in
+                guard text[range].contains(" "), let tld = text[range].split(separator: ".").last else { return false }
+                return spacedEmailTLDs.contains(tld.trimmingCharacters(in: .whitespaces))
+                    && !plain.contains { $0.overlaps(range) }
+            }
+        return (plain + spaced)
             .filter { text[$0].wholeMatch(of: #/.*@\d+(?:\.\d+)?x\..*/#) == nil }
             .map { SensitiveTextMatch(kind: .email, range: $0) }
     }
+
+    private static let spacedEmailTLDs: Set<String> = [
+        "com", "org", "net", "io", "dev", "co", "app", "edu", "gov",
+        "uk", "us", "de", "fr", "nl", "be", "ch", "at", "it", "es", "se", "dk", "fi", "pl", "cz",
+        "ie", "pt", "jp", "cn", "kr", "tw", "hk", "sg", "my", "id", "ph", "th", "vn", "in", "au",
+        "nz", "ca", "br", "mx", "ar", "cl", "za", "ae", "ru", "ua", "tr", "il",
+    ]
 
     // MARK: - Phone
 
@@ -47,41 +62,47 @@ nonisolated enum SensitiveTextRules {
 
     // MARK: - Card
 
-    /// 13–19 digits passing the Luhn check. A digit run (`\d+` groups joined by single spaces or
-    /// dashes) is tried as every span of whole groups, so neighbours like `12/28`, a year or a
-    /// quantity don't hide the card. Card layouts (4-4-4-4, 4-4-4-4-3, Amex 4-6-5, compact) win
-    /// over other spans, then longer, then earlier ones.
+    /// Luhn-valid numbers in a card layout: 4-4-4-4, 4-4-4-4-3, Amex 4-6-5, or 13–19 digits
+    /// compact. Inside a digit run (`\d+` groups joined by single spaces or dashes) a layout only
+    /// counts when its neighbours in the run are card context, not more of a table or ID:
+    /// before it a 1–2 digit quantity (`Qty 1`); after it an expiry month (`12/28`) or a year
+    /// ending the run (`2028`). Tracking numbers, ID rows and phone rows therefore stay out.
     static func cardNumbers(in text: String) -> [SensitiveTextMatch] {
         var accepted: [Range<String.Index>] = []
         for run in text.ranges(of: #/\d+(?:[ \-]\d+)*/#) {
             let groups = text[run].ranges(of: #/\d+/#)
-            var spans: [(range: Range<String.Index>, digits: Int, isCardLayout: Bool)] = []
-            for first in groups.indices {
-                var lengths: [Int] = []
-                for last in first..<groups.count {
-                    lengths.append(text.distance(from: groups[last].lowerBound, to: groups[last].upperBound))
-                    let digits = lengths.reduce(0, +)
-                    if digits > 19 { break }
-                    guard digits >= 13 else { continue }
+            let lengths = groups.map { text.distance(from: $0.lowerBound, to: $0.upperBound) }
+            for layout in cardLayouts {
+                for first in groups.indices where first + layout.count <= groups.count {
+                    let last = first + layout.count - 1
+                    guard Array(lengths[first...last]) == layout else { continue }
                     let range = groups[first].lowerBound..<groups[last].upperBound
-                    spans.append((range, digits, cardLayouts.contains(lengths)))
+                    guard !accepted.contains(where: { $0.overlaps(range) }),
+                          first == 0 || (first == 1 && lengths[0] <= 2),
+                          last == groups.count - 1 || isCardSuffix(groups[(last + 1)...], in: text),
+                          !isInsideLargerNumber(range, in: text),
+                          isLuhnValid(text[range].filter(\.isASCIIDigit)) else { continue }
+                    accepted.append(range)
                 }
-            }
-            spans.sort { lhs, rhs in
-                if lhs.isCardLayout != rhs.isCardLayout { return lhs.isCardLayout }
-                if lhs.digits != rhs.digits { return lhs.digits > rhs.digits }
-                return lhs.range.lowerBound < rhs.range.lowerBound
-            }
-            for span in spans where !accepted.contains(where: { $0.overlaps(span.range) })
-                && !isInsideLargerNumber(span.range, in: text)
-                && isLuhnValid(text[span.range].filter(\.isASCIIDigit)) {
-                accepted.append(span.range)
             }
         }
         return accepted.map { SensitiveTextMatch(kind: .cardNumber, range: $0) }
     }
 
-    private static let cardLayouts: Set<[Int]> = Set([[4, 4, 4, 4], [4, 4, 4, 4, 3], [4, 6, 5]] + (13...19).map { [$0] })
+    /// Longest first, so a 19-digit 4-4-4-4-3 wins over its 4-4-4-4 prefix.
+    private static let cardLayouts: [[Int]] = ([[4, 4, 4, 4, 3], [4, 4, 4, 4], [4, 6, 5]] + (13...19).map { [$0] })
+        .sorted { $0.reduce(0, +) > $1.reduce(0, +) }
+
+    /// The groups after a card in its digit run: one expiry month followed by `/`, or one
+    /// trailing year (19xx/20xx).
+    private static func isCardSuffix(_ rest: ArraySlice<Range<String.Index>>, in text: String) -> Bool {
+        guard rest.count == 1, let group = rest.first else { return false }
+        let digits = text[group]
+        if digits.count <= 2 {
+            return group.upperBound < text.endIndex && text[group.upperBound] == "/"
+        }
+        return digits.wholeMatch(of: #/(?:19|20)\d{2}/#) != nil
+    }
 
     static func isLuhnValid(_ digits: String) -> Bool {
         let values = digits.compactMap(\.wholeNumberValue)
@@ -148,21 +169,21 @@ nonisolated enum SensitiveTextRules {
         for range in prefixed.flatMap({ text.ranges(of: $0) }) where !known.contains(where: { $0.overlaps(range) }) {
             known.append(range)
         }
-        let generic = text.ranges(of: #/[A-Za-z0-9_\-+=]{32,}/#).filter { range in
+        let generic = text.ranges(of: #/[A-Za-z0-9_\-+\/=]{32,}/#).filter { range in
             !known.contains { $0.overlaps(range) } && isHighEntropyToken(text[range])
         }
         return (known + generic).map { SensitiveTextMatch(kind: .apiKey, range: $0) }
     }
 
-    /// Random-looking: upper, lower and at least 3 digits (≥ 8%), no lowercase run of 6+
-    /// (camelCase words, paths), and ≥ 4 bits/char Shannon entropy. Excludes hex hashes and
-    /// code identifiers like `makeCompositionInstructionV2ForTrack`.
+    /// Random-looking: upper and lower case and a digit, ≥ 4 bits/char Shannon entropy, and not
+    /// made of words. Word-likeness rejects code identifiers (`makeCompositionInstructionV2`),
+    /// paths (`/Users/…`, `src/components/…`) and constants; hex hashes and UUIDs lack mixed case.
     static func isHighEntropyToken(_ token: Substring) -> Bool {
-        let digitCount = token.filter(\.isASCIIDigit).count
         guard token.contains(where: \.isUppercase),
               token.contains(where: \.isLowercase),
-              digitCount >= max(3, token.count * 8 / 100),
-              !token.contains(#/[a-z]{6,}/#) else { return false }
+              token.contains(where: \.isASCIIDigit),
+              !isPathLike(token),
+              wordCoverage(token) < 0.5 else { return false }
         var counts: [Character: Int] = [:]
         for character in token { counts[character, default: 0] += 1 }
         let length = Double(token.count)
@@ -171,6 +192,24 @@ nonisolated enum SensitiveTextRules {
             return sum - p * log2(p)
         }
         return entropy >= 4.0
+    }
+
+    /// Share of characters in word-shaped runs (`Word`, `word`) of four or more letters. Random
+    /// base62/base64 keeps this low; camelCase identifiers are mostly words.
+    static func wordCoverage(_ token: Substring) -> Double {
+        let wordCharacters = token.ranges(of: #/[A-Z]?[a-z]{3,}/#)
+            .map { token.distance(from: $0.lowerBound, to: $0.upperBound) }
+            .filter { $0 >= 4 }
+            .reduce(0, +)
+        return Double(wordCharacters) / Double(max(1, token.count))
+    }
+
+    /// Starts with `/` or has an all-lowercase segment between slashes (`src`, `index`).
+    /// Base64 secrets with `/` (`wJalrXUtnFEMI/K7MDENG/…`) have mixed-case segments.
+    private static func isPathLike(_ token: Substring) -> Bool {
+        guard token.contains("/") else { return false }
+        return token.hasPrefix("/")
+            || token.split(separator: "/").contains { $0.count >= 3 && $0.allSatisfy(\.isLowercase) }
     }
 
     /// True when the match is a fragment of a longer number, decimal or grouped amount
