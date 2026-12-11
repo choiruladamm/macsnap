@@ -149,6 +149,9 @@ final class RecordingCountdownController {
         panel.centerAnchor = targetCenter
         panel.anchorBounds = bounds.insetBy(dx: 16, dy: 16)
         panel.contentView = hostingView
+        panel.onKeyChange = { isKey in
+            model.isKeyboardFocused = isKey
+        }
         panel.setFrame(panel.frame, display: false)
         panel.orderFrontRegardless()
         panel.makeKey()
@@ -171,9 +174,21 @@ final class CountdownPanel: NSPanel {
     /// before SwiftUI reports its real size; AppKit would otherwise grow it from the top-left, off centre.
     var centerAnchor: CGPoint?
     var anchorBounds: CGRect?
+    /// Called when the panel gains or loses key status, so the hint only promises Return/Esc while they work.
+    var onKeyChange: ((Bool) -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func becomeKey() {
+        super.becomeKey()
+        onKeyChange?(true)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        onKeyChange?(false)
+    }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         guard let centerAnchor else {

@@ -6,7 +6,7 @@ struct RecordingHUDStatusView: View {
     let elapsedTime: String
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isDimmed = false
+    @State private var isPulsed = false
 
     var body: some View {
         HStack(spacing: 7) {
@@ -20,7 +20,8 @@ struct RecordingHUDStatusView: View {
                 Circle()
                     .fill(status == .recording ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                     .frame(width: 8, height: 8)
-                    .opacity(status == .recording && isDimmed ? 0.35 : 1)
+                    // Pulse by size at full opacity: fading to 35% over the dark glass read as maroon.
+                    .scaleEffect(status == .recording && isPulsed ? 0.7 : 1)
                 Text(elapsedTime)
                     .monospacedDigit()
                     .foregroundStyle(status == .paused ? .secondary : .primary)
@@ -32,11 +33,11 @@ struct RecordingHUDStatusView: View {
         .accessibilityLabel(accessibilityText)
         .task(id: status == .recording && !reduceMotion) {
             guard status == .recording, !reduceMotion else {
-                isDimmed = false
+                isPulsed = false
                 return
             }
             withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                isDimmed = true
+                isPulsed = true
             }
         }
     }

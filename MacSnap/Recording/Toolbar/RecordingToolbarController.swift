@@ -135,6 +135,9 @@ final class RecordingToolbarController {
         panel.isReleasedWhenClosed = false
         panel.setAccessibilityLabel("Recording toolbar")
         panel.contentView = hostingView
+        panel.onKeyChange = { [weak self] isKey in
+            self?.sessionModel.isPanelKey = isKey
+        }
 
         resizeObservation = NotificationCenter.default.addObserver(
             forName: NSWindow.didResizeNotification,

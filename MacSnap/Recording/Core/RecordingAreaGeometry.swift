@@ -217,7 +217,9 @@ nonisolated enum RecordingAreaGeometry {
         return CGPoint(x: x.rounded(), y: y.rounded())
     }
 
-    /// Places the live pixel size pill near the top-right corner of `selection`, clamped inside `bounds`.
+    /// Places the live pixel size pill above the top-right corner of `selection`, or just inside its top edge
+    /// when there's no room above. Clamped inside `bounds`; callers pass the screen's `visibleFrame` so the pill
+    /// never lands on the menu bar.
     static func sizePillOrigin(
         pillSize: CGSize,
         selection: CGRect,

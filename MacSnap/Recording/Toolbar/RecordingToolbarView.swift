@@ -42,7 +42,7 @@ struct RecordingToolbarView: View {
             Button("Close", systemImage: "xmark", action: actions.onClose)
                 .labelStyle(.iconOnly)
                 .buttonStyle(RecordingHUDButtonStyle())
-                .help("Close recording toolbar (Esc)")
+                .help(state.isKeyboardFocused ? "Close recording toolbar (Esc)" : "Close recording toolbar")
                 .accessibilityLabel("Close recording toolbar")
                 .padding(.leading, 6)
 
@@ -152,7 +152,7 @@ struct RecordingToolbarView: View {
                 }
             }
             .buttonStyle(RecordingPrimaryActionButtonStyle())
-            .help("Start \(state.mode.title.lowercased()) recording (Return)")
+            .help("Start \(state.mode.title.lowercased()) recording\(state.isKeyboardFocused ? " (Return)" : "")")
             .accessibilityLabel("Start recording")
             .padding(.trailing, 7)
         }

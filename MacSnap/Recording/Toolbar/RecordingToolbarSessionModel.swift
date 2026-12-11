@@ -11,6 +11,8 @@ final class RecordingToolbarSessionModel {
     private(set) var microphoneAvailability: RecordingMicrophoneAvailability
     private(set) var availableMicrophones: [RecordingAudioInputDevice]
     private(set) var diskSpaceStatus: RecordingDiskSpaceStatus
+    /// Mirrors the panel's key status; Esc/Return only reach the toolbar while it is key.
+    var isPanelKey = false
 
     @ObservationIgnored private let authorizationStatusProvider: () -> AVAuthorizationStatus
     @ObservationIgnored private let devicesProvider: () -> [RecordingAudioInputDevice]

@@ -64,6 +64,7 @@ final class RecordingAreaOverlayController {
                 scaleFactor: Double(screen.backingScaleFactor),
                 showsHint: screen == mouseScreen,
                 hasLastArea: hasLastArea,
+                visibleBounds: screen.visibleFrame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY),
                 onBeginInteraction: { [weak self] in
                     self?.activateScreen(at: index)
                 },

@@ -16,4 +16,6 @@ nonisolated struct RecordingToolbarState: Equatable, Sendable {
     var hideDesktopIcons = false
     var showKeyboardShortcuts = false
     var diskSpaceStatus: RecordingDiskSpaceStatus = .sufficient
+    /// The toolbar panel is the key window, so Esc and Return reach it. Tooltips only name those keys then.
+    var isKeyboardFocused = true
 }

@@ -10,6 +10,7 @@ struct RecordingCountdownHostView: View {
             remaining: model.remaining,
             total: model.total,
             ringProgress: model.ringProgress,
+            isKeyboardFocused: model.isKeyboardFocused,
             onStartNow: onStartNow
         )
     }

@@ -8529,6 +8529,8 @@ private func renderRecordingStartScreenshots(to dir: URL) throws {
 private func renderOffscreenAreaSelection(
     size: CGSize,
     appearance: NSAppearance.Name,
+    selection: CGRect = CGRect(x: 150, y: 120, width: 520, height: 292.5),
+    menuBarHeight: Double? = nil,
     to url: URL
 ) throws {
     let app = NSApplication.shared
@@ -8580,12 +8582,35 @@ private func renderOffscreenAreaSelection(
     backdropHost.appearance = nsAppearance
     container.addSubview(backdropHost)
 
-    let selection = CGRect(x: 150, y: 120, width: 520, height: 292.5)
+    // Mock menu bar strip with a clock, so the size pill's clearance from it is visible.
+    var visibleBounds: CGRect?
+    if let menuBarHeight {
+        let menuBar = HStack {
+            Text("Finder").fontWeight(.semibold)
+            Text("File")
+            Text("Edit")
+            Spacer()
+            Text("Thu 11 Dec  9:41")
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 14)
+        .frame(width: size.width, height: menuBarHeight)
+        .background(.bar)
+        .environment(\.colorScheme, colorScheme)
+        let menuBarHost = NSHostingView(rootView: menuBar)
+        menuBarHost.frame = CGRect(x: 0, y: size.height - menuBarHeight, width: size.width, height: menuBarHeight)
+        menuBarHost.appearance = nsAppearance
+        container.addSubview(menuBarHost)
+        visibleBounds = CGRect(x: 0, y: 0, width: size.width, height: size.height - menuBarHeight)
+    }
+
     let canvas = RecordingAreaCanvasView(
         frame: container.bounds,
         scaleFactor: 2.0,
         showsHint: true,
         hasLastArea: true,
+        visibleBounds: visibleBounds,
         initialSelection: selection,
         forceMaterialForOffscreen: true
     )
@@ -14962,6 +14987,134 @@ private func testSensitiveRegionDetectorIssue96() async throws {
     }
 }
 
+// MARK: - Recording chrome polish (#104): key-aware shortcut copy, size pill vs menu bar, countdown hint, HUD
+
+private func testRecordingChromeIssue104(screenshotDir: URL?) throws {
+    print("Running testRecordingChromeIssue104...")
+
+    // 1. Size pill stays inside the visible frame (below a 37 pt menu bar) for every selection top near the top edge.
+    do {
+        let frame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 863)
+        let pillSize = CGSize(width: 92, height: 22)
+        var overlapsWithFullFrame = false
+        for top in stride(from: 700.0, through: 900.0, by: 4.0) {
+            let selection = CGRect(x: 300, y: 300, width: 600, height: top - 300)
+            let origin = RecordingAreaGeometry.sizePillOrigin(pillSize: pillSize, selection: selection, in: visible)
+            let pill = CGRect(origin: origin, size: pillSize)
+            check(pill.maxY <= visible.maxY && visible.contains(pill), "#104: size pill stays under the menu bar (selection top \(top), pill \(pill))")
+            if pill.minY < selection.maxY {
+                check(selection.contains(pill), "#104: pill moved inside the selection when there's no room above (top \(top))")
+            }
+            let old = RecordingAreaGeometry.sizePillOrigin(pillSize: pillSize, selection: selection, in: frame)
+            if old.y + pillSize.height > visible.maxY { overlapsWithFullFrame = true }
+        }
+        check(overlapsWithFullFrame, "#104: clamping to the full screen frame put the pill on the menu bar (bug reproduced)")
+
+        let roomy = CGRect(x: 300, y: 200, width: 600, height: 400)
+        let above = RecordingAreaGeometry.sizePillOrigin(pillSize: pillSize, selection: roomy, in: visible)
+        checkApprox(Double(above.y), Double(roomy.maxY) + 12, "#104: pill still sits above the selection when there's room")
+    }
+
+    // 2. Shortcut copy only promises Esc/Return while the panel is key.
+    check(RecordingToolbarState().isKeyboardFocused, "#104: toolbar state defaults to keyboard-focused copy")
+    check(RecordingCountdownView.hintText(isKeyboardFocused: true).contains("Return")
+          && RecordingCountdownView.hintText(isKeyboardFocused: true).contains("Esc"), "#104: key countdown hint names Return and Esc")
+    check(!RecordingCountdownView.hintText(isKeyboardFocused: false).contains("Return")
+          && !RecordingCountdownView.hintText(isKeyboardFocused: false).contains("Esc"), "#104: non-key countdown hint names no keys")
+
+    // 3. Panels report key changes (becomeKey/resignKey are AppKit callbacks; called directly here, never shown).
+    do {
+        _ = NSApplication.shared
+        var toolbarEvents: [Bool] = []
+        let toolbarPanel = RecordingToolbarPanel(contentRect: CGRect(x: 0, y: 0, width: 10, height: 10),
+                                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        toolbarPanel.onKeyChange = { toolbarEvents.append($0) }
+        toolbarPanel.becomeKey()
+        toolbarPanel.resignKey()
+        check(toolbarEvents == [true, false], "#104: toolbar panel reports become/resign key (got \(toolbarEvents))")
+
+        let model = RecordingCountdownModel(remaining: 3, total: 3)
+        let countdownPanel = CountdownPanel(contentRect: CGRect(x: 0, y: 0, width: 10, height: 10),
+                                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        countdownPanel.onKeyChange = { model.isKeyboardFocused = $0 }
+        check(!model.isKeyboardFocused, "#104: countdown model starts not key")
+        countdownPanel.becomeKey()
+        check(model.isKeyboardFocused, "#104: countdown model follows panel key status")
+        countdownPanel.resignKey()
+        check(!model.isKeyboardFocused, "#104: countdown model drops key copy when the panel resigns key")
+    }
+
+    // 4. Restart symbol exists on this system (SF Symbols 6, macOS 15+).
+    check(NSImage(systemSymbolName: "arrow.trianglehead.counterclockwise", accessibilityDescription: nil) != nil,
+          "#104: restart SF Symbol exists")
+
+    guard let screenshotDir else { return }
+    try FileManager.default.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+
+    for (appearance, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+        let isDark = suffix == "dark"
+        let backdrop = LinearGradient(
+            colors: isDark
+                ? [Color(red: 0.12, green: 0.15, blue: 0.22), Color(red: 0.18, green: 0.16, blue: 0.28)]
+                : [Color(red: 0.78, green: 0.85, blue: 0.94), Color(red: 0.88, green: 0.84, blue: 0.93)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+
+        let toolbar = ZStack {
+            backdrop
+            RecordingToolbarView(state: RecordingToolbarState(mode: .area, isMicrophoneEnabled: true, microphoneLevel: 0.4))
+                .environment(\.recordingSurfaceUsesMaterial, true)
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        }
+        try renderOffscreenView(toolbar, size: CGSize(width: 740, height: 104), appearance: appearance,
+                                to: screenshotDir.appending(path: "toolbar-\(suffix).png"))
+
+        // Countdown over half white document / half dark photo, so the hint is checked on both.
+        for (isKey, name) in [(true, "countdown"), (false, "countdown-not-key")] {
+            let countdown = ZStack {
+                HStack(spacing: 0) {
+                    Color.white.overlay {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Quarterly report").font(.title3.bold()).foregroundStyle(.black)
+                            ForEach(0..<9, id: \.self) { _ in
+                                RoundedRectangle(cornerRadius: 3).fill(Color.black.opacity(0.18)).frame(height: 8)
+                            }
+                        }
+                        .padding(18)
+                    }
+                    LinearGradient(colors: [Color(red: 0.05, green: 0.07, blue: 0.12), Color(red: 0.32, green: 0.22, blue: 0.14)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                RecordingCountdownView(remaining: 2, total: 3, ringProgress: 0.6, isKeyboardFocused: isKey)
+                    .environment(\.recordingSurfaceUsesMaterial, true)
+                    .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
+            }
+            try renderOffscreenView(countdown, size: CGSize(width: 460, height: 280), appearance: appearance,
+                                    to: screenshotDir.appending(path: "\(name)-\(suffix).png"))
+        }
+
+        let hud = ZStack {
+            backdrop
+            RecordingHUDView(status: .recording, elapsedTime: "0:42", stopShortcut: "⌥⇧X", hideShortcut: "⌥⇧H")
+                .environment(\.recordingSurfaceUsesMaterial, true)
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+        }
+        try renderOffscreenView(hud, size: CGSize(width: 440, height: 90), appearance: appearance,
+                                to: screenshotDir.appending(path: "hud-\(suffix).png"))
+
+        // Selection touching the top of the screen: pill moves inside it, under the menu bar.
+        try renderOffscreenAreaSelection(
+            size: CGSize(width: 820, height: 500),
+            appearance: appearance,
+            selection: CGRect(x: 150, y: 150, width: 520, height: 350),
+            menuBarHeight: 28,
+            to: screenshotDir.appending(path: "area-top-edge-\(suffix).png")
+        )
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -14981,6 +15134,10 @@ struct RecordingCoreTestRunner {
         var postStopScreenshotDir: URL?
         var libraryEditorScreenshotDir: URL?
         var editorLayoutScreenshotDir: URL?
+        var recordingChromeScreenshotDir: URL?
+        if let flagIndex = args.firstIndex(of: "--save-recording-chrome-screenshots"), flagIndex + 1 < args.count {
+            recordingChromeScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -15057,6 +15214,7 @@ struct RecordingCoreTestRunner {
             try await testPausedSegmentSecondReviewIssue47()
             try await testRecordingStartIssue48(screenshotDir: recordingStartScreenshotDir)
             try testToolbarMenuStateIssue80(screenshotDir: toolbarMenuStateScreenshotDir)
+            try testRecordingChromeIssue104(screenshotDir: recordingChromeScreenshotDir)
             try await testCleanRecordingsIssue49(screenshotDir: cleanRecordingsScreenshotDir)
             try await testIssue49ReviewExtras()
             try await testShortcutOverlayIssue51(screenshotDir: shortcutOverlayScreenshotDir)
