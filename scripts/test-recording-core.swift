@@ -17110,9 +17110,27 @@ private func testPostStopExportUsesSavedEditsIssue123(screenshotDir: URL?) async
         model.startExport()
         _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
         check(captured.withLock { $0 != nil && $0?.edits?.segments == nil }, "#123: different zoom style in card -> zoom replanned for this export")
+        check(model.exportOptionsFootnote.hasPrefix("Zoom is replanned"), "#123: footnote warns edited zooms aren't used after a zoom style change (got '\(model.exportOptionsFootnote)')")
         check(captured.withLock { $0?.edits?.trimRange } == project.trimRange, "#123: trim still applies after zoom style change")
 
         check((try? Data(contentsOf: projectURL)) == projectBytes, "#123: card option changes never rewrite the edit file")
+    }
+
+    // 2b. A custom frame switched off in the editor is still the one used when the card turns the frame on.
+    do {
+        var offFrame = customFrame
+        offFrame.isEnabled = false
+        var offProject = project
+        offProject.frameStyle = offFrame
+        try offProject.saveAtomically(to: projectURL)
+        let captured = PostStopExportCapture()
+        let model = capturingModel(for: masterURL, into: captured)
+        check(!model.frameStyleEnabled, "#123: custom frame switched off in editor -> card toggle starts off")
+        model.frameStyleEnabled = true
+        model.startExport()
+        _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
+        check(captured.withLock { $0?.config.frameStyle } == customFrame, "#123: card turns frame on -> project's own (disabled) frame style, not framedDefault")
+        try project.saveAtomically(to: projectURL)
     }
 
     // 3. Frames: the card export matches the editor export of the same project.

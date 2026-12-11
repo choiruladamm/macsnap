@@ -204,9 +204,11 @@ final class RecordingPostStopModel {
 
     /// Footnote in the export options popover: where the starting values come from.
     var exportOptionsFootnote: String {
-        hasSavedEdits
-            ? "Starts from this recording’s edits.\nChanges here apply to this export only."
-            : "Defaults come from Settings → Recording."
+        guard hasSavedEdits else { return "Defaults come from Settings → Recording." }
+        if editedZoomStyle != nil, zoomStyle != editedZoomStyle {
+            return "Zoom is replanned for this style; your edited zooms aren’t used.\nChanges here apply to this export only."
+        }
+        return "Starts from this recording’s edits.\nChanges here apply to this export only."
     }
 
     /// Zoom segments and trim from the saved edits, or `nil` to plan zoom from the event log.
@@ -346,9 +348,11 @@ final class RecordingPostStopModel {
         var config = effectiveConfig
         config.codec = codec
         config.resolution = resolution
-        // Turning the frame on keeps the recording's own frame when it has one.
-        let savedFrame = editProject?.frameStyle ?? .none
-        config.frameStyle = frameStyleEnabled ? (savedFrame.isEnabled ? savedFrame : .framedDefault) : .none
+        // Turning the frame on keeps the recording's own frame style, even if it was switched off in the editor.
+        // With no saved style this is `.framedDefault` (`.none` only differs by `isEnabled`).
+        var frame = editProject?.frameStyle ?? .none
+        frame.isEnabled = true
+        config.frameStyle = frameStyleEnabled ? frame : .none
         let edits = exportEdits
 
         let masterURL = masterVideoURL
