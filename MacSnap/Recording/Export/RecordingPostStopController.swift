@@ -6,22 +6,47 @@ import SwiftUI
 ///
 /// If a new recording finishes while an earlier export is still running, the running export is
 /// detached to finish in the background and post its completion notification instead of being cancelled.
+///
+/// Closing the card fades it out. Opening the editor from the card opens the editor first and fades
+/// the card once the editor window is on screen, so there is never an empty gap between the two.
+/// With Reduce Motion the card hides without a fade, still only after the editor is up.
+/// The fade runs on the card's content layer, so Core Animation finishes it even while the main
+/// thread is busy (the editor loading its recording); a window `alphaValue` fade would freeze.
 final class RecordingPostStopController {
     private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "recording")
     static let shared = RecordingPostStopController()
 
-    private var panel: RecordingPostStopPanel?
+    private var panel: NSPanel?
     private(set) var model: RecordingPostStopModel?
     private var detachedModels: [UUID: RecordingPostStopModel] = [:]
     private var latestLookupTask: Task<Void, Never>?
-    private let panelBuilder: (RecordingPostStopModel) -> RecordingPostStopPanel?
+    /// The card that is fading out (or waiting for the editor window), if any. At most one at a time.
+    private var closingPanel: NSPanel?
+    private var closingPanelHadShadow = false
+    private var closingTask: Task<Void, Never>?
+    private let panelBuilder: (RecordingPostStopModel) -> NSPanel?
+    private let editorOpener: (URL) -> Void
+    private let isEditorOnScreen: () -> Bool
+    private let reduceMotion: () -> Bool
+
+    static let fadeOutDuration = 0.18
+    /// Longest the card waits for the editor window before it closes anyway.
+    static let editorHandoffTimeout: Duration = .milliseconds(800)
 
     var detachedExportCount: Int {
         detachedModels.count
     }
 
-    init(panelBuilder: ((RecordingPostStopModel) -> RecordingPostStopPanel?)? = nil) {
+    init(
+        panelBuilder: ((RecordingPostStopModel) -> NSPanel?)? = nil,
+        editorOpener: @escaping (URL) -> Void = { RecordingEditorCoordinator.shared.open(masterVideoURL: $0) },
+        isEditorOnScreen: @escaping () -> Bool = { WindowActivation.isWindowOnScreen(windowID: RecordingEditorWindow.id) },
+        reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    ) {
         self.panelBuilder = panelBuilder ?? Self.makePanel
+        self.editorOpener = editorOpener
+        self.isEditorOnScreen = isEditorOnScreen
+        self.reduceMotion = reduceMotion
     }
 
     func present(
@@ -38,6 +63,8 @@ final class RecordingPostStopController {
             return
         }
 
+        // A new card replaces the old one at the same corner: no fade, so two translucent cards never overlap.
+        finishClosingPanel()
         // Detach any running export so opening a new post-stop panel never kills an in-flight export.
         panel?.orderOut(nil)
         panel = nil
@@ -55,6 +82,14 @@ final class RecordingPostStopController {
             guard let self, let weakModel else { return }
             self.detachPanelToBackgroundIfActive(weakModel)
         }
+        let editorOpener = editorOpener
+        let onOpenEditor: (URL) -> Void = { [weak self] url in
+            guard let self, let weakModel else {
+                editorOpener(url)
+                return
+            }
+            self.handOffPanelToEditor(weakModel, url: url)
+        }
 
         let postStopModel: RecordingPostStopModel
         if let exportRunner {
@@ -64,6 +99,7 @@ final class RecordingPostStopController {
                 defaultConfig: defaultConfig,
                 exportRunner: exportRunner,
                 notify: notify ?? { title, body in Notifier.post(title, body: body) },
+                onOpenEditor: onOpenEditor,
                 onDetachToBackground: onDetachToBackground,
                 onDismiss: onDismiss
             )
@@ -73,6 +109,7 @@ final class RecordingPostStopController {
                 eventLog: eventLog,
                 defaultConfig: defaultConfig,
                 notify: notify ?? { title, body in Notifier.post(title, body: body) },
+                onOpenEditor: onOpenEditor,
                 onDetachToBackground: onDetachToBackground,
                 onDismiss: onDismiss
             )
@@ -126,6 +163,7 @@ final class RecordingPostStopController {
 
         model?.cancelExport()
         model?.cancelNonExportTasks()
+        finishClosingPanel()
         panel?.orderOut(nil)
         panel = nil
         model = nil
@@ -137,27 +175,88 @@ final class RecordingPostStopController {
         }
     }
 
-    func dismiss() {
-        model?.cancelExport()
-        model?.cancelNonExportTasks()
-        panel?.orderOut(nil)
-        panel = nil
-        model = nil
-    }
-
     private func dismissPanelIfActive(_ target: RecordingPostStopModel) {
         guard model === target else { return }
-        panel?.orderOut(nil)
+        close(panel, waitingForEditor: false)
         panel = nil
         model = nil
     }
 
     private func detachPanelToBackgroundIfActive(_ target: RecordingPostStopModel) {
         guard model === target else { return }
-        panel?.orderOut(nil)
+        close(panel, waitingForEditor: false)
         panel = nil
         model = nil
         detachOrCleanup(target)
+    }
+
+    /// Opens the editor first, then closes the card once the editor window is on screen.
+    private func handOffPanelToEditor(_ target: RecordingPostStopModel, url: URL) {
+        editorOpener(url)
+        guard model === target else { return }
+        close(panel, waitingForEditor: true)
+        panel = nil
+        model = nil
+    }
+
+    /// Fades `panel` out and orders it out at the end, or hides it at once with Reduce Motion.
+    /// With `waitingForEditor`, the card stays up until the editor window is on screen. The model is
+    /// already closing (`RecordingPostStopModel.isClosing`), so clicks and keys on it do nothing.
+    private func close(_ panel: NSPanel?, waitingForEditor: Bool) {
+        finishClosingPanel()
+        guard let panel else { return }
+        closingPanel = panel
+        closingPanelHadShadow = panel.hasShadow
+        guard waitingForEditor else {
+            fadeOut(panel)
+            return
+        }
+        let isEditorOnScreen = isEditorOnScreen
+        closingTask = Task { [weak self] in
+            // ponytail: polls every frame for at most `editorHandoffTimeout`, only during a handoff;
+            // switch to a window notification if the editor ever exposes one.
+            let deadline = ContinuousClock.now + Self.editorHandoffTimeout
+            while !isEditorOnScreen(), ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(16))
+                if Task.isCancelled { return }
+            }
+            guard let self, self.closingPanel === panel else { return }
+            self.closingTask = nil
+            self.fadeOut(panel)
+        }
+    }
+
+    private func fadeOut(_ panel: NSPanel) {
+        guard !reduceMotion(), let content = panel.contentView else {
+            finishClosingPanel()
+            return
+        }
+        // A layer-backed view's alpha animates as a Core Animation `opacity` animation in the render
+        // server. The window shadow can't follow it, so it goes first instead of lingering after the card.
+        content.wantsLayer = true
+        panel.hasShadow = false
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Self.fadeOutDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            content.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                // A newer close or present already finished this panel.
+                guard let self, self.closingPanel === panel else { return }
+                self.finishClosingPanel()
+            }
+        }
+    }
+
+    /// Orders the closing card out right away and restores it to a fully visible, clickable state.
+    private func finishClosingPanel() {
+        closingTask?.cancel()
+        closingTask = nil
+        guard let panel = closingPanel else { return }
+        closingPanel = nil
+        panel.orderOut(nil)
+        panel.contentView?.alphaValue = 1
+        panel.hasShadow = closingPanelHadShadow
     }
 
     private func detachOrCleanup(_ target: RecordingPostStopModel) {
@@ -172,7 +271,7 @@ final class RecordingPostStopController {
         }
     }
 
-    private static func makePanel(for model: RecordingPostStopModel) -> RecordingPostStopPanel {
+    static func makePanel(for model: RecordingPostStopModel) -> RecordingPostStopPanel {
         let hostingView = NSHostingView(rootView: RecordingPostStopView(model: model))
         // The card's size follows its phase; the panel keeps its bottom-right corner (see `RecordingPostStopPanel`).
         hostingView.sizingOptions = [.minSize, .maxSize]

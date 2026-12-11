@@ -51,6 +51,13 @@ enum WindowActivation {
         matchingWindow(for: windowID, includeHidden: false) != nil
     }
 
+    /// True when a standard window matching `windowID` is actually on screen: visible, not in the Dock,
+    /// and on the active Space (a window on another Space or mid-deminiaturize doesn't count yet).
+    static func isWindowOnScreen(windowID: String) -> Bool {
+        guard let window = matchingWindow(for: windowID, includeHidden: false) else { return false }
+        return window.isVisible && !window.isMiniaturized && window.isOnActiveSpace
+    }
+
     /// Pure window-identifier matcher covering SwiftUI's scene ID prefixes and both Settings identifier forms.
     nonisolated static func matchesWindow(identifier: String?, windowID: String) -> Bool {
         guard let identifier, !identifier.isEmpty else { return false }
