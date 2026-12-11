@@ -21,19 +21,23 @@ Input was driven by `driver/drive.swift`: minimum-jerk cursor moves along slight
 
 The zoom style at record time does not change the log; `scripts/zoom-metrics.swift` plans every log under both styles.
 
-## Baseline (main at 8116d9d, zoom 1.8×, medium)
+## Metrics (zoom 1.8×, medium)
 
-| File | Follow zoomed | Clicks zoomed | Follow cursor off frame | Clicks cursor off frame | Follow moves/min | Clicks moves/min |
-|---|---|---|---|---|---|---|
-| 01 | 92% | 57% | 8% | 8% | 3.1 | 15.6 |
-| 02 | 91% | 52% | 9% | 0% | 3.6 | 7.3 |
-| 03 | 94% | 51% | 0% | 0% | 2.5 | 14.8 |
-| 04 | 93% | 47% | 0% | 5% | 15.1 | 16.5 |
-| 05 | 92% | 73% | 7% | 0% | 3.5 | 3.5 |
-| 06 | 18% | 11% | 0% | 0% | 4.3 | 4.3 |
-| 07 | 93% | 61% | 0% | 0% | 7.6 | 13.6 |
-| 08 | 46% | 17% | 0% | 0% | 12.5 | 6.2 |
-| 09 | 0% | 0% | – | – | 0 | 0 |
-| 10 | 44% | 33% | 0% | 0% | 7.5 | 6.4 |
+`scripts/zoom-metrics.swift` prints, per log and style: zoomed share of the recording, camera moves per minute (every zoom-in, pan and zoom-out counts), cursor off frame while zoomed (60 Hz ticks where the cursor sits outside the camera rect), clicks outside the camera rect at the moment of the click, mean hold from the last action to each zoom-out, and pumps (full-frame stretches under 1 s between two zoomed stretches).
 
-"Cursor off frame" counts 60 Hz ticks while zoomed in where the cursor sits outside the camera rect.
+Before is main at 4fb8c12; after is #127 (planner logic: motion never opens a Follow zoom, ~1.2 s hold, smaller bridges, anti-pump pass, double-click and right-click framing, Clicks only keeps the cursor).
+
+| File | Follow zoomed | Clicks zoomed | Follow cursor off frame | Clicks cursor off frame | Follow moves/min | Clicks moves/min | Follow mean hold | Clicks mean hold | Clicks outside frame (F/C) |
+|---|---|---|---|---|---|---|---|---|---|
+| 01 | 92% → 60% | 57% → 51% | 8% → 0% | 8% → 2% | 3.1 → 15.6 | 15.6 → 15.6 | 6.38s → 1.87s | 1.37s → 1.18s | 0/0 → 0/0 |
+| 02 | 91% → 59% | 53% → 59% | 9% → 0% | 0% → 0% | 3.6 → 3.6 | 7.3 → 3.6 | 6.68s → 1.20s | 1.08s → 1.20s | 0/0 → 0/0 |
+| 03 | 93% → 49% | 53% → 48% | 0% → 0% | 0% → 0% | 2.5 → 14.8 | 14.8 → 14.8 | 4.68s → 1.20s | 1.56s → 1.20s | 0/0 → 0/0 |
+| 04 | 93% → 49% | 48% → 49% | 0% → 0% | 5% → 4% | 15.1 → 12.3 | 16.5 → 13.7 | 10.20s → 1.20s | 1.21s → 1.20s | 0/0 → 0/0 |
+| 05 | 91% → 72% | 74% → 72% | 6% → 0% | 0% → 0% | 3.5 → 3.5 | 3.5 → 3.5 | 4.36s → 1.20s | 1.73s → 1.20s | 0/0 → 0/0 |
+| 06 | 18% → 10% | 11% → 10% | 0% → 0% | 0% → 0% | 4.3 → 4.3 | 4.3 → 4.3 | 1.91s → 1.20s | 1.58s → 1.20s | 0/0 → 0/0 |
+| 07 | 93% → 61% | 62% → 62% | 0% → 0% | 0% → 2% | 7.6 → 10.6 | 13.6 → 12.1 | 4.03s → 1.43s | 1.55s → 1.57s | 0/0 → 0/0 |
+| 08 | 46% → 18% | 17% → 14% | 0% → 0% | 0% → 0% | 12.5 → 6.2 | 6.2 → 6.2 | 2.89s → 1.89s | 1.75s → 1.20s | 0/0 → 0/0 |
+| 09 | 0% → 0% | 0% → 0% | – → – | – → – | 0.0 → 0.0 | 0.0 → 0.0 | – → – | – → – | 0/0 → 0/0 |
+| 10 | 44% → 27% | 33% → 23% | 0% → 0% | 0% → 0% | 7.5 → 8.6 | 6.4 → 10.7 | 2.98s → 1.20s | 1.71s → 1.12s | 0/0 → 0/0 |
+
+Follow median zoomed: 91% → 49%. Clicks only keeps the cursor in frame for ≥ 96% of zoomed time on every log. No pumps (under 1 s of full frame) in either style. Moves per minute rise on some logs because one long Follow zoom now becomes several short ones (each adds a zoom-in and a zoom-out).
