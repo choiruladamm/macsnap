@@ -73,7 +73,8 @@ private func generateSyntheticMP4(
     renderWorkspacePattern: Bool = false,
     renderMovingBand: Bool = false,
     colorProperties: [String: String]? = nil,
-    renderColorBars: Bool = false
+    renderColorBars: Bool = false,
+    fullRange: Bool = false
 ) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
     var videoSettings: [String: Any] = [
@@ -91,11 +92,26 @@ private func generateSyntheticMP4(
     let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
     videoInput.expectsMediaDataInRealTime = false
 
+    // Full range: frames are drawn as BGRA, then converted to 420f so the encoder writes full-range YCbCr.
     let sourceAttributes: [String: Any] = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferPixelFormatTypeKey as String: fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA,
         kCVPixelBufferWidthKey as String: width,
         kCVPixelBufferHeightKey as String: height,
     ]
+    var fullRangeTransfer: VTPixelTransferSession?
+    var bgraPool: CVPixelBufferPool?
+    if fullRange {
+        VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &fullRangeTransfer)
+        if let fullRangeTransfer {
+            VTSessionSetProperty(fullRangeTransfer, key: kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        }
+        CVPixelBufferPoolCreate(nil, nil, [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+        ] as CFDictionary, &bgraPool)
+    }
+    defer { if let fullRangeTransfer { VTPixelTransferSessionInvalidate(fullRangeTransfer) } }
     let adaptor = AVAssetWriterInputPixelBufferAdaptor(
         assetWriterInput: videoInput,
         sourcePixelBufferAttributes: sourceAttributes
@@ -190,7 +206,7 @@ private func generateSyntheticMP4(
             if nextVideoFrame < frameCount {
                 autoreleasepool {
                     var pixelBufferOut: CVPixelBuffer?
-                    let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
+                    let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, bgraPool ?? pool, &pixelBufferOut)
                     if status == kCVReturnSuccess, let pixelBuffer = pixelBufferOut {
                         CVPixelBufferLockBaseAddress(pixelBuffer, [])
                         if let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) {
@@ -239,7 +255,19 @@ private func generateSyntheticMP4(
                         }
                         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
                         let pts = CMTime(value: CMTimeValue(nextVideoFrame), timescale: CMTimeScale(fps))
-                        _ = adaptor.append(pixelBuffer, withPresentationTime: pts)
+                        var frame: CVPixelBuffer? = pixelBuffer
+                        if let fullRangeTransfer {
+                            var yuv: CVPixelBuffer?
+                            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &yuv)
+                            if let yuv, VTPixelTransferSessionTransferImage(fullRangeTransfer, from: pixelBuffer, to: yuv) == noErr {
+                                frame = yuv
+                            } else {
+                                frame = nil
+                            }
+                        }
+                        if let frame {
+                            _ = adaptor.append(frame, withPresentationTime: pts)
+                        }
                     }
                 }
                 nextVideoFrame += 1
@@ -16531,7 +16559,8 @@ private let colorTagsSRGBTransfer: [String: String] = [
     AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
 ]
 
-/// The pre-#106 export path: BGRA decode, BGRA composite, VideoToolbox does RGB→YCbCr.
+/// The pre-#106 export path shape: BGRA decode, BGRA composite, VideoToolbox does RGB→YCbCr.
+/// Shares the compositor's color handling, so since #116 it is the BT.709-correct BGRA path.
 nonisolated private final class LegacyBGRAVideoCompositor: RecordingVideoCompositor, @unchecked Sendable {
     override class var sourcePixelFormat: OSType { kCVPixelFormatType_32BGRA }
 }
@@ -16672,6 +16701,138 @@ private func testExportColorsMatchLegacyPathIssue106() async throws {
             print(String(format: "  [%@] GIF vs legacy BGRA path: mean abs diff %.2f/255", label, gif.mean))
             check(gif.mean <= 0.5, "#106 color [\(label)]: GIF mean abs diff vs legacy BGRA path <= 0.5 (got \(gif.mean))")
         }
+    }
+}
+
+// MARK: - #116: exports keep the master's colors (master-referenced, not legacy-referenced)
+
+/// Expected output for `master` at `time`: the master frame as AVFoundation displays it, converted to sRGB
+/// and composed by `RecordingFrameRenderer` in sRGB. For a plain export this is the master frame itself;
+/// for framed/reframed exports it adds the same geometry and frame background.
+private func masterReferenceFrame(master: URL, plan: RecordingRenderPlan, at time: Double) async throws -> CGImage {
+    let gen = AVAssetImageGenerator(asset: AVURLAsset(url: master))
+    gen.requestedTimeToleranceBefore = .zero
+    gen.requestedTimeToleranceAfter = .zero
+    let frame = try await gen.image(at: CMTime(seconds: time, preferredTimescale: 600)).image
+    let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = CGContext(
+        data: nil, width: frame.width, height: frame.height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    ctx.draw(frame, in: CGRect(x: 0, y: 0, width: frame.width, height: frame.height))
+    let displayed = CIImage(cgImage: ctx.makeImage()!)
+    let composed = RecordingFrameRenderer().renderFrame(sourceImage: displayed, at: time, plan: plan)
+    let ci = CIContext(options: [.workingColorSpace: sRGB, .outputColorSpace: sRGB, .cacheIntermediates: false])
+    return ci.createCGImage(composed, from: CGRect(origin: .zero, size: plan.outputSize), format: .RGBA8, colorSpace: sRGB)!
+}
+
+private func testExportColorsMatchMasterIssue116() async throws {
+    print("Running testExportColorsMatchMasterIssue116...")
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-116-color-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    func frame(_ url: URL, composition: AVVideoComposition? = nil, at t: Double) async throws -> CGImage {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        gen.videoComposition = composition
+        return try await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image
+    }
+    func report(_ label: String, _ d: (mean: Double, over8: Double)?) -> (mean: Double, over8: Double) {
+        guard let d else {
+            check(false, "#116 [\(label)]: same-size frames")
+            return (.infinity, 1)
+        }
+        print(String(format: "  [%@] vs master: mean %.2f/255, %.2f%% of samples off by >8", label, d.mean, d.over8 * 100))
+        return d
+    }
+
+    let width = 1280, height = 800, fps = 30, duration = 2.0
+    let times = [0.5, 1.5]
+    let fixtures: [(String, [String: String]?, Bool)] = [
+        ("BT.709 video range", colorTags709, false),
+        ("BT.709 full range", colorTags709, true),
+        ("untagged", nil, false),
+        ("Display P3", colorTagsP3, false),
+        ("BT.709 primaries + sRGB transfer", colorTagsSRGBTransfer, false),
+    ]
+    var plain = RecordingExportConfig.default
+    plain.autoZoomEnabled = false
+    var framed = plain
+    framed.frameStyle = .framedDefault
+    var hevc = plain
+    hevc.codec = .hevc
+    var reframed = plain
+    reframed.aspect = .square1x1
+    let exports: [(String, RecordingExportConfig)] = [("MP4", plain), ("framed", framed), ("HEVC", hevc), ("reframed", reframed)]
+
+    for (name, tags, fullRange) in fixtures {
+        let master = tempDir.appending(path: "Sprint planning \(name).mp4")
+        try await generateSyntheticMP4(
+            at: master, width: width, height: height, fps: fps, frameCount: Int(duration) * fps,
+            renderWorkspacePattern: true, colorProperties: tags, renderColorBars: true, fullRange: fullRange
+        )
+        let log = makeTestLog(width: width, height: height, duration: duration, fps: fps)
+        try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: master))
+        let info = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: AVURLAsset(url: master))
+        func videoFormat(_ url: URL) async throws -> CMFormatDescription? {
+            try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first?.load(.formatDescriptions).first
+        }
+        let masterFormat = try await videoFormat(master)
+        let isFullRange = masterFormat.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo) } as? Bool ?? false
+        check(isFullRange == fullRange, "#116 [\(name)]: fixture range is \(fullRange ? "full" : "video")")
+        let hasTransfer = masterFormat.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_TransferFunction) } != nil
+        check(hasTransfer == (tags != nil), "#116 [\(name)]: fixture color tags as requested")
+        func plan(_ config: RecordingExportConfig, size: CGSize? = nil) -> RecordingRenderPlan {
+            RecordingRenderPlan.make(
+                eventLog: log, overrideOutputSize: size, sourceSize: info.naturalSize,
+                duration: info.duration.seconds, frameRate: info.frameRate, config: config
+            )
+        }
+
+        for (exportName, config) in exports {
+            let label = "\(name) \(exportName)"
+            let url = tempDir.appending(path: "\(label).mp4")
+            _ = try await RecordingExporter.export(masterVideoURL: master, outputURL: url, config: config)
+            let transfer = try await videoFormat(url).flatMap { CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_TransferFunction) } as? String
+            check(transfer == (kCVImageBufferTransferFunction_ITU_R_709_2 as String), "#116 [\(label)]: export is tagged BT.709 transfer (got \(transfer ?? "none"))")
+            let p = plan(config)
+            var worst = (mean: 0.0, over8: 0.0)
+            for t in times {
+                let d = report("\(label) @\(t)s", colorDifference(try await frame(url, at: t), try await masterReferenceFrame(master: master, plan: p, at: t)))
+                worst = (max(worst.mean, d.mean), max(worst.over8, d.over8))
+            }
+            check(worst.mean <= 1.5, "#116 [\(label)]: export mean abs diff vs master <= 1.5 (got \(worst.mean))")
+            check(worst.over8 <= 0.02, "#116 [\(label)]: export <= 2% of samples off by >8 vs master (got \(worst.over8))")
+            try? fm.removeItem(at: url)
+        }
+
+        // Editor preview: the base compositor through AVFoundation, as the player shows it.
+        let previewPlan = plan(framed)
+        let composition = RecordingVideoCompositionBuilder.makeVideoComposition(
+            videoTrackID: info.track.trackID, duration: info.duration, renderPlan: previewPlan
+        )
+        var previewWorst = 0.0
+        for t in times {
+            let d = report("\(name) preview framed @\(t)s", colorDifference(try await frame(master, composition: composition, at: t), try await masterReferenceFrame(master: master, plan: previewPlan, at: t)))
+            previewWorst = max(previewWorst, d.mean)
+        }
+        check(previewWorst <= 1.5, "#116 [\(name)]: preview mean abs diff vs master <= 1.5 (got \(previewWorst))")
+
+        // GIF: first frame vs the master at t = 0, at the GIF's own size (palette quantization adds noise).
+        let gifURL = tempDir.appending(path: "\(name).gif")
+        _ = try await RecordingGIFExporter.export(masterVideoURL: master, outputURL: gifURL, renderConfig: plain)
+        if let source = CGImageSourceCreateWithURL(gifURL as CFURL, nil),
+           let gif = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            let gifPlan = plan(plain, size: CGSize(width: gif.width, height: gif.height))
+            let d = report("\(name) GIF", colorDifference(gif, try await masterReferenceFrame(master: master, plan: gifPlan, at: 0)))
+            check(d.mean <= 3.0, "#116 [\(name)]: GIF mean abs diff vs master <= 3.0 (got \(d.mean))")
+        } else {
+            check(false, "#116 [\(name)]: GIF readable")
+        }
+        try? fm.removeItem(at: gifURL)
     }
 }
 
@@ -17034,8 +17195,14 @@ struct RecordingCoreTestRunner {
                 exit(failedCount > 0 ? 1 : 0)
             }
             #endif
+            if args.contains("--export-master-color-only") {
+                try await testExportColorsMatchMasterIssue116()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
             if args.contains("--export-color-only") {
                 try await testExportColorsMatchLegacyPathIssue106()
+                try await testExportColorsMatchMasterIssue116()
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
@@ -17137,6 +17304,7 @@ struct RecordingCoreTestRunner {
             try testExportPresetResolverIssue97()
             try await testExportPresetOfflineExportsIssue97()
             try await testExportColorsMatchLegacyPathIssue106()
+            try await testExportColorsMatchMasterIssue116()
             testSensitiveTextRulesIssue96()
             try await testSensitiveRegionDetectorIssue96()
             testScrollStitcherIssue95()
