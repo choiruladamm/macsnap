@@ -18,6 +18,8 @@ import Synchronization
 /// encoder-native 4:2:0 for MP4 export so the encoder skips a BGRA→YUV pass (#106).
 ///
 /// Decoding 4:2:0 and letting Core Image convert shifted saturated Display P3 colors, so decode stays BGRA.
+/// Frames are read and written in the source's tagged color space (compositing itself runs in the sRGB
+/// working space), so video pixels keep their values (#116).
 nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     // Safety invariant for `@unchecked Sendable`:
     // - `ciContext`, `colorSpace`, `frameRenderer`, and `renderQueue` are immutable thread-safe components.
@@ -140,7 +142,12 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
                     ? max(0.0, compositionTime.seconds)
                     : 0.0
 
+                // Read the source in its own color space and write the output in it too, tagged the same
+                // (Core Image composites in its sRGB working space in between).
+                // Preview and GIF then show video pixels unchanged, and the MP4 writer converts from these tags
+                // to its BT.709 file tags. Writing sRGB-encoded values under BT.709 tags brightened midtones (#116).
                 let sourceImage = CIImage(cvPixelBuffer: sourceBuffer)
+                let frameSpace = sourceImage.colorSpace ?? self.colorSpace
                 let outputImage = self.frameRenderer.renderFrame(
                     sourceImage: sourceImage,
                     at: timeSeconds,
@@ -148,21 +155,20 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
                 )
 
                 let outputBounds = CGRect(origin: .zero, size: instruction.renderPlan.outputSize)
-                if CVPixelBufferGetPlaneCount(outputBuffer) > 0 {
-                    // Carry only the source's color tags (not its size-specific aperture/aspect tags) so
-                    // Core Image writes YCbCr in the space the pre-#106 BGRA path handed VideoToolbox;
-                    // hard-tagging 709 here shifted Display P3 and sRGB-transfer masters.
-                    for key in [kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrixKey] {
-                        if let value = CVBufferCopyAttachment(sourceBuffer, key, nil) {
-                            CVBufferSetAttachment(outputBuffer, key, value, .shouldPropagate)
-                        }
-                    }
-                    if CVBufferCopyAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, nil) == nil {
-                        CVBufferSetAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
-                    }
+                // Only color tags, not the source's size-specific aperture/aspect tags. Frames of untagged files
+                // usually still carry VideoToolbox's guessed tags, so the sRGB/709 fallbacks only apply when
+                // Core Image can't derive a color space at all.
+                let hasSpace = sourceImage.colorSpace != nil
+                for (key, fallback) in [
+                    (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+                    (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB),
+                    (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+                ] {
+                    let value = hasSpace ? CVBufferCopyAttachment(sourceBuffer, key, nil) ?? fallback : fallback
+                    CVBufferSetAttachment(outputBuffer, key, value, .shouldPropagate)
                 }
                 let destination = CIRenderDestination(pixelBuffer: outputBuffer)
-                destination.colorSpace = self.colorSpace
+                destination.colorSpace = frameSpace
                 let task: CIRenderTask
                 do {
                     task = try self.ciContext.startTask(
