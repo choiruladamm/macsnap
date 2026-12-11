@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Vision
 
 /// Finds sensitive text in an image: Vision OCR, then `SensitiveTextRules` per recognised line.
@@ -9,10 +10,11 @@ import Vision
 /// - On tiled images, a value wider than `tileOverlap.width` (768 px) that straddles a vertical
 ///   tile seam can be missed.
 /// - Text under about 18 px on 5K-class captures (8 pt @2x) can still be missed.
-/// - Vision's Swift API can't abort a running request. On cancellation no new tile starts; the
-///   call throws `CancellationError` once its in-flight tiles (at most `maxConcurrentTiles`,
-///   about 0.1–0.3 s each) finish, and their results are dropped. A process-wide gate keeps
-///   in-flight Vision tiles at `maxConcurrentTiles` across all scans, cancelled ones included.
+/// - Vision's Swift API can't abort a running request. On cancellation no new tile starts, a
+///   scan still queued for a tile permit stops waiting at once, and the call throws
+///   `CancellationError` once its own in-flight tiles (at most `maxConcurrentTiles`, about
+///   0.1–0.3 s each) finish; their results are dropped. A process-wide gate keeps in-flight Vision
+///   tiles at `maxConcurrentTiles` across all scans, cancelled ones included.
 nonisolated enum SensitiveRegionDetector {
     /// Above this many pixels, OCR runs per tile. Vision silently drops small text on one-pass
     /// frames from about 3K up (3456×2234 at 16–20 px reads 0–1 of 3 values, with stray hits from
@@ -137,7 +139,7 @@ nonisolated enum SensitiveRegionDetector {
         // own task (not cancelled with ours) that holds a process-wide permit until Vision is done.
         // Cancelled scans therefore count against new ones, and at most `maxConcurrentTiles`
         // requests ever run at once.
-        await tileGate.acquire()
+        try await tileGate.acquire()
         if Task.isCancelled {
             await tileGate.release()
             throw CancellationError()
@@ -170,27 +172,48 @@ nonisolated enum SensitiveRegionDetector {
 
     private static let tileGate = TileGate(permits: maxConcurrentTiles)
 
-    /// Async counting semaphore shared by every scan in the process.
+    /// Async counting semaphore shared by every scan in the process. Waiting is cancellable:
+    /// a cancelled waiter leaves the queue and throws `CancellationError`.
     private actor TileGate {
         private var available: Int
-        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
 
         init(permits: Int) { available = permits }
 
-        func acquire() async {
+        func acquire() async throws {
             if available > 0 {
                 available -= 1
                 return
             }
-            await withCheckedContinuation { waiters.append($0) }
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await enqueue(id)
+            } onCancel: {
+                Task { await self.cancelWaiter(id) }
+            }
+        }
+
+        private func enqueue(_ id: UUID) async throws {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    waiters.append((id, continuation))
+                }
+            }
         }
 
         func release() {
             if waiters.isEmpty {
                 available += 1
             } else {
-                waiters.removeFirst().resume()
+                waiters.removeFirst().continuation.resume()
             }
+        }
+
+        private func cancelWaiter(_ id: UUID) {
+            guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+            waiters.remove(at: index).continuation.resume(throwing: CancellationError())
         }
     }
 

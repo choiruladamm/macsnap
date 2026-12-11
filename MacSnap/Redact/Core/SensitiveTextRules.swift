@@ -62,11 +62,14 @@ nonisolated enum SensitiveTextRules {
 
     // MARK: - Card
 
-    /// Luhn-valid numbers in a card layout: 4-4-4-4, 4-4-4-4-3, Amex 4-6-5, or 13–19 digits
-    /// compact. Digit groups joined by single spaces or dashes form a run; dates, amounts, `#id`
-    /// and `Order NNNN` numbers, and digits touching letters (hex hashes) are left out of runs.
-    /// A layout is rejected only when a neighbouring group in its run is another 4-digit group
-    /// (a digit table, tracking number or ID row), unless that neighbour is a year ending the run.
+    /// Luhn-valid numbers in a card layout (4-4-4-4, 4-4-4-4-3, Amex 4-6-5, or 13–19 digits
+    /// compact) that start with a real issuer prefix. Neighbouring numbers don't matter: a missed
+    /// card is worse than an extra box. Digit groups joined by whitespace (any amount or kind) or
+    /// a single dash form a run; dates, times, amounts, `#id` numbers and digits touching letters
+    /// (hex hashes) stay out of runs. A card is rejected only inside a pure digit table: at least
+    /// two more 4-digit groups both before and after it, six 4-digit groups (an edge year
+    /// excepted), or a run of 7+ groups.
+    /// OCR that splits a number into separate text boxes (table cells) is not joined.
     static func cardNumbers(in text: String) -> [SensitiveTextMatch] {
         let excluded = cardContextExclusions.flatMap { text.ranges(of: $0) }
         var runs: [[Range<String.Index>]] = []
@@ -78,8 +81,8 @@ nonisolated enum SensitiveTextRules {
                 previousEnd = nil
                 continue
             }
-            if let end = previousEnd, text.index(after: end) == group.lowerBound,
-               text[end] == " " || text[end] == "-" {
+            let gap = previousEnd.map { text[$0..<group.lowerBound] }
+            if let gap, gap == "-" || (!gap.isEmpty && gap.allSatisfy(\.isWhitespace)) {
                 runs[runs.count - 1].append(group)
             } else {
                 runs.append([group])
@@ -88,20 +91,26 @@ nonisolated enum SensitiveTextRules {
         }
 
         var accepted: [Range<String.Index>] = []
-        for groups in runs {
+        for groups in runs where groups.count < 7 {
             let lengths = groups.map { text.distance(from: $0.lowerBound, to: $0.upperBound) }
+            // Six 4-digit groups is a table row, unless an edge group is a year (`Txn 2026 1203 …`).
+            let edgeYears = Set([groups.startIndex, groups.endIndex - 1]).filter {
+                text[groups[$0]].wholeMatch(of: #/(?:19|20)\d{2}/#) != nil
+            }.count
+            guard lengths.count(where: { $0 == 4 }) - edgeYears < 6 else { continue }
             for layout in cardLayouts {
                 for first in groups.indices where first + layout.count <= groups.count {
                     let last = first + layout.count - 1
                     guard Array(lengths[first...last]) == layout else { continue }
+                    let fourDigitBefore = lengths[..<first].reversed().prefix { $0 == 4 }.count
+                    let fourDigitAfter = lengths[(last + 1)...].prefix { $0 == 4 }.count
                     let range = groups[first].lowerBound..<groups[last].upperBound
-                    let tableBefore = first > 0 && lengths[first - 1] == 4
-                    let tableAfter = last + 1 < groups.count && lengths[last + 1] == 4
-                        && !(last + 2 == groups.count && text[groups[last + 1]].wholeMatch(of: #/(?:19|20)\d{2}/#) != nil)
-                    guard !tableBefore, !tableAfter,
+                    let digits = text[range].filter(\.isASCIIDigit)
+                    guard fourDigitBefore < 2 || fourDigitAfter < 2,
                           !accepted.contains(where: { $0.overlaps(range) }),
                           !isInsideLargerNumber(range, in: text),
-                          isLuhnValid(text[range].filter(\.isASCIIDigit)) else { continue }
+                          hasIssuerPrefix(digits),
+                          isLuhnValid(digits) else { continue }
                     accepted.append(range)
                 }
             }
@@ -113,15 +122,26 @@ nonisolated enum SensitiveTextRules {
     private static let cardLayouts: [[Int]] = ([[4, 4, 4, 4, 3], [4, 4, 4, 4], [4, 6, 5]] + (13...19).map { [$0] })
         .sorted { $0.reduce(0, +) > $1.reduce(0, +) }
 
-    /// Number shapes next to a card that are context, not part of a digit table.
+    /// Visa 4; Mastercard 51–55, 2221–2720; Amex 34, 37; Discover 6011, 644–649, 65;
+    /// JCB 3528–3589; Diners 300–305, 36, 38; UnionPay 62.
+    static func hasIssuerPrefix(_ digits: String) -> Bool {
+        func prefix(_ count: Int) -> Int { Int(digits.prefix(count)) ?? -1 }
+        return digits.hasPrefix("4")
+            || (51...55).contains(prefix(2)) || (2221...2720).contains(prefix(4))
+            || [34, 37, 36, 38, 62, 65].contains(prefix(2))
+            || prefix(4) == 6011 || (644...649).contains(prefix(3))
+            || (3528...3589).contains(prefix(4)) || (300...305).contains(prefix(3))
+    }
+
+    /// Number shapes that are context, not digit groups of a card or table.
     /// (Computed: `Regex` isn't `Sendable`, so it can't be a shared static.)
     private static var cardContextExclusions: [Regex<Substring>] {
         [
-            #/\d{4}-\d{1,2}-\d{1,2}/#,                                  // 2026-12-01
-            #/\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}/#,                        // 12/01/2026, 01.12.2026
-            #/\d+[.,]\d{2}(?!\d)/#,                                     // 49.00, 1,299.00
-            #/#\d+/#,                                                   // #1042
-            #/(?i:order|invoice)(?: no\.?)? \d{1,10}(?=[ \-]\d)/#,      // Order 1042 ahead of a card
+            #/\d{4}-\d{1,2}-\d{1,2}/#,                  // 2026-12-01
+            #/\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}/#,        // 12/01/2026, 01.12.2026
+            #/\d{1,2}:\d{2}(?::\d{2})?/#,              // 14:32
+            #/\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}(?!\d)/#, // 1.250.000, 1,299.00, 49.00
+            #/#\d+/#,                                   // #1042
         ]
     }
 
@@ -190,10 +210,19 @@ nonisolated enum SensitiveTextRules {
         for range in prefixed.flatMap({ text.ranges(of: $0) }) where !known.contains(where: { $0.overlaps(range) }) {
             known.append(range)
         }
-        let generic = text.ranges(of: #/[A-Za-z0-9_\-+\/=]{32,}/#).compactMap { range -> Range<String.Index>? in
+        let generic = text.ranges(of: #/[A-Za-z0-9_\-+\/=.]{32,}/#).compactMap { range -> Range<String.Index>? in
             guard !known.contains(where: { $0.overlaps(range) }) else { return nil }
+            // Swift mangled symbols (`$s7MacSnap…`, `_$s…`) in backtraces and crash logs.
+            if range.lowerBound > text.startIndex, text[text.index(before: range.lowerBound)] == "$" { return nil }
+            // Subresource-integrity hashes (`sha512-…`) are public checksums.
+            if text[range].prefixMatch(of: #/sha(?:1|256|384|512)-/#) != nil { return nil }
+            // Sentence punctuation isn't part of the token; file names aren't secrets.
+            var value = text[range].trimmingPrefix(while: { $0 == "." })
+            while value.last == "." { value = value.dropLast() }
+            if value.wholeMatch(of: #/.+\.(?i:jpe?g|png|gif|heic|tiff?|webp|mov|mp4|m4v|pdf|txt|log|md|json|ya?ml|plist|swift|js|ts|css|html?|zip|dmg|pkg|woff2?)/#) != nil {
+                return nil
+            }
             // `LABEL=secret`: judge and cover only the secret.
-            var value = text[range]
             if let labelled = value.wholeMatch(of: #/[A-Za-z][A-Za-z0-9_\-]*=([^=].*)/#) {
                 value = labelled.1
             }
@@ -205,6 +234,7 @@ nonisolated enum SensitiveTextRules {
     /// The token, or one of its `_`/`-`/`.` segments with any leading camelCase words removed
     /// (`prodApiToken…`, `stagingSecretKey_…`), is a random-looking run of 16+ characters.
     static func isRandomSecret(_ token: Substring) -> Bool {
+        guard lengthPrefixedIdentifierCount(token) < 3 else { return false }
         if isHighEntropyToken(token) { return true }
         guard !isPathLike(token) else { return false }
         for segment in token.split(whereSeparator: { "_-.".contains($0) }) {
@@ -217,6 +247,15 @@ nonisolated enum SensitiveTextRules {
             }
         }
         return false
+    }
+
+    /// Swift-mangling-style `<length><Name>` pieces (`7MacSnap`, `23SensitiveRegionDetector`,
+    /// `7regions`): a number ≥ 5 followed by exactly that many camelCase-word letters.
+    static func lengthPrefixedIdentifierCount(_ token: Substring) -> Int {
+        token.matches(of: #/(\d+)([A-Za-z]+)/#).count { match in
+            guard let length = Int(match.1), length >= 5, match.2.count >= length else { return false }
+            return match.2.prefix(length).wholeMatch(of: #/[A-Z]?[a-z]+(?:[A-Z][a-z]+)*/#) != nil
+        }
     }
 
     /// Random-looking: upper and lower case and a digit, ≥ 4 bits/char Shannon entropy, and not
