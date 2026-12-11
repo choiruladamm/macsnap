@@ -13758,6 +13758,415 @@ private func testPacingEngineIssue94() throws {
     testPacingRemapZoomAndShortcutsIssue94()
 }
 
+// MARK: - Issue #97 Export Presets Engine (preset resolver, README GIF size fit, custom store, reframing)
+
+private func issue97CameraContains(_ rect: CameraRect, _ point: ZoomFocusPoint, tolerance: Double = 1e-9) -> Bool {
+    point.x >= rect.x - tolerance && point.x <= rect.x + rect.width + tolerance
+        && point.y >= rect.y - tolerance && point.y <= rect.y + rect.height + tolerance
+}
+
+private func issue97CameraInsideUnit(_ rect: CameraRect, tolerance: Double = 1e-9) -> Bool {
+    rect.x >= -tolerance && rect.y >= -tolerance
+        && rect.x + rect.width <= 1.0 + tolerance && rect.y + rect.height <= 1.0 + tolerance
+        && rect.width > 0 && rect.height > 0
+}
+
+private func issue97PixelAspect(_ rect: CameraRect, sourceSize: CGSize) -> Double {
+    (rect.width * Double(sourceSize.width)) / max(1e-9, rect.height * Double(sourceSize.height))
+}
+
+private func testReframeGeometryIssue97() {
+    print("Test: Issue #97 — aspect reframing geometry")
+
+    let sources: [CGSize] = [
+        CGSize(width: 1920, height: 1200),
+        CGSize(width: 2640, height: 1160),
+        CGSize(width: 1440, height: 1080),
+        CGSize(width: 1080, height: 1920),
+    ]
+    let edgeFocuses: [(String, ZoomFocusPoint)] = [
+        ("left", ZoomFocusPoint(x: 0.02, y: 0.5)),
+        ("right", ZoomFocusPoint(x: 0.98, y: 0.5)),
+        ("top", ZoomFocusPoint(x: 0.5, y: 0.02)),
+        ("bottom", ZoomFocusPoint(x: 0.5, y: 0.98)),
+        ("top-left", ZoomFocusPoint(x: 0.0, y: 0.0)),
+        ("bottom-right", ZoomFocusPoint(x: 1.0, y: 1.0)),
+    ]
+
+    for source in sources {
+        for aspect in RecordingExportAspect.allCases {
+            let label = "\(Int(source.width))×\(Int(source.height)) \(aspect.title)"
+
+            // No zoom: centre crop of the full frame at the exact target aspect.
+            let centre = RecordingReframeGeometry.cropRect(sourceSize: source, aspect: aspect, focus: nil)
+            check(issue97CameraInsideUnit(centre), "#97 \(label): centre crop stays inside source")
+            check(abs(centre.center.x - 0.5) < 1e-9 && abs(centre.center.y - 0.5) < 1e-9, "#97 \(label): no focus falls back to centre")
+            check(abs(issue97PixelAspect(centre, sourceSize: source) - aspect.ratio) < 1e-6, "#97 \(label): crop has target aspect")
+            check(abs(max(centre.width, centre.height) - 1.0) < 1e-9, "#97 \(label): crop is the largest that fits")
+            let fullFrameCamera = RecordingReframeGeometry.reframedCamera(.fullFrame, sourceSize: source, aspect: aspect)
+            check(fullFrameCamera == centre, "#97 \(label): unzoomed camera reframes to the centre crop")
+
+            for (edge, focus) in edgeFocuses {
+                // Explicit focus on the full frame.
+                let crop = RecordingReframeGeometry.cropRect(sourceSize: source, aspect: aspect, focus: focus)
+                check(issue97CameraContains(crop, focus), "#97 \(label): focus near \(edge) stays inside crop")
+                check(issue97CameraInsideUnit(crop), "#97 \(label): crop for \(edge) focus never leaves source")
+
+                // Zoom plan camera pinned toward that edge, then reframed per frame.
+                for zoom in [1.5, 2.0, 3.0] {
+                    let camera = CameraRect.clamped(centerX: focus.x, centerY: focus.y, zoom: zoom)
+                    let explicit = RecordingReframeGeometry.cropRect(sourceSize: source, aspect: aspect, focus: focus, within: camera)
+                    check(issue97CameraContains(explicit, focus), "#97 \(label) zoom \(zoom): explicit focus near \(edge) inside crop")
+                    check(issue97CameraContains(camera, CameraRect(x: explicit.x, y: explicit.y, width: 0, height: 0).center)
+                        && explicit.x + explicit.width <= camera.x + camera.width + 1e-9
+                        && explicit.y + explicit.height <= camera.y + camera.height + 1e-9,
+                        "#97 \(label) zoom \(zoom): crop stays inside the zoom camera")
+
+                    let reframed = RecordingReframeGeometry.reframedCamera(camera, sourceSize: source, aspect: aspect)
+                    check(issue97CameraInsideUnit(reframed), "#97 \(label) zoom \(zoom): reframed camera never leaves source (\(edge))")
+                    check(abs(issue97PixelAspect(reframed, sourceSize: source) - aspect.ratio) < 1e-6, "#97 \(label) zoom \(zoom): reframed camera has target aspect")
+                    // Camera-only focus estimate is guaranteed while the crop spans ≥ half the camera.
+                    let srcAspect = Double(source.width) / Double(source.height)
+                    let cropShare = min(aspect.ratio / srcAspect, srcAspect / aspect.ratio)
+                    if cropShare >= 0.5 {
+                        check(issue97CameraContains(reframed, focus), "#97 \(label) zoom \(zoom): zoom focus near \(edge) stays in reframed camera")
+                    }
+                }
+            }
+        }
+    }
+
+    // Degenerate inputs stay finite and in bounds.
+    let weird = RecordingReframeGeometry.cropRect(
+        sourceSize: CGSize(width: 0, height: CGFloat.nan),
+        aspect: .square1x1,
+        focus: ZoomFocusPoint(x: .infinity, y: -4),
+        within: CameraRect(x: -1, y: 2, width: 5, height: Double.nan)
+    )
+    check(issue97CameraInsideUnit(weird) && weird.x.isFinite && weird.y.isFinite, "#97: degenerate reframe input stays finite and in bounds")
+
+    // Output sizes for reframed configs.
+    var square = RecordingExportConfig.default
+    square.resolution = .p1080
+    square.aspect = .square1x1
+    check(square.resolvedOutputSize(for: CGSize(width: 1920, height: 1200)) == CGSize(width: 1080, height: 1080), "#97: 1:1 1080p of 1920×1200 is 1080×1080")
+    var wide = square
+    wide.aspect = .wide16x9
+    check(wide.resolvedOutputSize(for: CGSize(width: 2640, height: 1160)) == CGSize(width: 1920, height: 1080), "#97: 16:9 1080p of 2640×1160 is 1920×1080")
+    check(wide.resolvedOutputSize(for: CGSize(width: 1280, height: 720)) == CGSize(width: 1280, height: 720), "#97: 16:9 1080p never upscales")
+}
+
+private func testExportPresetResolverIssue97() throws {
+    print("Test: Issue #97 — export preset resolver, README GIF size fit, custom preset store")
+
+    let source = RecordingExportSourceInfo(size: CGSize(width: 2640, height: 1160), frameRate: 30, duration: 12.0, hasAudioTrack: true)
+    var base = RecordingExportConfig.default
+    base.codec = .hevc
+    base.cursorStyle.size = .normal
+    base.frameStyle = .framedDefault
+    base.frameStyle.background = RecordingFrameBackgroundPreset.ocean.background
+
+    let social = RecordingExportPreset.social.resolve(source: source, base: base)
+    check(social.format == .mp4 && social.renderConfig.codec == .h264, "#97 Social: MP4 H.264")
+    check(social.outputSize == CGSize(width: 1920, height: 1080), "#97 Social 16:9: 1920×1080 (got \(social.outputSize))")
+    check(social.renderConfig.aspect == .wide16x9 && social.frameRate == 30, "#97 Social: 16:9 framing at source fps")
+    check(social.durationHintSeconds == 120 && !social.exceedsDurationHint, "#97 Social: 2 min hint not exceeded by 12 s clip")
+    check(social.renderConfig.cursorStyle.size == .normal && social.renderConfig.frameStyle == base.frameStyle, "#97 Social keeps the user's cursor and frame style")
+    let socialSquare = RecordingExportPreset.social.resolve(source: source, base: base, socialAspect: .square1x1)
+    check(socialSquare.outputSize == CGSize(width: 1080, height: 1080), "#97 Social 1:1: 1080×1080 (got \(socialSquare.outputSize))")
+    var longSource = source
+    longSource.duration = 150
+    check(RecordingExportPreset.social.resolve(source: longSource).exceedsDurationHint, "#97 Social: 150 s clip exceeds the 2 min hint")
+
+    let demo = RecordingExportPreset.productDemo.resolve(source: source, base: base)
+    check(demo.format == .mp4 && demo.outputSize == CGSize(width: 2640, height: 1160) && demo.frameRate == 60, "#97 Product demo: source resolution at 60 fps")
+    check(demo.renderConfig.frameRate == 60 && demo.renderConfig.aspect == nil, "#97 Product demo: config carries the 60 fps override and no reframe")
+
+    let original = RecordingExportPreset.original.resolve(source: source, base: base)
+    check(original.format == .mp4 && original.outputSize == CGSize(width: 2640, height: 1160) && original.frameRate == 30, "#97 Original: source resolution and fps")
+    check(original.renderConfig.codec == .hevc && original.renderConfig.frameRate == nil, "#97 Original keeps the user's codec and source fps")
+
+    let gif = RecordingExportPreset.readmeGIF.resolve(source: source, base: base)
+    check(gif.format == .gif && gif.gifConfig?.clampedMaxWidth == 800 && gif.frameRate == 15, "#97 README GIF: 800 px wide at 15 fps when it fits")
+    check(gif.outputSize.width <= 800 && gif.fitsSizeTarget && gif.estimatedBytes <= 10_000_000, "#97 README GIF: estimate under 10 MB (got \(gif.estimatedBytes))")
+    check(gif.renderConfig.aspect == nil && gif.renderConfig.frameRate == nil, "#97 README GIF: render config has no MP4 overrides")
+
+    // Size estimates come from the shared estimator.
+    check(social.estimatedBytes == RecordingExportSizeEstimator.estimatedMP4Bytes(codec: .h264, outputSize: social.outputSize, frameRate: 30, duration: 12, hasAudioTrack: true), "#97: Social estimate uses the MP4 estimator")
+    check(demo.estimatedBytes > original.estimatedBytes / 2, "#97: 60 fps demo estimate is sensibly sized")
+    check(gif.estimatedBytes == RecordingExportSizeEstimator.estimatedGIFBytes(config: gif.gifConfig!, sourceSize: source.size, duration: 12), "#97: GIF estimate uses the GIF estimator")
+
+    // README GIF size fit: longer clips step width down first, then fps, until the estimate fits.
+    var previous = gif
+    for duration in [20.0, 30.0, 40.0, 50.0, 60.0] {
+        var s = source
+        s.duration = duration
+        let plan = RecordingExportPreset.readmeGIF.resolve(source: s)
+        check(plan.fitsSizeTarget, "#97 README GIF \(Int(duration)) s: fits 10 MB (\(plan.gifConfig!.clampedMaxWidth) px @ \(plan.frameRate) fps, \(plan.estimatedBytes) B)")
+        check(plan.gifConfig!.clampedMaxWidth >= 480 && plan.frameRate >= 10, "#97 README GIF \(Int(duration)) s: stays within width/fps limits")
+        let lowered = plan.gifConfig!.clampedMaxWidth < previous.gifConfig!.clampedMaxWidth || plan.frameRate < previous.frameRate
+        let same = plan.gifConfig == previous.gifConfig
+        check(lowered || same, "#97 README GIF \(Int(duration)) s: settings only go down as duration grows")
+        previous = plan
+    }
+    var tall = source
+    tall.size = CGSize(width: 1080, height: 1920)
+    tall.duration = 60
+    let impossible = RecordingExportPreset.readmeGIF.resolve(source: tall)
+    check(!impossible.fitsSizeTarget, "#97 README GIF: 60 s portrait clip reports it can't fit 10 MB")
+    check(impossible.gifConfig!.clampedMaxWidth == 480 && impossible.frameRate == 10, "#97 README GIF: can't-fit result is the smallest allowed candidate")
+
+    // Custom presets: save, overwrite by name, remove, last used, JSON round trip.
+    var store = RecordingExportPresetStore()
+    check(store.effectiveLastUsedPresetID == .builtIn(.original), "#97 store: defaults to Original")
+    check(store.save(name: "   ", format: .mp4, renderConfig: base) == nil, "#97 store: blank name rejected")
+    let weekly = try unwrap(store.save(name: "  Weekly update ", format: .mp4, renderConfig: social.renderConfig), "#97 store: save Weekly update")
+    check(weekly.name == "Weekly update", "#97 store: name trimmed")
+    let docs = try unwrap(store.save(name: "Docs clip", format: .gif, renderConfig: base, gifConfig: RecordingGIFExportConfig(maxWidth: 640, frameRate: 12, loopCount: 0)), "#97 store: save Docs clip")
+    let replaced = try unwrap(store.save(name: "weekly UPDATE", format: .mp4, renderConfig: demo.renderConfig), "#97 store: overwrite by name")
+    check(replaced.id == weekly.id && store.customPresets.count == 2 && store.preset(id: weekly.id)?.renderConfig.frameRate == 60, "#97 store: same name overwrites in place")
+    store.markUsed(.custom(docs.id))
+    let data = try store.encodedJSON()
+    let decoded = try RecordingExportPresetStore.decode(fromJSON: data)
+    check(decoded == store, "#97 store: JSON round trip")
+    check(decoded.effectiveLastUsedPresetID == .custom(docs.id), "#97 store: last used custom preset remembered")
+    let docsPlan = try unwrap(decoded.preset(id: docs.id), "#97 store: Docs clip present").resolve(source: source)
+    check(docsPlan.format == .gif && docsPlan.outputSize.width == 640 && docsPlan.frameRate == 12, "#97 store: custom GIF preset resolves to its own settings")
+    store.remove(id: docs.id)
+    check(store.lastUsedPresetID == nil && store.effectiveLastUsedPresetID == .builtIn(.original), "#97 store: removing last used preset falls back to Original")
+    store.markUsed(.builtIn(.readmeGIF))
+    check(try RecordingExportPresetStore.decode(fromJSON: store.encodedJSON()).effectiveLastUsedPresetID == .builtIn(.readmeGIF), "#97 store: built-in last used round trips")
+
+    // Backward compatibility: configs saved before #97 decode without frameRate/aspect, and encode identically.
+    let legacy = try JSONEncoder().encode(RecordingExportConfig.default)
+    let legacyText = String(decoding: legacy, as: UTF8.self)
+    check(!legacyText.contains("frameRate") && !legacyText.contains("aspect"), "#97: default config JSON unchanged (no new keys)")
+    let reloaded = try JSONDecoder().decode(RecordingExportConfig.self, from: legacy)
+    check(reloaded == .default && reloaded.frameRate == nil && reloaded.aspect == nil, "#97: legacy config decodes with no overrides")
+}
+
+private func unwrap<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else {
+        check(false, message)
+        throw NSError(domain: "Issue97", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    return value
+}
+
+/// Writes a screen-like fixture: a text document page (pseudo-glyph words, headings, a sidebar)
+/// scrolling a few pixels per frame, the typical content of a product or docs recording.
+private func issue97GenerateScrollingDocumentMP4(at url: URL, width: Int, height: Int, fps: Int, frameCount: Int, scrollPixelsPerFrame: Int) async throws {
+    // Read, then scroll: the page moves during the first third of each second and rests otherwise.
+    let scrollFramesPerSecond = max(1, fps / 3)
+    func scrollOffset(atFrame frame: Int) -> Int {
+        let fullSeconds = frame / fps
+        let inSecond = min(frame % fps, scrollFramesPerSecond)
+        return (fullSeconds * scrollFramesPerSecond + inSecond) * scrollPixelsPerFrame
+    }
+    let docHeight = height + scrollOffset(atFrame: frameCount) + 1
+    let bytesPerRow = width * 4
+    var doc = [UInt8](repeating: 0, count: bytesPerRow * docHeight)
+    var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+    func next() -> Int {
+        rng = rng &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return Int(truncatingIfNeeded: rng >> 33)
+    }
+    func fill(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+        for y in max(0, y0)..<min(docHeight, y1) {
+            let row = y * bytesPerRow
+            for x in max(0, x0)..<min(width, x1) {
+                let o = row + x * 4
+                doc[o] = b; doc[o + 1] = g; doc[o + 2] = r; doc[o + 3] = 255
+            }
+        }
+    }
+    fill(0, 0, width, docHeight, 250, 250, 252)
+    let sidebar = width / 6
+    fill(0, 0, sidebar, docHeight, 236, 238, 242)
+    var y = 24
+    while y < docHeight - 24 {
+        let isHeading = next() % 9 == 0
+        let lineHeight = isHeading ? 22 : 13
+        // Sidebar entry.
+        if next() % 3 == 0 { fill(24, y, 24 + 40 + next() % (sidebar - 80), y + 9, 120, 124, 135) }
+        // Docs-style reading column (max width ~45 % of the screen) with ragged line ends.
+        var x = sidebar + 64
+        let right = sidebar + 64 + (width * 45 / 100) - next() % (width / 8)
+        while x < right {
+            let wordWidth = 14 + next() % 70
+            let shade: UInt8 = isHeading ? 30 : 60
+            // Glyph strokes: pseudo-random 1-3 px columns so words carry letter-like detail.
+            var gx = x
+            while gx < min(x + wordWidth, right) {
+                let stroke = 1 + next() % 3
+                let top = y + (next() % 4 == 0 ? 0 : lineHeight / 4)
+                fill(gx, top, gx + stroke, y + lineHeight, shade, shade, shade + 10)
+                gx += stroke + 1 + next() % 2
+            }
+            x += wordWidth + 7
+        }
+        if next() % 23 == 0 {
+            // Occasional coloured code block or image card.
+            let blockHeight = 60 + next() % 120
+            fill(sidebar + 64, y + lineHeight + 8, sidebar + 64 + width * 45 / 100, y + lineHeight + 8 + blockHeight, UInt8(40 + next() % 180), UInt8(60 + next() % 150), UInt8(90 + next() % 150))
+            y += blockHeight + 16
+        }
+        y += lineHeight + (isHeading ? 18 : 11) + (next() % 6 == 0 ? 28 : 0)
+    }
+
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        AVVideoCodecKey: AVVideoCodecType.h264,
+        AVVideoWidthKey: width,
+        AVVideoHeightKey: height,
+        AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: width * height * 8, AVVideoMaxKeyFrameIntervalKey: fps],
+    ])
+    input.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height,
+    ])
+    writer.add(input)
+    guard writer.startWriting() else { throw writer.error ?? NSError(domain: "Issue97Fixture", code: 1) }
+    writer.startSession(atSourceTime: .zero)
+    guard let pool = adaptor.pixelBufferPool else { throw NSError(domain: "Issue97Fixture", code: 2) }
+
+    var frame = 0
+    let clock = ContinuousClock()
+    var lastProgress = clock.now
+    while frame < frameCount {
+        guard input.isReadyForMoreMediaData else {
+            if clock.now - lastProgress > .seconds(15) {
+                writer.cancelWriting()
+                throw NSError(domain: "Issue97Fixture", code: 3, userInfo: [NSLocalizedDescriptionKey: "Fixture writer stalled at frame \(frame)"])
+            }
+            try await Task.sleep(for: .milliseconds(2))
+            continue
+        }
+        autoreleasepool {
+            var bufferOut: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &bufferOut) == kCVReturnSuccess, let buffer = bufferOut else { return }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                let dstRow = CVPixelBufferGetBytesPerRow(buffer)
+                let offset = scrollOffset(atFrame: frame)
+                doc.withUnsafeBytes { raw in
+                    let src = raw.baseAddress!
+                    for row in 0..<height {
+                        memcpy(base.advanced(by: row * dstRow), src.advanced(by: (row + offset) * bytesPerRow), bytesPerRow)
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            _ = adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
+        }
+        frame += 1
+        lastProgress = clock.now
+    }
+    input.markAsFinished()
+    writer.endSession(atSourceTime: CMTime(value: CMTimeValue(frameCount), timescale: CMTimeScale(fps)))
+    await writer.finishWriting()
+    guard writer.status == .completed else { throw writer.error ?? NSError(domain: "Issue97Fixture", code: 4) }
+}
+
+private func testExportPresetOfflineExportsIssue97() async throws {
+    print("Test: Issue #97 — offline export per preset (dimensions, fps, format, size target, estimate accuracy)")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-presets-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 1080p source at 30 fps: Social 16:9 / 1:1 crops need no resampling, and Product demo has to
+    // actually raise the frame rate to 60. 8 s keeps the click zoom a realistic share of the clip.
+    // The estimator doesn't model resampling cost (dense text downscaled 0.9× measured ~0.5×), so
+    // that case is left to real-device calibration rather than fitted to this fixture.
+    let width = 1920
+    let height = 1080
+    let fps = 30
+    let duration = 8.0
+    let frameCount = Int(duration) * fps
+    let masterURL = tempDir.appending(path: "MacSnap Recording 2026-12-11 at 10.30.00.mp4")
+    let clock = ContinuousClock()
+    let fixtureStart = clock.now
+    try await issue97GenerateScrollingDocumentMP4(at: masterURL, width: width, height: height, fps: fps, frameCount: frameCount, scrollPixelsPerFrame: 2)
+    print("  #97 fixture: \(width)×\(height) @ \(fps) fps, \(duration) s generated in \(clock.now - fixtureStart)")
+
+    // A click near the right edge so Social 1:1 has to follow the zoom focus off-centre.
+    let log = makeTestLog(
+        width: width,
+        height: height,
+        duration: duration,
+        fps: fps,
+        cursorSamples: [
+            .init(t: 0.0, x: 960, y: 540, inside: true),
+            .init(t: 0.6, x: 1780, y: 420, inside: true),
+            .init(t: 4.0, x: 1780, y: 420, inside: true),
+        ],
+        events: [
+            .mouseDown(t: 0.6, x: 1780, y: 420, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 0.7, x: 1780, y: 420, button: .left, inside: true),
+        ]
+    )
+    try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: masterURL))
+
+    let source = RecordingExportSourceInfo(size: CGSize(width: width, height: height), frameRate: Double(fps), duration: duration, hasAudioTrack: false)
+    let cases: [(String, RecordingExportPresetPlan)] = [
+        ("Social 16:9", RecordingExportPreset.social.resolve(source: source)),
+        ("Social 1:1", RecordingExportPreset.social.resolve(source: source, socialAspect: .square1x1)),
+        ("README GIF", RecordingExportPreset.readmeGIF.resolve(source: source)),
+        ("Product demo", RecordingExportPreset.productDemo.resolve(source: source)),
+        ("Original", RecordingExportPreset.original.resolve(source: source)),
+    ]
+
+    for (name, plan) in cases {
+        let ext = plan.format == .gif ? "gif" : "mp4"
+        let outURL = tempDir.appending(path: "Quarterly report \(name.replacingOccurrences(of: ":", with: "x")).\(ext)")
+        let start = clock.now
+        switch plan.format {
+        case .mp4:
+            _ = try await RecordingExporter.export(masterVideoURL: masterURL, outputURL: outURL, config: plan.renderConfig)
+        case .gif:
+            _ = try await RecordingGIFExporter.export(masterVideoURL: masterURL, outputURL: outURL, renderConfig: plan.renderConfig, gifConfig: plan.gifConfig!)
+        }
+        let elapsed = clock.now - start
+
+        let data = try Data(contentsOf: outURL)
+        let actual = Int64(data.count)
+        let ratio = Double(plan.estimatedBytes) / Double(max(1, actual))
+        print("  #97 \(name): \(Int(plan.outputSize.width))×\(Int(plan.outputSize.height)) @ \(plan.frameRate) fps, actual \(actual) B, estimate \(plan.estimatedBytes) B (\(String(format: "%.2f", ratio))×), export \(elapsed)")
+        check(ratio >= 0.75 && ratio <= 1.25, "#97 \(name): estimate within ±25 % of actual (\(String(format: "%.2f", ratio))×)")
+
+        switch plan.format {
+        case .mp4:
+            check(data.count > 12 && String(decoding: data[4..<8], as: UTF8.self) == "ftyp", "#97 \(name): MP4 container")
+            let asset = AVURLAsset(url: outURL)
+            let track = try await asset.loadTracks(withMediaType: .video).first
+            let size = try await track?.load(.naturalSize) ?? .zero
+            let nominal = try await track?.load(.nominalFrameRate) ?? 0
+            let assetDuration = try await asset.load(.duration).seconds
+            check(size == plan.outputSize, "#97 \(name): output \(size) == planned \(plan.outputSize)")
+            check(abs(Double(nominal) - Double(plan.frameRate)) <= 1.0, "#97 \(name): output fps \(nominal) ≈ \(plan.frameRate)")
+            check(abs(assetDuration - duration) < 0.1, "#97 \(name): duration kept (\(assetDuration) s)")
+        case .gif:
+            check(data.starts(with: Array("GIF8".utf8)), "#97 \(name): GIF container (\(String(decoding: data.prefix(6), as: UTF8.self)))")
+            guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any] else {
+                check(false, "#97 \(name): GIF readable")
+                continue
+            }
+            let frames = CGImageSourceGetCount(imageSource)
+            let w = props[kCGImagePropertyPixelWidth] as? Int ?? 0
+            let h = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+            check(CGSize(width: w, height: h) == plan.outputSize && w <= 800, "#97 \(name): \(w)×\(h) == planned, ≤ 800 px wide")
+            let gifFPS = Double(frames) / duration
+            check(abs(gifFPS - Double(plan.frameRate)) <= 1.0, "#97 \(name): \(frames) frames ≈ \(plan.frameRate) fps")
+            check(actual <= RecordingExportPreset.readmeGIFSizeTargetBytes, "#97 \(name): actual size meets the 10 MB target")
+        }
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -13877,6 +14286,10 @@ struct RecordingCoreTestRunner {
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
             testWindowActivationPolicyAndMatching()
             try await testLibraryEditorIssue82(screenshotDir: libraryEditorScreenshotDir)
+            // Issue #97: export presets engine.
+            testReframeGeometryIssue97()
+            try testExportPresetResolverIssue97()
+            try await testExportPresetOfflineExportsIssue97()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
             }
