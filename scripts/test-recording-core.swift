@@ -13762,15 +13762,23 @@ private func testPacingEngineIssue94() throws {
 // MARK: - Issue #95: Scroll-capture stitching engine
 // Fixture drawing lives in scripts/scroll-stitch-fixtures.swift.
 
+/// `hinted` passes the true scroll since the last stitched frame ± 15%, as the capture UI will.
 private func runScrollScene(
-    _ scene: ScrollFixtureScene, offsets: [Int], blinkCaret: Bool = false, config: ScrollStitcherConfig = .default
+    _ scene: ScrollFixtureScene, offsets: [Int], blinkCaret: Bool = false, config: ScrollStitcherConfig = .default,
+    hinted: Bool = false
 ) -> (results: [ScrollStitchAppendResult], stitcher: ScrollStitcher) {
     var stitcher = ScrollStitcher(config: config)
     var results: [ScrollStitchAppendResult] = []
+    var lastStitched = offsets.first ?? 0
     for (index, offset) in offsets.enumerated() {
-        results.append(autoreleasepool {
-            stitcher.append(frame: scene.frame(at: offset, caretVisible: blinkCaret && index % 2 == 0))
-        })
+        let result = autoreleasepool {
+            stitcher.append(
+                frame: scene.frame(at: offset, caretVisible: blinkCaret && index % 2 == 0, tick: index),
+                expectedDelta: hinted && index > 0 ? scrollFixtureHint(offset - lastStitched) : nil
+            )
+        }
+        if case .appended = result { lastStitched = offset }
+        results.append(result)
     }
     return (results, stitcher)
 }
@@ -13883,6 +13891,7 @@ func testScrollStitcherIssue95() {
     testScrollStitcherRealisticPagesIssue95()
     testScrollStitcherReanchorIssue95()
     testScrollStitcherRound3Issue95()
+    testScrollStitcherRepeatingPagesIssue95()
     testScrollStitcherPerformanceIssue95()
 }
 
@@ -13906,8 +13915,12 @@ private func testScrollStitcherHardContentIssue95() {
     // Sparse 2880×1800 page: a 60 px text block every 1400 px.
     let sparseOffsets = (0...12).map { $0 * 400 }
     let sparsePage = makeScrollFixturePage(width: 2_880, height: 1_800 + sparseOffsets.last!, seed: 1_400) { $0 % 1_400 < 60 }
-    let sparse = runScrollScene(ScrollFixtureScene(page: sparsePage, frameHeight: 1_800), offsets: sparseOffsets)
+    // Little evidence per overlap: exact with the expected delta, and never wrong without it.
+    let sparseScene = ScrollFixtureScene(page: sparsePage, frameHeight: 1_800)
+    let sparse = runScrollScene(sparseScene, offsets: sparseOffsets, hinted: true)
     check(scrollResultsAppendedExactly(sparse.results, offsets: sparseOffsets, "sparse"), "#95 sparse page stitches every frame at its scroll delta")
+    let sparseUnhinted = runScrollScene(sparseScene, offsets: sparseOffsets)
+    check(scrollResultsNeverMisglue(sparseUnhinted.results, offsets: sparseOffsets, "sparse, no hint"), "#95 sparse page without a hint never glues at a wrong delta")
     check(sparse.stitcher.stickyFooterRows == 0, "#95 sparse page finds no false sticky footer (got \(String(describing: sparse.stitcher.stickyFooterRows)))")
     check(
         sparse.stitcher.result().map(scrollFixtureRGBA) == scrollPageTopRGBA(sparsePage, rows: sparsePage.height),
@@ -14131,12 +14144,15 @@ private func testScrollStitcherRound3Issue95() {
     _ = early.append(frame: barred.frame(at: 0))
     _ = early.reanchor(frame: barred.frame(at: 3_000))
     _ = early.append(frame: barred.frame(at: 3_250))
+    // Before any pair, no sticky rows are known: rows that merely look unchanged could be repeating
+    // content, so the frame is joined whole (bars show again at the gap) and nothing is cut.
     if let image = early.result(), let gap = early.gaps.first {
-        let afterGap = scrollFixtureRGBA(image.cropping(to: CGRect(x: 0, y: gap, width: 1_440, height: 200))!)
+        let afterGap = scrollFixtureRGBA(image.cropping(to: CGRect(x: 0, y: gap + 60, width: 1_440, height: 200))!)
         let expected = scrollFixtureRGBA(page.cropping(to: CGRect(x: 0, y: 3_000, width: 1_440, height: 200))!)
         let bottom = scrollFixtureRGBA(image.cropping(to: CGRect(x: 0, y: image.height - 40, width: 1_440, height: 40))!)
-        check(gap == 860 && afterGap == expected, "#95 reanchor right after the first frame keeps the header once (gap \(gap))")
-        check(bottom == scrollFixtureRGBA(footer) && image.height == 860 + 250 + 800 + 40, "#95 reanchor right after the first frame keeps the footer once (\(image.height))")
+        check(gap == 900 && afterGap == expected, "#95 reanchor right after the first frame joins it whole below the first (gap \(gap))")
+        check(bottom == scrollFixtureRGBA(footer) && image.height == 900 + 900 + 250, "#95 reanchor right after the first frame cuts no content (\(image.height))")
+        check(early.stickyHeaderRows == 60 && early.stickyFooterRows == 40, "#95 sticky bars are known again after the next pair")
     } else {
         check(false, "#95 reanchor right after the first frame records a gap")
     }
@@ -14152,6 +14168,72 @@ private func testScrollStitcherRound3Issue95() {
         check(scrollFixtureRGBA(snapshot) == pixels, "#95 image from result() is unchanged by later appends")
         check(shared.stripCapacityBytes == reservation, "#95 append after result() keeps the reservation instead of doubling (\(shared.stripCapacityBytes) vs \(reservation))")
     }
+}
+
+/// Repeating pages (forms, calendars, short-reply chat, photo grids), where a delta one block off fits
+/// almost as well as the true one; hover highlights; and the expected-delta window.
+private func testScrollStitcherRepeatingPagesIssue95() {
+    func isMiss(_ result: ScrollStitchAppendResult) -> Bool {
+        result == .noOverlap || result == .ambiguousOverlap
+    }
+    func pair(_ scene: ScrollFixtureScene, _ from: Int, _ to: Int, hinted: Bool) -> ScrollStitchAppendResult {
+        var stitcher = ScrollStitcher()
+        _ = stitcher.append(frame: scene.frame(at: from))
+        return stitcher.append(frame: scene.frame(at: to), expectedDelta: hinted ? scrollFixtureHint(to - from) : nil)
+    }
+
+    // Jumps past the overlap that used to glue one block off, with and without a hint.
+    let big = (width: 2_880, height: 1_800, pageHeight: 14_400, seed: UInt64(2_891))
+    let calendar = ScrollFixtureScene(page: makeScrollFixtureRepeatPage(.calendar, width: big.width, height: big.pageHeight, scale: 2, seed: big.seed), frameHeight: big.height)
+    let chat = ScrollFixtureScene(page: makeScrollFixtureRepeatPage(.chat, width: big.width, height: big.pageHeight, scale: 2, seed: big.seed), frameHeight: big.height)
+    let form = ScrollFixtureScene(page: makeScrollFixtureRepeatPage(.form(fieldsPerSection: 5), width: big.width, height: big.pageHeight, scale: 2, seed: big.seed), frameHeight: big.height)
+    var photos = ScrollFixtureScene(page: makeScrollFixtureRepeatPage(.photos, width: 1_440, height: 7_200, scale: 1, seed: 23), frameHeight: 900)
+    photos.header = makeScrollFixtureBar(width: 1_440, height: 120, hue: 0.55)
+    let jumps: [(String, ScrollFixtureScene, Int, Int)] = [
+        ("calendar, a month lost", calendar, 0, 2_705), ("chat with short replies", chat, 5_661, 7_498),
+        ("form one section off", form, 0, 1_600), ("form two sections off", form, 0, 2_705),
+        ("photo grid under a header", photos, 2_664, 3_449),
+    ]
+    for (name, scene, from, to) in jumps {
+        let unhinted = pair(scene, from, to, hinted: false)
+        let hinted = pair(scene, from, to, hinted: true)
+        check(isMiss(unhinted) && isMiss(hinted), "#95 \(name) jump \(from)->\(to) is never glued (\(unhinted), with hint \(hinted))")
+    }
+
+    // Ordinary scrolling: exact with the expected delta, never wrong without it.
+    let small = (width: 1_440, height: 900, pageHeight: 6_300)
+    func page(_ kind: ScrollFixtureRepeatKind, seed: UInt64 = 7) -> CGImage {
+        makeScrollFixtureRepeatPage(kind, width: small.width, height: small.pageHeight, scale: 1, seed: seed)
+    }
+    var hover = ScrollFixtureScene(page: page(.chat), frameHeight: small.height)
+    hover.hoverScreenY = small.height * 55 / 100
+    hover.hoverRowHeight = 56
+    var progress = ScrollFixtureScene(page: page(.chat), frameHeight: small.height)
+    progress.progressScreenY = small.height / 2
+    let scrolls: [(String, ScrollFixtureScene, [Int])] = [
+        ("form, 5 fields, 468 px steps", ScrollFixtureScene(page: page(.form(fieldsPerSection: 5)), frameHeight: small.height), [468]),
+        ("titled form, 3 fields, 40% steps", ScrollFixtureScene(page: page(.titledForm(fieldsPerSection: 3)), frameHeight: small.height), [360]),
+        ("calendar, big steps", ScrollFixtureScene(page: page(.calendar), frameHeight: small.height), [405, 270, 540]),
+        ("timeline, big steps", ScrollFixtureScene(page: page(.timeline), frameHeight: small.height), [405, 540]),
+        ("photo grid, wheel", ScrollFixtureScene(page: page(.photos), frameHeight: small.height), [60, 80, 40, 100]),
+        ("chat with a hover highlight", hover, [180, 315, 450, 80]),
+        ("chat with a mid-screen progress bar", progress, [180, 315, 450, 80]),
+    ]
+    for (name, scene, deltas) in scrolls {
+        let offsets = Array(scrollFixtureOffsets(deltas: deltas, pageHeight: small.pageHeight, contentHeight: small.height).prefix(14))
+        let hinted = runScrollScene(scene, offsets: offsets, hinted: true)
+        check(scrollResultsAppendedExactly(hinted.results, offsets: offsets, name), "#95 \(name): exact with the expected delta")
+        let unhinted = runScrollScene(scene, offsets: offsets)
+        check(scrollResultsNeverMisglue(unhinted.results, offsets: offsets, name), "#95 \(name): never wrong without it")
+    }
+
+    // A delta outside the window is never accepted, even when it fits perfectly.
+    let prose = ScrollFixtureScene(page: makeScrollFixturePage(width: 1_440, height: 4_000, seed: 31), frameHeight: 900)
+    var windowed = ScrollStitcher()
+    _ = windowed.append(frame: prose.frame(at: 0))
+    let outside = windowed.append(frame: prose.frame(at: 300), expectedDelta: 400...500)
+    check(isMiss(outside), "#95 a fitting delta outside the expected window is rejected (\(outside))")
+    check(windowed.append(frame: prose.frame(at: 300), expectedDelta: 250...350) == .appended(newRows: 300), "#95 the same frame is stitched once the window holds its delta")
 }
 
 /// 30 frames of 1440×900 @2x (2880×1800). This harness builds unoptimized, so the 1 s target from the

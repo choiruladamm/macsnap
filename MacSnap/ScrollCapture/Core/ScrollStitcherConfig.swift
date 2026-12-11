@@ -17,9 +17,15 @@ nonisolated struct ScrollStitcherConfig: Equatable, Sendable {
     /// Share of overlapping rows that may differ inside bands touching the top or bottom edge of the
     /// overlap (sticky or overlay bars that appear or change).
     var maxMismatchedRowFraction: Double = 0.45
-    /// Share of overlapping rows between those bands that may differ (a caret, a hover highlight).
-    /// A match with plenty of evidence may also have one interior mismatch per eight matched detail rows.
-    var maxInteriorMismatchedRowFraction: Double = 0.02
+    /// Between those edge bands, up to this many contiguous runs of mismatched rows are allowed, each at
+    /// most this share of the frame height: a hover highlight or a progress bar that stays on screen
+    /// differs where it was in the previous frame and where it is now.
+    var maxInteriorMismatchRuns: Int = 2
+    var maxInteriorMismatchRunFraction: Double = 0.125
+    /// Share of overlapping rows outside those bands and runs that may still differ (at least 2): kept
+    /// small, since a delta one repeat off (a form section, a calendar month) differs from the true one
+    /// only by a changed title or timestamp.
+    var maxInteriorMismatchedRowFraction: Double = 0.005
     /// Share of detail rows that may change while a frame still counts as "not scrolled".
     var maxChangedRowFractionForNoScroll: Double = 0.1
     /// Fewest rows the previous and the new frame must share, as rows and as a share of the frame height.
@@ -28,6 +34,9 @@ nonisolated struct ScrollStitcherConfig: Equatable, Sendable {
     /// Fewest matched detail rows (not flat color) a match needs, as rows and as a share of the frame height.
     var minimumEvidenceRows: Int = 8
     var minimumEvidenceFraction: Double = 1.0 / 60
+    /// Without an expected delta, a match needs this many times the minimum evidence: repeating grids
+    /// (calendars, spreadsheets) look unmoved on most rows, leaving little real evidence.
+    var unhintedEvidenceFactor: Double = 1.5
     /// Two candidate scroll deltas further apart than this that score about the same make the match ambiguous.
     var ambiguityRadiusRows: Int = 4
 

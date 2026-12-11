@@ -8,6 +8,12 @@ import Foundation
 /// rows are detected for every frame pair, so bars that appear, change or are translucent are kept
 /// once. Memory stays bounded: only the stitched strip and the previous frame's row signatures are kept.
 ///
+/// Pass `expectedDelta` whenever the caller knows roughly how far the content scrolled (an auto-scroll
+/// step, or summed scroll-wheel / trackpad deltas in pixels with a tolerance for momentum): only scroll
+/// deltas inside it are accepted. Without it the stitcher still works, but repeating content (forms,
+/// calendars, grids) is reported as ambiguous far more often, because a delta shifted by one repeat
+/// fits as well as the true one.
+///
 /// After a miss (`.noOverlap` / `.ambiguousOverlap`) the last stitched frame stays the anchor, so
 /// scrolling back to it resumes. To carry on from a newer frame instead, call `reanchor(frame:)`:
 /// it records a gap in `gaps` so the UI can show where content may be missing.
@@ -46,7 +52,10 @@ nonisolated struct ScrollStitcher: Sendable {
         frameWidth > 0 ? strip.count / (frameWidth * 4) : 0
     }
 
-    mutating func append(frame: CGImage) -> ScrollStitchAppendResult {
+    /// Adds `frame`, the next capture after the last stitched frame.
+    /// - Parameter expectedDelta: how many pixels the content scrolled since the last stitched frame,
+    ///   as a range (estimate ± tolerance). A delta outside it is never accepted.
+    mutating func append(frame: CGImage, expectedDelta: ClosedRange<Int>? = nil) -> ScrollStitchAppendResult {
         guard !isHeightLimitReached else { return .heightLimitReached }
         let width = frame.width
         let height = frame.height
@@ -73,16 +82,18 @@ nonisolated struct ScrollStitcher: Sendable {
         guard width == frameWidth, height == frameHeight, let colorSpace,
               let pixels = Self.rgbaPixels(of: frame, colorSpace: colorSpace)
         else { return .invalidFrame }
-        return stitch(pixels, current: signatures(of: pixels), after: previous)
+        return stitch(pixels, current: signatures(of: pixels), after: previous, window: expectedDelta)
     }
 
     /// Continues the capture from `frame` after matching stalled (a fast flick, an animated region).
     /// It first tries a normal match: if the frame lines up or hasn't scrolled, this is `append` and
     /// no gap is recorded. Only on a real miss is the frame joined below the output without overlap:
-    /// sticky rows (known, or found by comparing with the last stitched frame) are kept once, and the
-    /// join's y position is added to `gaps`. Later frames are matched against `frame`.
+    /// the sticky rows the last stitched pair found are kept once, and the join's y position is added
+    /// to `gaps`. Later frames are matched against `frame`. Rows that merely look unchanged are not
+    /// treated as sticky (on repeating pages they match by coincidence), so right after the first
+    /// frame, before any pair, the frame is joined whole and its bars appear again at the gap.
     /// Before the first frame this is a plain `append`.
-    mutating func reanchor(frame: CGImage) -> ScrollStitchAppendResult {
+    mutating func reanchor(frame: CGImage, expectedDelta: ClosedRange<Int>? = nil) -> ScrollStitchAppendResult {
         guard let previous else { return append(frame: frame) }
         guard !isHeightLimitReached else { return .heightLimitReached }
         let height = frame.height
@@ -90,12 +101,11 @@ nonisolated struct ScrollStitcher: Sendable {
               let pixels = Self.rgbaPixels(of: frame, colorSpace: colorSpace)
         else { return .invalidFrame }
         let current = signatures(of: pixels)
-        let matched = stitch(pixels, current: current, after: previous)
+        let matched = stitch(pixels, current: current, after: previous, window: expectedDelta)
         guard matched == .noOverlap || matched == .ambiguousOverlap else { return matched }
 
-        let unchanged = previous.unchangedEdgeRows(with: current)
-        let header = max(stickyHeaderRows ?? 0, unchanged.top)
-        let footer = max(stickyFooterRows ?? 0, unchanged.bottom)
+        let header = stickyHeaderRows ?? 0
+        let footer = stickyFooterRows ?? 0
         let added = height - header - footer
         guard added > 0, stitchedHeight + added <= config.maxOutputHeight else {
             isHeightLimitReached = added > 0
@@ -118,7 +128,8 @@ nonisolated struct ScrollStitcher: Sendable {
 
     /// Matches `current` against `previous` and, on a clear scroll, adds the new rows.
     private mutating func stitch(
-        _ pixels: [UInt8], current: ScrollRowSignatures, after previous: ScrollRowSignatures
+        _ pixels: [UInt8], current: ScrollRowSignatures, after previous: ScrollRowSignatures,
+        window: ClosedRange<Int>?
     ) -> ScrollStitchAppendResult {
         let height = frameHeight
         // Skip the sticky rows the last pair found; if that fails (a bar went away), compare everything.
@@ -126,11 +137,14 @@ nonisolated struct ScrollStitcher: Sendable {
             with: current,
             top: stickyHeaderRows ?? 0,
             bottom: height - (stickyFooterRows ?? 0),
-            hint: lastDelta,
+            window: window,
+            startAt: lastDelta,
             config: config
         )
         if (stickyHeaderRows ?? 0) + (stickyFooterRows ?? 0) > 0, !overlap.isDelta {
-            overlap = previous.overlap(with: current, top: 0, bottom: height, hint: lastDelta, config: config)
+            overlap = previous.overlap(
+                with: current, top: 0, bottom: height, window: window, startAt: lastDelta, config: config
+            )
         }
         let delta: Int
         switch overlap {

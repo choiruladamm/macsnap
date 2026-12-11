@@ -249,6 +249,159 @@ func makeScrollFixtureSettingsPage(width: Int, height: Int, scale: CGFloat, dark
     return context.makeImage()!
 }
 
+/// Pages built from repeating blocks, where a delta one block off fits almost as well as the true one.
+enum ScrollFixtureRepeatKind {
+    /// Form sections with identical fields; only the section number differs ("Contact 3").
+    case form(fieldsPerSection: Int)
+    /// The same with section names (eight, then numbered: "Site manager 2").
+    case titledForm(fieldsPerSection: Int)
+    /// Month grids: the same weekday header and 6-week grid every month.
+    case calendar
+    /// Chat with short replies ("ok", "thanks") and avatars.
+    case chat
+    /// A grid of 3 gradient photo tiles per row.
+    case photos
+    /// A vertical rule with dots and timestamps only.
+    case timeline
+}
+
+/// Draws `kind` at `scale` (1 or 2); same generator and vocabulary as the round-4 review harness.
+func makeScrollFixtureRepeatPage(
+    _ kind: ScrollFixtureRepeatKind, width: Int, height: Int, scale s: CGFloat, seed: UInt64, dark: Bool = false
+) -> CGImage {
+    struct LCG {
+        var state: UInt64
+        mutating func next(_ bound: Int) -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int((state >> 33) % UInt64(bound))
+        }
+    }
+    let words = "invoice delivery north east level site manager weekly report budget review schedule meeting customer account notes summary update project status pending approved draft shipment order payment"
+        .split(separator: " ").map(String.init)
+    func gray(_ v: CGFloat) -> CGColor { CGColor(srgbRed: v, green: v, blue: v, alpha: 1) }
+    func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: 1) }
+    let c = scrollFixtureContext(width: width, height: height)
+    c.setBlendMode(.normal)
+    c.setShouldAntialias(true)
+    let W = CGFloat(width), H = CGFloat(height)
+    func rect(_ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: CGColor) {
+        c.setFillColor(color)
+        c.fill(CGRect(x: x, y: H - top - h, width: w, height: h))
+    }
+    func stroke(_ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: CGColor) {
+        c.setStrokeColor(color)
+        c.setLineWidth(s)
+        c.stroke(CGRect(x: x, y: H - top - h, width: w, height: h))
+    }
+    func circle(_ cx: CGFloat, _ ctop: CGFloat, _ r: CGFloat, _ color: CGColor) {
+        c.setFillColor(color)
+        c.fillEllipse(in: CGRect(x: cx - r, y: H - ctop - r, width: 2 * r, height: 2 * r))
+    }
+    func text(_ string: String, _ x: CGFloat, _ baseline: CGFloat, _ color: CGColor, size: CGFloat = 13) {
+        let font = CTFontCreateWithName("Helvetica" as CFString, size * s, nil)
+        let attributed = NSAttributedString(string: string, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+        ])
+        c.textPosition = CGPoint(x: x, y: H - baseline)
+        CTLineDraw(CTLineCreateWithAttributedString(attributed), c)
+    }
+    let fg = gray(dark ? 0.9 : 0.1), sub = gray(dark ? 0.6 : 0.5), sep = gray(dark ? 0.22 : 0.88)
+    rect(0, 0, W, H, gray(dark ? 0.12 : 1))
+    var r = LCG(state: seed)
+    var y: CGFloat = 20 * s
+    let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let titles = ["Primary contact", "Site manager", "Billing address", "Delivery address", "Emergency contact", "Project lead", "Accounts payable", "Warehouse"]
+    var month = 0, firstDay = 3, section = 1
+    while y < H - 160 * s {
+        switch kind {
+        case .calendar:
+            text("\(months[month % 12]) \(2027 + month / 12)", 20 * s, y + 24 * s, fg, size: 20)
+            y += 40 * s
+            let cw = (W - 80 * s) / 7
+            for (i, d) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].enumerated() {
+                text(d, 20 * s + CGFloat(i) * cw + 6 * s, y + 14 * s, sub, size: 11)
+            }
+            y += 22 * s
+            let days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month % 12]
+            for week in 0..<6 {
+                for column in 0..<7 {
+                    let day = week * 7 + column - firstDay + 1
+                    let x = 20 * s + CGFloat(column) * cw
+                    stroke(x, y, cw, 90 * s, sep)
+                    if day >= 1 && day <= days {
+                        text("\(day)", x + 6 * s, y + 16 * s, fg, size: 12)
+                        if r.next(6) == 0 {
+                            rect(x + 4 * s, y + 30 * s, cw - 8 * s, 16 * s, rgb(0.3, 0.55, 0.9))
+                            text(words[r.next(words.count)], x + 8 * s, y + 42 * s, gray(1), size: 10)
+                        }
+                    }
+                }
+                y += 90 * s
+            }
+            firstDay = (firstDay + days) % 7
+            month += 1
+            y += 30 * s
+        case .form(let fields), .titledForm(let fields):
+            if case .titledForm = kind {
+                // Past the eighth section a number keeps the page from repeating exactly (which no
+                // matcher could tell apart without the expected delta).
+                let round = (section - 1) / titles.count
+                text(titles[(section - 1) % titles.count] + (round > 0 ? " \(round + 1)" : ""), 24 * s, y + 24 * s, fg, size: 18)
+            } else {
+                text("Contact \(section)", 24 * s, y + 24 * s, fg, size: 18)
+            }
+            y += 44 * s
+            for label in ["Full name", "Email", "Phone", "Company", "Role"].prefix(fields) {
+                text(label, 24 * s, y + 14 * s, sub, size: 12)
+                rect(24 * s, y + 22 * s, W * 0.6, 32 * s, gray(dark ? 0.18 : 0.98))
+                stroke(24 * s, y + 22 * s, W * 0.6, 32 * s, sep)
+                y += 70 * s
+            }
+            rect(24 * s, y + 10 * s, W - 48 * s, s, sep)
+            y += 30 * s
+            section += 1
+        case .photos:
+            let tileWidth = (W - 80 * s) / 3, tileHeight = tileWidth * 0.75
+            for i in 0..<3 {
+                let a = CGFloat(r.next(100)) / 100, b = CGFloat(r.next(100)) / 100, cc = CGFloat(r.next(100)) / 100
+                let gradient = CGGradient(
+                    colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!, colors: [rgb(a, b, cc), rgb(cc, a, b)] as CFArray, locations: nil
+                )!
+                let x = 20 * s + CGFloat(i) * (tileWidth + 20 * s)
+                c.saveGState()
+                c.clip(to: CGRect(x: x, y: H - y - tileHeight, width: tileWidth, height: tileHeight))
+                c.drawLinearGradient(gradient, start: CGPoint(x: x, y: H - y), end: CGPoint(x: x + tileWidth, y: H - y - tileHeight), options: [])
+                c.restoreGState()
+            }
+            y += tileHeight + 20 * s
+        case .timeline:
+            rect(60 * s, y, 2 * s, 64 * s, sep)
+            circle(61 * s, y + 20 * s, 5 * s, sub)
+            text(String(format: "%02d:%02d", 8 + r.next(10), r.next(60)), 80 * s, y + 25 * s, fg, size: 13)
+            y += 64 * s
+        case .chat:
+            let mine = r.next(2) == 0
+            let message = ["ok", "thanks", "sure", "ok!", "yes", "on it", "done", "thanks!", "see you", "noted"][r.next(10)]
+            let bubbleWidth = CGFloat(message.count) * 8 * s + 28 * s
+            if mine {
+                rect(W - 60 * s - bubbleWidth, y, bubbleWidth, 34 * s, rgb(0.2, 0.5, 1))
+                text(message, W - 60 * s - bubbleWidth + 14 * s, y + 22 * s, gray(1))
+            } else {
+                circle(36 * s, y + 17 * s, 14 * s, rgb(0.6, 0.4, 0.3))
+                rect(60 * s, y, bubbleWidth, 34 * s, gray(dark ? 0.25 : 0.92))
+                text(message, 74 * s, y + 22 * s, fg)
+            }
+            if r.next(5) == 0 {
+                _ = r.next(50)
+                y += 30 * s
+            }
+            y += 46 * s
+        }
+    }
+    return c.makeImage()!
+}
+
 func makeScrollFixtureBar(width: Int, height: Int, hue: CGFloat) -> CGImage {
     let context = scrollFixtureContext(width: width, height: height)
     context.setFillColor(CGColor(srgbRed: hue, green: 0.35, blue: 0.6, alpha: 1))
@@ -277,10 +430,15 @@ struct ScrollFixtureScene {
     var caret: (x: Int, pageY: Int, height: Int)?
     /// Render frames as float16 extended linear sRGB (like an HDR capture).
     var float16 = false
+    /// A pointer resting at this screen y highlights the page row under it (rows of `hoverRowHeight`).
+    var hoverScreenY: Int?
+    var hoverRowHeight = 112
+    /// A progress bar fixed at this screen y, filling up with each frame's `tick`.
+    var progressScreenY: Int?
 
     var contentHeight: Int { frameHeight - (header?.height ?? 0) - (footer?.height ?? 0) }
 
-    func frame(at offset: Int, caretVisible: Bool = false) -> CGImage {
+    func frame(at offset: Int, caretVisible: Bool = false, tick: Int = 0) -> CGImage {
         let width = page.width
         let context: CGContext
         if float16 {
@@ -323,6 +481,18 @@ struct ScrollFixtureScene {
             context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45))
             context.fill(CGRect(x: width - 11, y: frameHeight - top - thumb, width: 8, height: thumb))
         }
+        if let hoverScreenY {
+            let rowTop = (offset + hoverScreenY - contentTop) / hoverRowHeight * hoverRowHeight - offset + contentTop
+            context.setFillColor(CGColor(srgbRed: 0.2, green: 0.4, blue: 1, alpha: 0.12))
+            context.fill(CGRect(x: 0, y: frameHeight - rowTop - hoverRowHeight, width: width, height: hoverRowHeight))
+        }
+        if let progressScreenY {
+            let barWidth = width - width / 18
+            context.setFillColor(CGColor(srgbRed: 0.9, green: 0.9, blue: 0.9, alpha: 1))
+            context.fill(CGRect(x: width / 36, y: frameHeight - progressScreenY - 12, width: barWidth, height: 12))
+            context.setFillColor(CGColor(srgbRed: 0.2, green: 0.5, blue: 1, alpha: 1))
+            context.fill(CGRect(x: width / 36, y: frameHeight - progressScreenY - 12, width: barWidth * (tick % 50) / 50, height: 12))
+        }
         if let overlayHeader, offset >= overlayFromOffset {
             context.setAlpha(overlayAlpha)
             context.draw(overlayHeader, in: CGRect(
@@ -362,7 +532,15 @@ struct ScrollStitchTiming {
 /// Stitches 30 frames of 1440×900 @2x (2880×1800) and times only `append` + `result()`.
 /// Dense pages are text all the way down under a 120 px header and 80 px footer; sparse pages have
 /// a 60 px text block every 1400 px and no bars (so every 1400-row overlap holds a block).
-func measureScrollStitch30Frames(sparse: Bool) -> ScrollStitchTiming {
+/// The expected-delta window a UI would pass: the true scroll ± 15% (at least ± 2 px).
+func scrollFixtureHint(_ delta: Int) -> ClosedRange<Int> {
+    let tolerance = max(2, delta * 15 / 100)
+    return max(0, delta - tolerance)...(delta + tolerance)
+}
+
+/// `hinted` passes each frame's expected delta, as the capture UI does; without it the stitcher
+/// searches every delta (the fallback).
+func measureScrollStitch30Frames(sparse: Bool, hinted: Bool = true) -> ScrollStitchTiming {
     let width = 2_880
     let frameHeight = 1_800
     let header = sparse ? nil : makeScrollFixtureBar(width: width, height: 120, hue: 0.3)
@@ -381,12 +559,14 @@ func measureScrollStitch30Frames(sparse: Bool) -> ScrollStitchTiming {
     var elapsed = Duration.zero
     var appendedAll = true
     let clock = ContinuousClock()
+    var lastStitched = 0
     for offset in offsets {
         autoreleasepool {
             let frame = scene.frame(at: offset)
+            let hint = hinted ? scrollFixtureHint(offset - lastStitched) : nil
             var result = ScrollStitchAppendResult.invalidFrame
-            elapsed += clock.measure { result = stitcher.append(frame: frame) }
-            if case .appended = result {} else { appendedAll = false }
+            elapsed += clock.measure { result = stitcher.append(frame: frame, expectedDelta: hint) }
+            if case .appended = result { lastStitched = offset } else { appendedAll = false }
         }
     }
     var image: CGImage?
