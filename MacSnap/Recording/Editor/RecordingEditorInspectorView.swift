@@ -114,21 +114,15 @@ struct RecordingEditorInspectorView: View {
         }
 
         Section("Cursor") {
-            // The segmented control's natural width is a few points wider than an inspector row,
-            // so Form flipped between its natural and compressed width whenever a switch below
-            // was turned on. Stack the label by hand and give the picker no ideal width so it
-            // always just fills the row.
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Size")
-                Picker("Size", selection: binding(\.cursorStyle.size) { model.setCursorSize($0, undoManager: undoManager) }) {
-                    ForEach(RecordingCursorSize.allCases) { size in
-                        Text(size.title).tag(size)
-                    }
+            // A menu, not a segmented control: the three segments are wider than an inspector row,
+            // and whenever a switch in this section changed, AppKit briefly laid the control out at
+            // that natural width before SwiftUI squeezed it back, so it visibly jumped.
+            Picker("Size", selection: binding(\.cursorStyle.size) { model.setCursorSize($0, undoManager: undoManager) }) {
+                ForEach(RecordingCursorSize.allCases) { size in
+                    Text(size.title).tag(size)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
             }
+            .pickerStyle(.menu)
 
             Toggle("Click highlight", isOn: binding(\.cursorStyle.showClickHighlight) {
                 model.setClickHighlight($0, undoManager: undoManager)
