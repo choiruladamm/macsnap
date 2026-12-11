@@ -1734,12 +1734,6 @@ final class RecordingEditorModel {
         case unreadable(String)
     }
 
-    private nonisolated enum LoadedProjectResult: Sendable {
-        case loaded(RecordingEditProject)
-        case missing
-        case unreadable(String)
-    }
-
     private nonisolated struct LoadedAssets: Sendable {
         let videoTrackID: CMPersistentTrackID
         let naturalSize: CGSize
@@ -1747,7 +1741,7 @@ final class RecordingEditorModel {
         let frameRate: Double
         let hasAudioTrack: Bool
         let eventLogResult: LoadedEventLogResult
-        let savedProjectResult: LoadedProjectResult
+        let savedProjectResult: RecordingEditProject.SidecarLoadResult
     }
 
     @concurrent
@@ -1777,20 +1771,7 @@ final class RecordingEditorModel {
             eventLogResult = .unreadable(error.localizedDescription)
         }
 
-        let savedProjectResult: LoadedProjectResult
-        if fm.fileExists(atPath: projectURL.path(percentEncoded: false)) {
-            do {
-                let data = try Data(contentsOf: projectURL)
-                let decoded = try RecordingEditProject.decodeJSON(data)
-                savedProjectResult = .loaded(decoded)
-            } catch let error as RecordingEditProjectError {
-                savedProjectResult = .unreadable(error.localizedDescription)
-            } catch {
-                savedProjectResult = .unreadable("Saved edit project couldn’t be read (\(error.localizedDescription)).")
-            }
-        } else {
-            savedProjectResult = .missing
-        }
+        let savedProjectResult = RecordingEditProject.loadSidecar(at: projectURL)
 
         return LoadedAssets(
             videoTrackID: info.track.trackID,
