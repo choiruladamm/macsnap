@@ -25,6 +25,15 @@ nonisolated enum RecordingExporter {
         }
     }
 
+    /// Compositor class for MP4 export.
+    static let videoCompositor: RecordingVideoCompositor.Type = RecordingVideoCompositor.self
+
+    /// Pixel format of composed frames handed from the compositor to the encoder.
+    static let compositionOutputPixelBufferAttributes: [String: any Sendable] = [
+        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+        kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+
     static let missingEventLogWarning = "Cursor and zoom data wasn’t found — exported without cursor or auto-zoom."
     static let unreadableEventLogFallbackWarning = "Exported without cursor or auto-zoom because cursor and zoom data couldn’t be read."
 
@@ -119,7 +128,8 @@ nonisolated enum RecordingExporter {
         let videoComposition = RecordingVideoCompositionBuilder.makeVideoComposition(
             videoTrackID: videoInfo.track.trackID,
             duration: videoInfo.duration,
-            renderPlan: renderPlan
+            renderPlan: renderPlan,
+            compositor: videoCompositor
         )
 
         let destinationFolder = (outputURL ?? masterVideoURL).deletingLastPathComponent()
@@ -174,10 +184,7 @@ nonisolated enum RecordingExporter {
 
         let videoReaderOutput = AVAssetReaderVideoCompositionOutput(
             videoTracks: [videoInfo.track],
-            videoSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-            ]
+            videoSettings: compositionOutputPixelBufferAttributes
         )
         videoReaderOutput.videoComposition = videoComposition
         videoReaderOutput.alwaysCopiesSampleData = false

@@ -12,7 +12,7 @@ import Synchronization
 /// Works identically for both offline export (`AVAssetExportSession`) and F8c live preview
 /// (`AVPlayerItem.videoComposition`). Uses `cacheIntermediates: false` + per-frame `autoreleasepool`
 /// to keep RSS flat across long 1080p60 exports.
-nonisolated final class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
+nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     // Safety invariant for `@unchecked Sendable`:
     // - `ciContext`, `colorSpace`, `frameRenderer`, and `renderQueue` are immutable thread-safe components.
     // - `activeCancelCount` is guarded by `Synchronization.Mutex`.
@@ -32,10 +32,13 @@ nonisolated final class RecordingVideoCompositor: NSObject, AVVideoCompositing, 
         }
     }
 
-    let sourcePixelBufferAttributes: [String: any Sendable]? = [
+    /// Pixel format the compositor asks the decoder for.
+    static let sourcePixelBufferFormat: [String: any Sendable] = [
         kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
         kCVPixelBufferMetalCompatibilityKey as String: true,
     ]
+
+    let sourcePixelBufferAttributes: [String: any Sendable]? = RecordingVideoCompositor.sourcePixelBufferFormat
 
     let requiredPixelBufferAttributesForRenderContext: [String: any Sendable] = [
         kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
