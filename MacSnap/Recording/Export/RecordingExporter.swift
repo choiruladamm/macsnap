@@ -25,12 +25,13 @@ nonisolated enum RecordingExporter {
         }
     }
 
-    /// Compositor class for MP4 export.
-    static let videoCompositor: RecordingVideoCompositor.Type = RecordingVideoCompositor.self
+    /// Compositor for MP4 export: renders straight into encoder-native 4:2:0, so the H.264/HEVC
+    /// encoder takes frames without a BGRA→YUV conversion (#106).
+    static let videoCompositor: RecordingVideoCompositor.Type = RecordingVideoCompositorYUV.self
 
     /// Pixel format of composed frames handed from the compositor to the encoder.
     static let compositionOutputPixelBufferAttributes: [String: any Sendable] = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+        kCVPixelBufferPixelFormatTypeKey as String: Int(RecordingVideoCompositorYUV.outputPixelFormat),
         kCVPixelBufferMetalCompatibilityKey as String: true,
     ]
 

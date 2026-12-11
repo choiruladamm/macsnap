@@ -9,14 +9,19 @@ import Synchronization
 /// Custom `AVVideoCompositing` rendering auto-zoom camera transforms, vector cursor overlays,
 /// click ripples, and optional frame presentation off the main actor.
 ///
-/// Works identically for both offline export (`AVAssetExportSession`) and F8c live preview
-/// (`AVPlayerItem.videoComposition`). Uses `cacheIntermediates: false` + per-frame `autoreleasepool`
-/// to keep RSS flat across long 1080p60 exports.
+/// Works identically for both offline export and F8c live preview (`AVPlayerItem.videoComposition`).
+/// Uses `cacheIntermediates: false` + per-frame `autoreleasepool` to keep RSS flat across long exports.
+///
+/// Decodes source frames as native 4:2:0 YCbCr (Core Image converts on the GPU) and queues each frame's
+/// GPU render without blocking on it, so CPU frame setup, GPU compositing and the reader/encoder overlap.
+/// This class outputs BGRA (preview, GIF); `RecordingVideoCompositorYUV` outputs encoder-native 4:2:0
+/// for MP4 export so the encoder skips a BGRA→YUV pass (#106).
 nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     // Safety invariant for `@unchecked Sendable`:
     // - `ciContext`, `colorSpace`, `frameRenderer`, and `renderQueue` are immutable thread-safe components.
     // - `activeCancelCount` is guarded by `Synchronization.Mutex`.
     // - `renderContext` is accessed exclusively on `renderQueue`.
+    // - `completionQueue` only waits on immutable `CIRenderTask`s and finishes their requests.
 
     private enum CompositorError: LocalizedError {
         case invalidInstruction
@@ -34,19 +39,36 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
 
     /// Pixel format the compositor asks the decoder for.
     static let sourcePixelBufferFormat: [String: any Sendable] = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
         kCVPixelBufferMetalCompatibilityKey as String: true,
     ]
 
     let sourcePixelBufferAttributes: [String: any Sendable]? = RecordingVideoCompositor.sourcePixelBufferFormat
 
-    let requiredPixelBufferAttributesForRenderContext: [String: any Sendable] = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-    ]
+    /// Pixel format of composed output frames.
+    class var outputPixelFormat: OSType { kCVPixelFormatType_32BGRA }
+
+    var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(Self.outputPixelFormat),
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+    }
+
+    /// A started GPU render and its destination buffer.
+    /// Safety invariant for `@unchecked Sendable`: built on `renderQueue`, then handed to
+    /// `completionQueue` exactly once; `renderQueue` never touches the task or buffer again.
+    private struct PendingFrame: @unchecked Sendable {
+        let task: CIRenderTask
+        let buffer: CVPixelBuffer
+    }
 
     private let renderQueue = DispatchQueue(
         label: "com.choiruladamm.macsnap.recording.compositor",
+        qos: .userInitiated
+    )
+    private let completionQueue = DispatchQueue(
+        label: "com.choiruladamm.macsnap.recording.compositor-complete",
         qos: .userInitiated
     )
     private let ciContext: CIContext
@@ -120,14 +142,37 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
                 )
 
                 let outputBounds = CGRect(origin: .zero, size: instruction.renderPlan.outputSize)
-                self.ciContext.render(
-                    outputImage,
-                    to: outputBuffer,
-                    bounds: outputBounds,
-                    colorSpace: self.colorSpace
-                )
+                if CVPixelBufferGetPlaneCount(outputBuffer) > 0 {
+                    // Same values the encoder is tagged with, so Core Image's RGB→YCbCr uses BT.709.
+                    CVBufferSetAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+                    CVBufferSetAttachment(outputBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+                    CVBufferSetAttachment(outputBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+                }
+                let destination = CIRenderDestination(pixelBuffer: outputBuffer)
+                destination.colorSpace = self.colorSpace
+                let task: CIRenderTask
+                do {
+                    task = try self.ciContext.startTask(
+                        toRender: outputImage,
+                        from: outputBounds,
+                        to: destination,
+                        at: .zero
+                    )
+                } catch {
+                    asyncVideoCompositionRequest.finish(with: error)
+                    return
+                }
 
-                asyncVideoCompositionRequest.finish(withComposedVideoFrame: outputBuffer)
+                // Wait for the GPU off `renderQueue` so the next frame's setup overlaps this render.
+                let pending = PendingFrame(task: task, buffer: outputBuffer)
+                self.completionQueue.async {
+                    do {
+                        _ = try pending.task.waitUntilCompleted()
+                        asyncVideoCompositionRequest.finish(withComposedVideoFrame: pending.buffer)
+                    } catch {
+                        asyncVideoCompositionRequest.finish(with: error)
+                    }
+                }
             }
         }
     }
@@ -139,4 +184,9 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
             activeCancelCount.withLock { $0 = max(0, $0 - 1) }
         }
     }
+}
+
+/// MP4 export compositor: composes straight into encoder-native 4:2:0 video-range YCbCr (#106).
+nonisolated final class RecordingVideoCompositorYUV: RecordingVideoCompositor, @unchecked Sendable {
+    override class var outputPixelFormat: OSType { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }
 }
