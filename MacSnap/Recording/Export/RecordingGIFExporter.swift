@@ -100,6 +100,12 @@ nonisolated enum RecordingGIFExporter {
         let frameDelay = 1.0 / Double(fps)
         let maxFrames = RecordingGIFExportConfig.maxFrameCount
 
+        let outcomes = try await RecordingExporter.autoPlanOutcomes(
+            masterVideoURL: masterVideoURL,
+            eventLog: eventLog,
+            overrideSegments: overrideSegments,
+            config: renderConfig
+        )
         let renderPlan = RecordingRenderPlan.make(
             eventLog: eventLog,
             overrideSegments: overrideSegments,
@@ -108,7 +114,8 @@ nonisolated enum RecordingGIFExporter {
             sourceSize: videoInfo.naturalSize,
             duration: totalDuration,
             frameRate: Double(fps),
-            config: renderConfig
+            config: renderConfig,
+            outcomes: outcomes
         )
 
         let videoComposition = RecordingVideoCompositionBuilder.makeVideoComposition(

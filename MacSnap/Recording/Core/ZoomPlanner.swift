@@ -127,7 +127,8 @@ nonisolated enum ZoomPlanner {
         /// Outcome-aware (#129): a full-screen change caps the hold and the next action starts a new session.
         var tailHoldCap: Double? = nil
         var endsSession = false
-        /// #129: a no-change click the cursor left at once may merge into a session but never opens one.
+        /// #129 (Clicks only): a no-change click the cursor left at once may merge into a session but never
+        /// opens one. Follow ignores it: its span chunking moves too much when an opening click goes away.
         var opensSession = true
 
         var focus: ZoomFocusPoint {
@@ -177,7 +178,6 @@ nonisolated enum ZoomPlanner {
         let clickTimes: [Double]
         var tailHoldCap: Double? = nil
         var endsSession = false
-        var opensSession = true
     }
 
     private struct FollowSpan {
@@ -365,8 +365,7 @@ nonisolated enum ZoomPlanner {
                 duration: duration
             ),
             duration: duration,
-            config: config,
-            localChanges: localChanges(outcomes)
+            config: config
         )
     }
 
@@ -642,48 +641,6 @@ nonisolated enum ZoomPlanner {
             capped.endsSession = true
             return capped
         }
-    }
-
-    /// #129: local changes (popover, menu) a click opened, at the click's press time.
-    private static func localChanges(_ outcomes: [ZoomActionOutcome]) -> [(time: Double, rect: CameraRect)] {
-        outcomes.compactMap { outcome in
-            guard outcome.kind == .local, let rect = outcome.changedRect else { return nil }
-            return (outcome.time, rect)
-        }
-    }
-
-    private static func framingLocalChanges(_ shots: [ClickShot], _ changes: [(time: Double, rect: CameraRect)]) -> [ClickShot] {
-        guard !changes.isEmpty else { return shots }
-        return shots.map { shot in
-            var framed = shot
-            framed.center = framedCenter(shot.points, shot.center, shot.zoom, shot.actionStartTime...shot.actionEndTime, changes)
-            return framed
-        }
-    }
-
-    /// #129: re-centres a shot at its own zoom so it also holds the local change one of its clicks opened,
-    /// when the shot's points plus the change still fit the safe area. Zoom and click grouping stay as
-    /// planned, so a change never widens a shot or splits a gesture.
-    private static func framedCenter(
-        _ points: [ZoomFocusPoint],
-        _ center: ZoomFocusPoint,
-        _ zoom: Double,
-        _ actions: ClosedRange<Double>,
-        _ changes: [(time: Double, rect: CameraRect)]
-    ) -> ZoomFocusPoint {
-        var framed = points
-        var result = center
-        for change in changes where change.time >= actions.lowerBound - 0.01 && change.time <= actions.upperBound + 0.01 {
-            let candidate = framed + [
-                ZoomFocusPoint(x: change.rect.x, y: change.rect.y),
-                ZoomFocusPoint(x: change.rect.x + change.rect.width, y: change.rect.y + change.rect.height),
-            ]
-            let fit = fitPoints(candidate, zoom: zoom, margin: shotSafeMargin)
-            guard fit.fits else { continue }
-            framed = candidate
-            result = fit.center
-        }
-        return result
     }
 
     /// Far corner of the context menu a right-click opens down-right of `click`.
@@ -1304,8 +1261,7 @@ nonisolated enum ZoomPlanner {
         from sessions: [MutableSession],
         samples: [NormalizedSample],
         duration: Double,
-        config: ZoomPlannerConfig,
-        localChanges: [(time: Double, rect: CameraRect)]
+        config: ZoomPlannerConfig
     ) -> [ZoomSegment] {
         var segments: [ZoomSegment] = []
         segments.reserveCapacity(sessions.count)
@@ -1351,7 +1307,6 @@ nonisolated enum ZoomPlanner {
                 config: config
             )
             guard !shots.isEmpty else { continue }
-            shots = framingLocalChanges(shots, localChanges)
 
             // Predictively time Shot 0 so the transition finishes `config.leadInSeconds` (~0.15–0.18 s)
             // before the first action in the session.
@@ -2016,8 +1971,7 @@ nonisolated enum ZoomPlanner {
                     isDiscrete: true,
                     clickTimes: clickTimes,
                     tailHoldCap: trigger.tailHoldCap,
-                    endsSession: trigger.endsSession,
-                    opensSession: trigger.opensSession
+                    endsSession: trigger.endsSession
                 )
             )
         }
@@ -2052,8 +2006,7 @@ nonisolated enum ZoomPlanner {
             spans: spans,
             samples: normalizedSamples,
             duration: duration,
-            config: config,
-            localChanges: localChanges(outcomes)
+            config: config
         )
     }
 
@@ -2202,7 +2155,7 @@ nonisolated enum ZoomPlanner {
                 last.primarySource = preferredSource(last.primarySource, activity.source)
                 last.clickTimes.append(contentsOf: activity.clickTimes)
                 spans[spans.count - 1] = last
-            } else if activity.opensSession {
+            } else {
                 var span = FollowSpan(
                     startTime: initialStart,
                     pathStartTime: pathStart,
@@ -2254,8 +2207,7 @@ nonisolated enum ZoomPlanner {
         spans: [FollowSpan],
         samples: [NormalizedSample],
         duration: Double,
-        config: ZoomPlannerConfig,
-        localChanges: [(time: Double, rect: CameraRect)]
+        config: ZoomPlannerConfig
     ) -> [ZoomSegment] {
         let palette = ZoomPalette(config: config)
         let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
@@ -2282,12 +2234,12 @@ nonisolated enum ZoomPlanner {
 
             let plannedShots: [(time: Double, focus: ZoomFocusPoint, zoom: Double)]
             if insideSamples.isEmpty {
-                let clickShots = framingLocalChanges(planClicksShots(
+                let clickShots = planClicksShots(
                     waypoints: span.discreteWaypoints,
                     palette: palette,
                     previousSessionZoom: nil,
                     config: config
-                ), localChanges)
+                )
                 if let firstShot = clickShots.first {
                     let entryDur = ZoomCameraTimeline.transitionDuration(
                         fromCenter: .center,
@@ -2332,7 +2284,7 @@ nonisolated enum ZoomPlanner {
                     discreteWaypoints: span.discreteWaypoints,
                     fallbackFocus: span.initialFocus
                 )
-                var shots = planFollowShots(
+                let shots = planFollowShots(
                     path: path,
                     spanStart: spanStart,
                     spanEnd: spanEnd,
@@ -2340,10 +2292,6 @@ nonisolated enum ZoomPlanner {
                     palette: palette,
                     settleLead: settleLead
                 )
-                for idx in shots.indices {
-                    guard let first = shots[idx].firstClickTime, let last = shots[idx].lastClickTime else { continue }
-                    shots[idx].center = framedCenter(shots[idx].points, shots[idx].center, shots[idx].zoom, first...last, localChanges)
-                }
                 if let first = shots.first {
                     spanStart = first.cutTime
                     plannedShots = shots.map { ($0.cutTime, $0.center, $0.zoom) }

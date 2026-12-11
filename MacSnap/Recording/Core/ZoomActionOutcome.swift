@@ -175,8 +175,9 @@ nonisolated struct ZoomActionOutcome: Equatable, Sendable {
     // MARK: - Analysis of a recorded master
 
     /// Samples `gridWidth × gridHeight` luminance frames around every click and drag of `log` and
-    /// classifies them. Returns `[]` on a missing/unreadable master or when cancelled. Memory only.
-    static func analyze(videoURL: URL, log: RecordingEventLog) async -> [ZoomActionOutcome] {
+    /// classifies them. `nil` on a missing/unreadable master or when cancelled, so callers never cache
+    /// a partial result; `[]` when there is nothing to analyze. Memory only.
+    static func analyze(videoURL: URL, log: RecordingEventLog) async -> [ZoomActionOutcome]? {
         let plan = samplePlan(actions: actions(in: log), duration: log.video.duration)
         guard !plan.isEmpty else { return [] }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL))
@@ -190,11 +191,11 @@ nonisolated struct ZoomActionOutcome: Equatable, Sendable {
         let keys = Set(plan.flatMap { [key($0.before)] + $0.after.map(key) }).sorted()
         var grids: [Int: [Float]] = [:]
         for await result in generator.images(for: keys.map { CMTime(value: CMTimeValue($0), timescale: 1000) }) {
-            if Task.isCancelled { return [] }
+            if Task.isCancelled { return nil }
             guard let image = try? result.image, let grid = luminanceGrid(image) else { continue }
             grids[key(result.requestedTime.seconds)] = grid
         }
-        if Task.isCancelled { return [] }
+        if Task.isCancelled || grids.isEmpty { return nil }
 
         return plan.compactMap { item in
             guard let before = grids[key(item.before)] else { return nil }

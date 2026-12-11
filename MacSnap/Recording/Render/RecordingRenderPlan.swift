@@ -61,6 +61,7 @@ nonisolated struct RecordingRenderPlan: Sendable {
         duration: Double,
         frameRate: Double,
         config: RecordingExportConfig,
+        outcomes: [ZoomActionOutcome] = [],
         cachedCameraTimeline: ZoomCameraTimeline? = nil,
         cachedCursorTimeline: CursorTimeline? = nil,
         cachedShortcutTimeline: ShortcutOverlayTimeline? = nil
@@ -77,7 +78,7 @@ nonisolated struct RecordingRenderPlan: Sendable {
         if let overrideSegments {
             plannedSegments = overrideSegments
         } else if config.autoZoomEnabled, let eventLog {
-            plannedSegments = ZoomPlanner.plan(log: eventLog, config: config.plannerConfig)
+            plannedSegments = ZoomPlanner.plan(log: eventLog, config: config.plannerConfig, outcomes: outcomes)
         } else {
             plannedSegments = []
         }

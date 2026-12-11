@@ -18674,7 +18674,9 @@ private func testOutcomeAwareZoomIssue129() async throws {
     let noChange = [ZoomActionOutcome(time: 2.0, kind: .noChange, changedRect: nil, settleTime: 2.08, changedCells: 0)]
     for (name, cfg) in styles {
         check(!ZoomPlanner.plan(log: departing, config: cfg).isEmpty, "#129 \(name): without outcomes the departing click still zooms")
-        check(ZoomPlanner.plan(log: departing, config: cfg, outcomes: noChange).isEmpty, "#129 \(name): no-change click left at once opens no zoom")
+        // Re-review N3: only Clicks only drops it; Follow keeps main's span (its chunking shifts too much).
+        check(ZoomPlanner.plan(log: departing, config: cfg, outcomes: noChange).isEmpty == (name == "clicks"),
+              "#129 \(name): no-change click left at once opens no zoom in Clicks only, Follow keeps it")
         check(!ZoomPlanner.plan(log: parked, config: cfg, outcomes: noChange).isEmpty, "#129 \(name): no-change click the cursor stays on still zooms")
         // Review M1: only a click with no changed cell at all is dropped, and departure is measured in points.
         let faint = [ZoomActionOutcome(time: 2.0, kind: .noChange, changedRect: nil, settleTime: 2.08, changedCells: 3)]
@@ -18721,6 +18723,13 @@ private func testOutcomeAwareZoomIssue129() async throws {
         let framed = ZoomPlanner.plan(log: busy, config: cfg, outcomes: doubleLocal)
         check(framed.count == plain.count && abs((framed.last?.endTime ?? 0) - (plain.last?.endTime ?? 0)) < 1e-6,
               "#129 M2 \(name): local change on a double-click keeps the session (\(plain.map { ($0.startTime, $0.endTime) }) -> \(framed.map { ($0.startTime, $0.endTime) }))")
+    }
+
+    // Re-review N1/N2: a local change only extends the hold to its settle; shots, zoom and moves stay main's.
+    let quickLocal = [ZoomActionOutcome(time: 2.0, kind: .local, changedRect: CameraRect(x: 0.0, y: 0.0, width: 0.2, height: 0.3), settleTime: 2.08, changedCells: 60)]
+    for (name, cfg) in styles {
+        check(ZoomPlanner.plan(log: parked, config: cfg, outcomes: quickLocal) == ZoomPlanner.plan(log: parked, config: cfg),
+              "#129 N1/N2 \(name): a local change that settles at release leaves the plan identical to main")
     }
 
     // Review M3: a small local change next to a click never lowers the zoom (Follow spread).
@@ -18788,22 +18797,48 @@ private func testOutcomeAwareZoomIssue129() async throws {
         cursorSamples: parkedCursorSamples([(0.0, 980, 540), (3.5, 1100, 600)], duration: 7.0),
         events: click(2.0, 980, 540) + click(4.0, 1100, 600)
     )
-    let outcomes = await ZoomActionOutcome.analyze(videoURL: videoURL, log: e2eLog)
+    let outcomes = await ZoomActionOutcome.analyze(videoURL: videoURL, log: e2eLog) ?? []
     check(outcomes.map(\.kind) == [.local, .fullScreen], "#129 E2E: popover is local, page change is full screen (got \(outcomes.map(\.kind)))")
     let missing = await ZoomActionOutcome.analyze(videoURL: tempDir.appending(path: "gone.mp4"), log: e2eLog)
-    check(missing.isEmpty, "#129 E2E: a missing master yields no outcomes")
+    check(missing == nil, "#129 E2E: a missing master yields no result (never cached)")
     for (name, cfg) in styles {
         let segs = ZoomPlanner.plan(log: e2eLog, config: cfg, outcomes: outcomes)
         let plain = ZoomPlanner.plan(log: e2eLog, config: cfg)
         let camera = ZoomCameraTimeline(duration: 7.0, videoSize: CGSize(width: 1920, height: 1080), segments: segs, cursorSamples: e2eLog.cursorSamples)
+        // Local framing was dropped in review (no measurable gain, new off-frame cases): the popover click
+        // keeps main's shot and stays zoomed while the popover is open.
         let r = camera.cameraRect(at: 3.2)
-        let framed = r.width < 0.999 && r.x <= popoverRect.minX / 1920 + 1e-3 && r.x + r.width >= popoverRect.maxX / 1920 - 1e-3
-            && r.y <= popoverRect.minY / 1080 + 1e-3 && r.y + r.height >= popoverRect.maxY / 1080 - 1e-3
-        check(framed, "#129 E2E \(name): zoomed shot frames the popover at 3.2 s (rect \(r))")
+        let plainRect = ZoomCameraTimeline(duration: 7.0, videoSize: CGSize(width: 1920, height: 1080), segments: plain, cursorSamples: e2eLog.cursorSamples)
+            .cameraRect(at: 3.2)
+        check(r.width < 0.999 && r == plainRect, "#129 E2E \(name): popover click keeps main's zoomed shot at 3.2 s (\(r) vs \(plainRect))")
         let end = segs.last?.endTime ?? 0
         check(end - 4.08 < cfg.idleZoomOutSeconds && end < (plain.last?.endTime ?? 0),
               "#129 E2E \(name): page change zooms out within the hold (end \(end), without outcomes \(plain.last?.endTime ?? 0))")
     }
+
+    // Re-review S-new-1: an export that plans zoom itself reads outcomes too; editor segments skip it.
+    let exportOutcomes = try await RecordingExporter.autoPlanOutcomes(masterVideoURL: videoURL, eventLog: e2eLog, overrideSegments: nil, config: .default)
+    check(exportOutcomes == outcomes, "#129 export: quick export analyzes like the editor (\(exportOutcomes.count) outcomes)")
+    let editedOutcomes = try await RecordingExporter.autoPlanOutcomes(masterVideoURL: videoURL, eventLog: e2eLog, overrideSegments: [], config: .default)
+    check(editedOutcomes.isEmpty, "#129 export: editor segments are exported as they are, no analysis")
+
+    // Re-review S-new-1/S-new-2: opening the editor writes no project file, and outcomes landing during a
+    // drag wait for it to finish before the untouched plan is re-planned.
+    try RecordingEventLogWriter.write(e2eLog, to: RecordingFileNaming.eventsSidecarURL(for: videoURL))
+    let projectURL = RecordingFileNaming.editProjectSidecarURL(for: videoURL)
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+    let editor = RecordingEditorModel(masterVideoURL: videoURL, persistsToDisk: true)
+    await editor.load()
+    let firstPlan = editor.project.segments
+    editor.beginInteractiveEdit()
+    try await Task.sleep(for: .seconds(2))
+    check(editor.project.segments == firstPlan, "#129 editor: outcomes landing mid-drag do not swap segments")
+    editor.commitInteractiveEdit(actionName: "Move Zoom", undoManager: undoManager)
+    check(editor.project.segments != firstPlan, "#129 editor: the untouched plan is re-planned with outcomes after the drag")
+    check(!fm.fileExists(atPath: projectURL.path(percentEncoded: false)), "#129 editor: opening writes no project file")
+    editor.tearDown(undoManager: undoManager)
+    check(!fm.fileExists(atPath: projectURL.path(percentEncoded: false)), "#129 editor: closing an unedited recording writes no project file")
 }
 
 /// 60 s 1080p60 master with a click every second: outcome analysis time on this Mac (#129 budget ~1.5 s).
@@ -18830,7 +18865,7 @@ private func benchmarkOutcomeAnalysisIssue129() async throws {
     let log = makeTestLog(duration: 60.0, fps: 60, events: events)
     let clock = ContinuousClock()
     var outcomes: [ZoomActionOutcome] = []
-    let elapsed = await clock.measure { outcomes = await ZoomActionOutcome.analyze(videoURL: videoURL, log: log) }
+    let elapsed = await clock.measure { outcomes = await ZoomActionOutcome.analyze(videoURL: videoURL, log: log) ?? [] }
     let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
     print(String(format: "  #129 outcome analysis: 60 s 1080p60, %d clicks -> %d outcomes in %.3f s", events.count / 2, outcomes.count, seconds))
     check(!outcomes.isEmpty && seconds < 1.5, "#129 bench: 60 s 1080p analysis under 1.5 s (got \(seconds) s)")
@@ -18838,7 +18873,7 @@ private func benchmarkOutcomeAnalysisIssue129() async throws {
     let task = Task.detached { await ZoomActionOutcome.analyze(videoURL: videoURL, log: log) }
     task.cancel()
     let cancelled = await task.value
-    check(cancelled.isEmpty, "#129 bench: cancelled analysis returns no outcomes")
+    check(cancelled == nil, "#129 bench: cancelled analysis returns no result")
 }
 
 @main

@@ -58,6 +58,20 @@ nonisolated enum RecordingExporter {
         }
     }
 
+    /// #129: an export that plans zoom itself (no editor segments) reads click outcomes first, so it
+    /// matches what the editor shows for an unedited recording. Cancelled with the export.
+    static func autoPlanOutcomes(
+        masterVideoURL: URL,
+        eventLog: RecordingEventLog?,
+        overrideSegments: [ZoomSegment]?,
+        config: RecordingExportConfig
+    ) async throws -> [ZoomActionOutcome] {
+        guard overrideSegments == nil, config.autoZoomEnabled, let eventLog else { return [] }
+        let outcomes = await ZoomActionOutcome.analyze(videoURL: masterVideoURL, log: eventLog)
+        try Task.checkCancellation()
+        return outcomes ?? []
+    }
+
     /// Exports `masterVideoURL` with auto-zoom and cursor redraw.
     ///
     /// - Parameters:
@@ -112,6 +126,7 @@ nonisolated enum RecordingExporter {
         let asset = AVURLAsset(url: masterVideoURL)
         let videoInfo = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: asset)
         try Task.checkCancellation()
+        let outcomes = try await autoPlanOutcomes(masterVideoURL: masterVideoURL, eventLog: eventLog, overrideSegments: overrideSegments, config: config)
 
         let renderPlan = RecordingRenderPlan.make(
             eventLog: eventLog,
@@ -119,7 +134,8 @@ nonisolated enum RecordingExporter {
             sourceSize: videoInfo.naturalSize,
             duration: videoInfo.duration.seconds,
             frameRate: videoInfo.frameRate,
-            config: config
+            config: config,
+            outcomes: outcomes
         )
 
         let videoComposition = RecordingVideoCompositionBuilder.makeVideoComposition(
