@@ -17613,6 +17613,286 @@ private func testPostStopExportUsesSavedEditsIssue123(screenshotDir: URL?) async
     }
 }
 
+// MARK: - Post-stop card transitions (#120)
+
+/// Records order-in/out instead of putting a window on screen, so the dismiss state machine runs headless.
+private final class TrackingPostStopPanel: RecordingPostStopPanel {
+    private(set) var isOrderedIn = false
+    override func orderFrontRegardless() { isOrderedIn = true }
+    override func orderOut(_ sender: Any?) { isOrderedIn = false }
+    override func makeKey() {}
+}
+
+/// Lets the main run loop (animation completions) and main-actor tasks run until `condition` holds or `timeout` passes.
+private func spinMainRunLoop(for timeout: TimeInterval, until condition: () -> Bool = { false }) async {
+    let deadline = Date.now.addingTimeInterval(timeout)
+    while !condition(), Date.now < deadline {
+        pumpMainRunLoop(for: 0.005)
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+private func pumpMainRunLoop(for interval: TimeInterval) {
+    RunLoop.main.run(until: Date.now.addingTimeInterval(interval))
+}
+
+private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
+    print("Running testPostStopTransitionsIssue120...")
+    _ = NSApplication.shared
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-poststop-120-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    let masterURL = tempDir.appending(path: "MacSnap Recording 2026-12-11 at 14.05.09.mp4")
+    let exportedURL = tempDir.appending(path: "MacSnap Recording 2026-12-11 at 14.05.09 (zoomed).mp4")
+    let result = RecordingExportResult(
+        outputURL: exportedURL,
+        outputSize: CGSize(width: 1920, height: 1080),
+        duration: 42.0,
+        segmentCount: 3
+    )
+    let longResult = RecordingExportResult(
+        outputURL: tempDir.appending(path: "Quarterly report walkthrough for the regional site managers, final cut (zoomed).mp4"),
+        outputSize: CGSize(width: 1920, height: 1080),
+        duration: 42.0,
+        segmentCount: 3
+    )
+    let warningResult = RecordingExportResult(
+        outputURL: exportedURL,
+        outputSize: CGSize(width: 1920, height: 1080),
+        duration: 42.0,
+        segmentCount: 0,
+        warning: "Cursor and zoom data wasn’t found, so the export has no cursor or auto-zoom."
+    )
+    let thumb = makePostStopPreviewThumbnail()
+
+    func makeModel(onOpenEditor: @escaping (URL) -> Void = { _ in }, onDismiss: @escaping () -> Void = {}) -> RecordingPostStopModel {
+        RecordingPostStopModel(
+            masterVideoURL: masterURL,
+            eventLog: nil,
+            defaultConfig: .default,
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            onOpenEditor: onOpenEditor,
+            onDismiss: onDismiss
+        )
+    }
+
+    // 1. Rendered card height is identical in every phase, including the whole exporting range and
+    //    completed variants, so the panel frame has nothing to resize when the phase changes.
+    let phases: [(slug: String, phase: RecordingPostStopPhase, pending: RecordingPostStopPendingAction?, warning: String?)] = [
+        ("ready", .ready, nil, nil),
+        ("ready-warning", .ready, nil, "Cursor and zoom data wasn’t found — export will omit cursor and auto-zoom."),
+        ("exporting-0", .exporting(progress: 0), nil, nil),
+        ("exporting-0.4%", .exporting(progress: 0.004), nil, nil),
+        ("exporting-42%", .exporting(progress: 0.42), nil, nil),
+        ("exporting-99.9%", .exporting(progress: 0.999), nil, nil),
+        ("exporting-100%", .exporting(progress: 1.0), nil, nil),
+        ("exporting-confirm-close", .exporting(progress: 0.42), .dismiss, nil),
+        ("completed", .completed(result), nil, nil),
+        ("completed-long-name", .completed(longResult), nil, nil),
+        ("completed-warning", .completed(warningResult), nil, nil),
+        ("failed", .failed("Not enough disk space to save the exported recording. Free up space and try again."), nil, nil),
+        ("event-log-error", .eventLogError("The cursor & zoom data file is corrupted."), nil, nil),
+    ]
+    var heights: [String: Double] = [:]
+    for entry in phases {
+        for hovering in [false, true] {
+            let model = makeModel()
+            model.configureForPreview(phase: entry.phase, durationSeconds: 42, detectedSegmentCount: 3,
+                                      eventLogWarning: entry.warning, pendingAction: entry.pending, thumbnail: thumb)
+            let hosting = NSHostingView(rootView: RecordingPostStopView(
+                model: model, tracksPointer: false, isHovering: hovering, loadsMediaOnAppear: false
+            ))
+            hosting.layoutSubtreeIfNeeded()
+            heights["\(entry.slug)\(hovering ? "-hover" : "")"] = Double(hosting.fittingSize.height)
+        }
+    }
+    let baseline = heights["ready"] ?? 0
+    print("  #120 card heights: " + phases.map { "\($0.slug)=\(heights[$0.slug] ?? -1)" }.joined(separator: ", "))
+    check(baseline > 0, "#120: ready card has a height (\(baseline)pt)")
+    for (slug, height) in heights.sorted(by: { $0.key < $1.key }) {
+        checkApprox(height, baseline, tolerance: 0.5, "#120: \(slug) card height \(height)pt equals ready \(baseline)pt")
+    }
+
+    // 2. One live panel (the app's own panel builder) walks ready → exporting → completed: its frame never moves.
+    do {
+        let model = makeModel()
+        model.configureForPreview(phase: .ready, durationSeconds: 42, detectedSegmentCount: 3, thumbnail: thumb)
+        let panel = RecordingPostStopController.makePanel(for: model)
+        await spinMainRunLoop(for: 0.1)
+        let startFrame = panel.frame
+        var frames: [(String, CGRect)] = []
+        let steps: [(String, RecordingPostStopPhase)] = [
+            ("exporting 0%", .exporting(progress: 0)), ("exporting 37%", .exporting(progress: 0.37)),
+            ("exporting 100%", .exporting(progress: 1.0)), ("completed", .completed(result)),
+        ]
+        for (label, step) in steps {
+            model.configureForPreview(phase: step, durationSeconds: 42, detectedSegmentCount: 3, thumbnail: thumb)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            // Mid-crossfade (shorter than the 0.2 s footer animation) and after it settles.
+            await spinMainRunLoop(for: 0.05)
+            frames.append(("\(label), mid-crossfade", panel.frame))
+            await spinMainRunLoop(for: 0.25)
+            frames.append((label, panel.frame))
+        }
+        for (label, frame) in frames {
+            check(frame == startFrame, "#120: panel frame stays \(startFrame) after switching to \(label) (got \(frame))")
+        }
+        panel.contentView = nil
+    }
+
+    // 3. Closing fades the card: it stays ordered in (unclickable) during the fade, then orders out at alpha 1.
+    var builtPanels: [TrackingPostStopPanel] = []
+    func makeController(reduceMotion: Bool, editorOnScreen: @escaping () -> Bool = { true }, openedEditor: @escaping (URL) -> Void = { _ in }) -> RecordingPostStopController {
+        RecordingPostStopController(
+            panelBuilder: { _ in
+                let panel = TrackingPostStopPanel(contentRect: CGRect(x: 0, y: 0, width: 360, height: 360),
+                                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+                builtPanels.append(panel)
+                return panel
+            },
+            editorOpener: openedEditor,
+            isEditorOnScreen: editorOnScreen,
+            reduceMotion: { reduceMotion }
+        )
+    }
+    let settle = RecordingPostStopController.fadeOutDuration + 0.4
+
+    do {
+        let controller = makeController(reduceMotion: false)
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        guard let panel = builtPanels.last, let model = controller.model else {
+            check(false, "#120: present builds a panel and model")
+            return
+        }
+        model.configureForPreview(phase: .completed(result))
+        model.dismiss()
+        check(controller.model == nil, "#120: close clears the active card")
+        check(panel.isOrderedIn && panel.ignoresMouseEvents, "#120: closing card stays on screen (no hard cut) and ignores clicks while it fades")
+        model.handleEscape()
+        model.dismiss()
+        check(panel.isOrderedIn, "#120: a second close during the fade is harmless")
+        await spinMainRunLoop(for: settle) { !panel.isOrderedIn }
+        check(!panel.isOrderedIn, "#120: card orders out when the fade ends")
+        check(panel.alphaValue == 1 && !panel.ignoresMouseEvents, "#120: faded card is restored to alpha 1 and clickable (got \(panel.alphaValue))")
+    }
+
+    // 4. Present during a fade: the old card goes at once, the new one shows at alpha 1 and survives the old fade's completion.
+    do {
+        let controller = makeController(reduceMotion: false)
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        guard let first = builtPanels.last, let firstModel = controller.model else {
+            check(false, "#120: first present builds a panel")
+            return
+        }
+        firstModel.dismiss()
+        check(first.isOrderedIn, "#120: first card is fading")
+        let otherURL = tempDir.appending(path: "Site Manager walkthrough.mp4")
+        controller.present(masterVideoURL: otherURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        guard let second = builtPanels.last, second !== first else {
+            check(false, "#120: second present builds a new panel")
+            return
+        }
+        check(!first.isOrderedIn && first.alphaValue == 1, "#120: present during a fade orders the old card out and restores its alpha")
+        check(second.isOrderedIn && second.alphaValue == 1 && !second.ignoresMouseEvents, "#120: new card shows at alpha 1 and is clickable")
+        await spinMainRunLoop(for: settle)
+        check(second.isOrderedIn && second.alphaValue == 1, "#120: the old fade's completion leaves the new card visible at alpha 1")
+        check(controller.model?.masterVideoURL == otherURL, "#120: the new card stays the active one")
+
+        // Close the new card and re-present before its fade ends, then cancel everything (app quit).
+        controller.model?.dismiss()
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        let third = builtPanels.last
+        check(!second.isOrderedIn && third?.isOrderedIn == true && third?.alphaValue == 1, "#120: repeated close + present leaves exactly the new card up")
+        controller.model?.dismiss()
+        controller.cancelIfRunning()
+        check(third?.isOrderedIn == false && third?.alphaValue == 1, "#120: quitting during a fade orders the card out at once")
+    }
+
+    // 5. Reduce Motion: close hides at once with no fade.
+    do {
+        let controller = makeController(reduceMotion: true)
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        let panel = builtPanels.last
+        controller.model?.dismiss()
+        check(panel?.isOrderedIn == false && panel?.alphaValue == 1, "#120: Reduce Motion closes the card with no fade")
+    }
+
+    // 6. Edit from the finished card: editor opens first, the card stays until the editor window is up, then goes.
+    for reduceMotion in [false, true] {
+        let label = reduceMotion ? " (Reduce Motion)" : ""
+        var editorUp = false
+        var openedURL: URL?
+        var cardUpWhenEditorOpened = false
+        let controller = makeController(
+            reduceMotion: reduceMotion,
+            editorOnScreen: { editorUp },
+            openedEditor: { url in
+                openedURL = url
+                cardUpWhenEditorOpened = builtPanels.last?.isOrderedIn == true
+            }
+        )
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        guard let panel = builtPanels.last, let model = controller.model else {
+            check(false, "#120: present builds a panel\(label)")
+            continue
+        }
+        model.configureForPreview(phase: .completed(result))
+        model.openInEditor()
+        check(openedURL == masterURL && cardUpWhenEditorOpened, "#120: Edit opens the editor while the card is still up\(label)")
+        check(controller.model == nil, "#120: Edit clears the active card\(label)")
+        await spinMainRunLoop(for: 0.15)
+        check(panel.isOrderedIn && panel.alphaValue == 1, "#120: card waits, fully visible, until the editor window is on screen\(label)")
+        editorUp = true
+        await spinMainRunLoop(for: settle) { !panel.isOrderedIn }
+        check(!panel.isOrderedIn && panel.alphaValue == 1, "#120: card closes once the editor is up\(label)")
+    }
+
+    // 7. Editor never appears (e.g. it failed to open): the card still closes after the handoff timeout.
+    do {
+        let controller = makeController(reduceMotion: false, editorOnScreen: { false })
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        let panel = builtPanels.last
+        controller.model?.openInEditor()
+        let timeout = Double(RecordingPostStopController.editorHandoffTimeout.components.attoseconds) / 1e18
+            + Double(RecordingPostStopController.editorHandoffTimeout.components.seconds)
+        await spinMainRunLoop(for: timeout + settle + 0.3) { panel?.isOrderedIn == false }
+        check(panel?.isOrderedIn == false, "#120: card closes after the editor handoff timeout")
+    }
+
+    // 8. Offscreen screenshots: ready / exporting / completed in light and dark.
+    if let dir = screenshotDir {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let shots: [(slug: String, phase: RecordingPostStopPhase)] = [
+            ("ready", .ready),
+            ("exporting", .exporting(progress: 0.64)),
+            ("completed", .completed(result)),
+        ]
+        let appearances: [(suffix: String, appearance: NSAppearance.Name, backdrop: Color)] = [
+            ("light", .aqua, Color(nsColor: NSColor(calibratedWhite: 0.90, alpha: 1.0))),
+            ("dark", .darkAqua, Color(nsColor: NSColor(calibratedWhite: 0.12, alpha: 1.0))),
+        ]
+        let canvas = CGSize(width: RecordingPostStopView.cardWidth + 32, height: baseline.rounded(.up) + 32)
+        for shot in shots {
+            for entry in appearances {
+                let model = makeModel()
+                model.configureForPreview(phase: shot.phase, durationSeconds: 42, detectedSegmentCount: 3, thumbnail: thumb)
+                let card = ZStack {
+                    entry.backdrop
+                    RecordingPostStopView(model: model, tracksPointer: false, isHovering: false, loadsMediaOnAppear: false)
+                        .environment(\.recordingSurfaceUsesMaterial, true)
+                }
+                try renderOffscreenView(card, size: canvas, appearance: entry.appearance,
+                                        to: dir.appending(path: "post-stop-\(shot.slug)-\(entry.suffix).png"))
+            }
+        }
+        print("  Saved #120 screenshots to \(dir.path(percentEncoded: false))")
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -17674,6 +17954,10 @@ struct RecordingCoreTestRunner {
         if let flagIndex = args.firstIndex(of: "--save-editor-layout-screenshots"), flagIndex + 1 < args.count {
             editorLayoutScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
+        var postStopTransitionScreenshotDir: URL?
+        if let flagIndex = args.firstIndex(of: "--save-post-stop-transition-screenshots"), flagIndex + 1 < args.count {
+            postStopTransitionScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
         var postStopEditsScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-post-stop-edits-screenshots"), flagIndex + 1 < args.count {
             postStopEditsScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
@@ -17729,6 +18013,11 @@ struct RecordingCoreTestRunner {
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
+            if args.contains("--post-stop-transitions-only") {
+                try await testPostStopTransitionsIssue120(screenshotDir: postStopTransitionScreenshotDir)
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
             if args.contains("--pacing-only") {
                 try testPacingEngineIssue94()
                 print("Results: \(passedCount) passed, \(failedCount) failed")
@@ -17769,6 +18058,7 @@ struct RecordingCoreTestRunner {
             try await testPostStopStaleExportTaskCannotResetState()
             try await testPostStopCardIssue79(screenshotDir: postStopScreenshotDir)
             try await testPostStopExportUsesSavedEditsIssue123(screenshotDir: postStopEditsScreenshotDir)
+            try await testPostStopTransitionsIssue120(screenshotDir: postStopTransitionScreenshotDir)
             try await testExporterMoveFailureCleanupAndRetry()
             try await testExporterEventLogErrorsAndWarnings()
             try await testEndToEndAutoZoomExport(screenshotDir: screenshotDir)
