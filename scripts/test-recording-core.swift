@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import CoreImage
 import CoreMedia
+import CoreText
 import CoreVideo
 import Darwin
 import Foundation
@@ -14454,6 +14455,181 @@ private func testExportPresetOfflineExportsIssue97() async throws {
     }
 }
 
+// MARK: - Issue #96: sensitive text detection engine (redact)
+
+private let redactSampleToken = "ghp_" + "R7tKx3Wq9Zm2Hv8Np4Ys6Bd5Fc3Gj7Lu2Ea9"
+
+private let redactSamples: [(kind: SensitiveTextKind, label: String, text: String)] = [
+    (.email, "Support contact:", "ops@example.com"),
+    (.phoneNumber, "Front desk:", "+1 555 0100"),
+    (.cardNumber, "Corporate card:", "4242 4242 4242 4242"),
+    (.apiKey, "Deploy token:", redactSampleToken),
+    (.iban, "Payroll account:", "GB82 WEST 1234 5698 7654 32"),
+]
+
+private let redactProseLines = [
+    "The quarterly report shows revenue rose 12% to $1,299.00 per seat on 2024-03-15.",
+    "Version 14.5.1 shipped on March 3, 2025 at 10:30, followed by build 2.0.17 in April.",
+    "The Site Manager approved 3 of 4 change orders; total cost was 18,450.75 over 6 weeks.",
+    "Level 2 east side opens on 12/09/2025 with 240 desks, 16 rooms and 1 cafe on floor 3.",
+]
+
+private func redactMatchedStrings(_ text: String) -> [(SensitiveTextKind, String)] {
+    SensitiveTextRules.matches(in: text).map { ($0.kind, String(text[$0.range])) }
+}
+
+private func testSensitiveTextRulesIssue96() {
+    check(redactSampleToken.count == 40, "#96: token sample is ghp_ + 36 chars")
+    for sample in redactSamples {
+        let line = "\(sample.label) \(sample.text) (updated weekly)"
+        let found = redactMatchedStrings(line)
+        check(found.count == 1 && found.first?.0 == sample.kind && found.first?.1 == sample.text,
+              "#96: rules find \(sample.kind) sample as its exact substring (got \(found.map { "\($0.0)" }))")
+    }
+
+    let variants: [(SensitiveTextKind, String)] = [
+        (.phoneNumber, "(555) 010-0100"),
+        (.phoneNumber, "555-010-0100"),
+        (.phoneNumber, "020 7946 0958"),
+        (.phoneNumber, "+44 20 7946 0958"),
+        (.cardNumber, "4242-4242-4242-4242"),
+        (.cardNumber, "4000056655665556"),
+        (.apiKey, "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc"),
+        (.apiKey, "AKIAIOSFODNN7EXAMPLE"),
+        (.apiKey, "x9Qm4Lr7Tz2Wb8Kc5Nv3Hd6Jf1Sg0Ypa"),
+        (.iban, "DE89370400440532013000"),
+        (.iban, "FR14 2004 1010 0505 0001 3M02 606"),
+        (.email, "first.last+billing@sub.example.co.uk"),
+    ]
+    for (kind, sample) in variants {
+        let found = redactMatchedStrings("Ref \(sample) ok")
+        check(found.count == 1 && found.first?.0 == kind && found.first?.1 == sample,
+              "#96: rules find \(kind) variant (got \(found.map { "\($0.0)" }))")
+    }
+
+    // Checksum failures and look-alikes are rejected.
+    let rejected = [
+        "Card 4242 4242 4242 4241 was declined.",
+        "Account GB82 WEST 1234 5698 7654 33 is closed.",
+        "Commit 3f786850e387550fdab836ed7e6dc881de23001b landed.",
+        "Order 1234567890123 shipped.",
+    ]
+    for text in rejected {
+        let found = SensitiveTextRules.matches(in: text)
+        check(found.isEmpty, "#96: rules reject checksum failure / look-alike (got \(found.map(\.kind)))")
+    }
+    check(SensitiveTextRules.isLuhnValid("4242424242424242"), "#96: Luhn accepts test card")
+    check(!SensitiveTextRules.isLuhnValid("4242424242424241"), "#96: Luhn rejects off-by-one card")
+    check(SensitiveTextRules.isIBANValid("GB82WEST12345698765432"), "#96: mod-97 accepts sample IBAN")
+    check(!SensitiveTextRules.isIBANValid("GB82WEST12345698765433"), "#96: mod-97 rejects altered IBAN")
+
+    let prose = redactProseLines.joined(separator: " ")
+    let proseMatches = SensitiveTextRules.matches(in: prose)
+    check(proseMatches.isEmpty, "#96: prose with dates, prices and versions yields zero matches (got \(proseMatches.map(\.kind)))")
+
+    // Several samples on one line come back in order, each as its own range.
+    let combined = "Mail ops@example.com or call +1 555 0100 today"
+    check(redactMatchedStrings(combined).map(\.0) == [.email, .phoneNumber], "#96: multiple matches per line, sorted by position")
+}
+
+/// Renders lines with CoreText on white. Returns the image and, per `samples` entry, its drawn
+/// rect in top-left pixel coordinates.
+private func renderRedactFixture(
+    size: CGSize,
+    fontSize: CGFloat,
+    samples: [(label: String, text: String)],
+    prose: [String]
+) -> (CGImage, [CGRect]) {
+    let context = CGContext(
+        data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    context.setFillColor(CGColor(gray: 1, alpha: 1))
+    context.fill(CGRect(origin: .zero, size: size))
+    let black = CGColor(gray: 0, alpha: 1)
+    let bodyFont = CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
+    let monoFont = CTFontCreateWithName("Menlo" as CFString, fontSize, nil)
+    let margin = fontSize * 2
+    let lineHeight = fontSize * 2.2
+    var baselineFromTop = margin + fontSize
+
+    func draw(_ string: String, font: CTFont, x: CGFloat) -> CGRect {
+        let attributed = NSAttributedString(string: string, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): black,
+        ])
+        let line = CTLineCreateWithAttributedString(attributed)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+        context.textPosition = CGPoint(x: x, y: size.height - baselineFromTop)
+        CTLineDraw(line, context)
+        return CGRect(x: x, y: baselineFromTop - ascent, width: width, height: ascent + descent)
+    }
+
+    var sampleRects: [CGRect] = []
+    for sample in samples {
+        let labelRect = draw(sample.label, font: bodyFont, x: margin)
+        sampleRects.append(draw(sample.text, font: monoFont, x: labelRect.maxX + fontSize * 0.6))
+        baselineFromTop += lineHeight
+    }
+    for line in prose {
+        guard baselineFromTop + margin < size.height else { break }
+        _ = draw(line, font: bodyFont, x: margin)
+        baselineFromTop += lineHeight
+    }
+    return (context.makeImage()!, sampleRects)
+}
+
+private func checkRedactRegions(_ regions: [SensitiveRegion], sampleRects: [CGRect], context: String) {
+    for (sample, drawn) in zip(redactSamples, sampleRects) {
+        let hits = regions.filter { $0.kind == sample.kind && $0.rect.intersects(drawn) }
+        check(!hits.isEmpty, "#96 \(context): \(sample.kind) region overlaps drawn text (regions: \(regions.map(\.kind)))")
+        if let hit = hits.first {
+            // Character-range box: within the drawn sample's span, not the whole label + sample line.
+            check(hit.rect.minX >= drawn.minX - drawn.height && hit.rect.maxX <= drawn.maxX + drawn.height,
+                  "#96 \(context): \(sample.kind) rect \(hit.rect) hugs the sample \(drawn), not the line")
+        }
+    }
+}
+
+private func testSensitiveRegionDetectorIssue96() async throws {
+    let samples = redactSamples.map { (label: $0.label, text: $0.text) }
+
+    let (image, rects) = renderRedactFixture(size: CGSize(width: 2000, height: 1000), fontSize: 36, samples: samples, prose: [])
+    var clock = ContinuousClock.now
+    let regions = try await SensitiveRegionDetector.regions(in: image)
+    print("#96: samples fixture 2000x1000 detected \(regions.count) regions in \(ContinuousClock.now - clock) (first call in process; a newly built binary also pays a one-time Vision model compile)")
+    checkRedactRegions(regions, sampleRects: rects, context: "samples fixture")
+
+    let (proseImage, _) = renderRedactFixture(size: CGSize(width: 2000, height: 1000), fontSize: 28, samples: [], prose: redactProseLines)
+    let proseRegions = try await SensitiveRegionDetector.regions(in: proseImage)
+    check(proseRegions.isEmpty, "#96: prose image yields zero regions (got \(proseRegions.map(\.kind)))")
+
+    // 5K screen-like fixture: samples plus prose filling the screen.
+    let filler = Array(repeating: redactProseLines, count: 6).flatMap { $0 }
+    let (fiveK, fiveKRects) = renderRedactFixture(
+        size: CGSize(width: 5120, height: 2880), fontSize: 40, samples: samples, prose: filler
+    )
+    clock = ContinuousClock.now
+    let fiveKRegions = try await SensitiveRegionDetector.regions(in: fiveK)
+    let elapsed = ContinuousClock.now - clock
+    print("#96: 5K (5120x2880) detection: \(fiveKRegions.count) regions in \(elapsed)")
+    check(elapsed < .seconds(1), "#96: 5K detection finishes < 1 s (took \(elapsed))")
+    checkRedactRegions(fiveKRegions, sampleRects: fiveKRects, context: "5K fixture")
+    check(fiveKRegions.count == redactSamples.count, "#96: 5K fixture has no extra regions from prose (got \(fiveKRegions.count))")
+
+    // Cancellation: a cancelled task throws CancellationError.
+    let task = Task { try await SensitiveRegionDetector.regions(in: fiveK) }
+    task.cancel()
+    do {
+        _ = try await task.value
+        check(false, "#96: cancelled detection should throw")
+    } catch {
+        check(error is CancellationError, "#96: cancelled detection throws CancellationError (got \(error))")
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -14530,6 +14706,12 @@ struct RecordingCoreTestRunner {
             try testFollowCursorAndClicksOnlyIssue41()
             try testShotCameraIssue43()
             try testRecordingGapsIssue45()
+            if args.contains("--redact-only") {
+                testSensitiveTextRulesIssue96()
+                try await testSensitiveRegionDetectorIssue96()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
             if args.contains("--planner-only") {
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
@@ -14579,6 +14761,8 @@ struct RecordingCoreTestRunner {
             testReframeTimelineIssue97()
             try testExportPresetResolverIssue97()
             try await testExportPresetOfflineExportsIssue97()
+            testSensitiveTextRulesIssue96()
+            try await testSensitiveRegionDetectorIssue96()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
             }

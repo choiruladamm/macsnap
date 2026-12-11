@@ -241,6 +241,11 @@ swiftc \
   "$ROOT_DIR/MacSnap/Menu/MenuThumbnailRenderer.swift" \
   "$ROOT_DIR/MacSnap/Settings/SettingsLayout.swift" \
   "$ROOT_DIR/MacSnap/Settings/RecordingCursorAndEventsSettingsSection.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveTextKind.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveTextMatch.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveTextRules.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveRegion.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveRegionDetector.swift" \
   "$ROOT_DIR/scripts/test-recording-core.swift" \
   -o "$TEST_BIN"
 
