@@ -16,11 +16,15 @@ nonisolated struct RecordingRenderPlan: Sendable {
     let frameStyle: RecordingFrameStyle
     let shortcutTimeline: ShortcutOverlayTimeline
     let showKeyboardShortcuts: Bool
+    /// Output aspect reframing applied on top of the zoom camera; `nil` keeps the source framing.
+    let aspect: RecordingExportAspect?
+    /// Baked reframe crop path following the zoom-plan focus; built only when `aspect` is set.
+    let reframeTimeline: RecordingReframeTimeline?
 
     /// Resolves the output frame rate for a render plan.
     ///
     /// Priority:
-    /// 1. Explicit `overrideFrameRate` (used by GIF export to target 10-20 fps).
+    /// 1. Explicit `overrideFrameRate` (GIF export fps, or an export preset's `config.frameRate`).
     /// 2. Event log `video.targetFrameRate` (e.g. 60 fps) — preferred over `trackFrameRate` because
     ///    ScreenCaptureKit produces variable-frame-rate masters whose `nominalFrameRate` drops low
     ///    on mostly static screens.
@@ -63,7 +67,7 @@ nonisolated struct RecordingRenderPlan: Sendable {
     ) -> RecordingRenderPlan {
         let safeDuration = max(duration, eventLog?.video.duration ?? 0.0)
         let safeFrameRate = resolveFrameRate(
-            overrideFrameRate: overrideFrameRate,
+            overrideFrameRate: overrideFrameRate ?? config.resolvedFrameRateOverride,
             eventLog: eventLog,
             trackFrameRate: frameRate
         )
@@ -110,7 +114,17 @@ nonisolated struct RecordingRenderPlan: Sendable {
             cursorStyle: config.cursorStyle,
             frameStyle: config.frameStyle,
             shortcutTimeline: shortcutTimeline,
-            showKeyboardShortcuts: config.showKeyboardShortcuts && !shortcutTimeline.isEmpty
+            showKeyboardShortcuts: config.showKeyboardShortcuts && !shortcutTimeline.isEmpty,
+            aspect: config.aspect,
+            reframeTimeline: config.aspect.map {
+                RecordingReframeTimeline(
+                    duration: safeDuration,
+                    segments: activeSegments,
+                    cameraTimeline: config.autoZoomEnabled ? cameraTimeline : nil,
+                    sourceSize: sourceSize,
+                    aspect: $0
+                )
+            }
         )
     }
 }

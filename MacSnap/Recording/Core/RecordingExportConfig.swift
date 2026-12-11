@@ -11,6 +11,10 @@ nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
     var frameStyle: RecordingFrameStyle
     /// Whether to draw recorded keyboard shortcuts in the exported output (no-op when `.events.json` has none).
     var showKeyboardShortcuts: Bool
+    /// Output frame rate override; `nil` keeps the recording's own frame rate.
+    var frameRate: Int?
+    /// Output aspect reframing; `nil` keeps the source framing.
+    var aspect: RecordingExportAspect?
 
     static let `default` = RecordingExportConfig(
         codec: .h264,
@@ -29,7 +33,9 @@ nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
         plannerConfig: ZoomPlannerConfig,
         cursorStyle: RecordingCursorStyle,
         frameStyle: RecordingFrameStyle,
-        showKeyboardShortcuts: Bool = true
+        showKeyboardShortcuts: Bool = true,
+        frameRate: Int? = nil,
+        aspect: RecordingExportAspect? = nil
     ) {
         self.codec = codec
         self.resolution = resolution
@@ -38,6 +44,8 @@ nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
         self.cursorStyle = cursorStyle
         self.frameStyle = frameStyle
         self.showKeyboardShortcuts = showKeyboardShortcuts
+        self.frameRate = frameRate
+        self.aspect = aspect
     }
 
     init(from decoder: Decoder) throws {
@@ -49,9 +57,27 @@ nonisolated struct RecordingExportConfig: Codable, Equatable, Sendable {
         self.cursorStyle = try container.decode(RecordingCursorStyle.self, forKey: .cursorStyle)
         self.frameStyle = try container.decode(RecordingFrameStyle.self, forKey: .frameStyle)
         self.showKeyboardShortcuts = try container.decodeIfPresent(Bool.self, forKey: .showKeyboardShortcuts) ?? true
+        self.frameRate = try container.decodeIfPresent(Int.self, forKey: .frameRate)
+        self.aspect = try container.decodeIfPresent(RecordingExportAspect.self, forKey: .aspect)
+    }
+
+    /// Frame rates export accepts; the render plan ignores overrides at or below 1 fps.
+    static let supportedFrameRates = 2...120
+
+    /// Clamps `fps` into `supportedFrameRates`.
+    static func clampedFrameRate(_ fps: Int) -> Int {
+        min(max(fps, supportedFrameRates.lowerBound), supportedFrameRates.upperBound)
+    }
+
+    /// Output frame rate override clamped to `supportedFrameRates`, or `nil` for the source rate.
+    var resolvedFrameRateOverride: Double? {
+        frameRate.map { Double(Self.clampedFrameRate($0)) }
     }
 
     func resolvedOutputSize(for sourceSize: CGSize) -> CGSize {
-        resolution.outputSize(for: sourceSize)
+        guard let aspect else { return resolution.outputSize(for: sourceSize) }
+        return resolution.outputSize(
+            for: RecordingReframeGeometry.croppedSourceSize(sourceSize: sourceSize, aspect: aspect)
+        )
     }
 }

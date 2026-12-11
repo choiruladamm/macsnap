@@ -70,13 +70,19 @@ nonisolated final class RecordingFrameRenderer: Sendable {
             return CIImage(color: .black).cropped(to: outputBounds)
         }
 
-        let cameraRect = plan.autoZoomEnabled
+        let zoomCameraRect = plan.autoZoomEnabled
             ? plan.cameraTimeline.cameraRect(at: time)
             : .fullFrame
+        let cameraRect: CameraRect
+        if let aspect = plan.aspect, let reframe = plan.reframeTimeline {
+            cameraRect = reframe.cropRect(camera: zoomCameraRect, at: time, sourceSize: srcSize, aspect: aspect)
+        } else {
+            cameraRect = zoomCameraRect
+        }
 
         let contentRect = resolvedContentRect(
             outputSize: plan.outputSize,
-            sourceSize: srcSize,
+            sourceAspect: plan.aspect?.ratio ?? Double(srcSize.width) / max(1.0, Double(srcSize.height)),
             frameStyle: plan.frameStyle
         )
 
@@ -233,7 +239,7 @@ nonisolated final class RecordingFrameRenderer: Sendable {
 
     private func resolvedContentRect(
         outputSize: CGSize,
-        sourceSize: CGSize,
+        sourceAspect srcAspect: Double,
         frameStyle: RecordingFrameStyle
     ) -> CGRect {
         let outW = Double(outputSize.width)
@@ -245,7 +251,6 @@ nonisolated final class RecordingFrameRenderer: Sendable {
         let padding = min(max(frameStyle.paddingFraction, 0.0), 0.25)
         let availW = max(2.0, outW * (1.0 - padding * 2.0))
         let availH = max(2.0, outH * (1.0 - padding * 2.0))
-        let srcAspect = Double(sourceSize.width) / max(1.0, Double(sourceSize.height))
 
         let fittedW: Double
         let fittedH: Double

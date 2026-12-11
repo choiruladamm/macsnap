@@ -80,6 +80,15 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportFormatting.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportSizeEstimator.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingGIFExportConfig.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportAspect.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingReframeGeometry.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingReframeTimeline.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportSourceInfo.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportPresetPlan.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportPreset.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingCustomExportPreset.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportPresetID.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingExportPresetStore.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingFrameBackgroundPreset.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProjectError.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProject.swift" \
