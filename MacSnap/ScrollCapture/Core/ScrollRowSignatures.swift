@@ -140,6 +140,7 @@ nonisolated struct ScrollRowSignatures: Sendable {
             var margin: Int { max(4, evidence / 4) }
         }
 
+        let still = stillColumns(with: current)
         return withRowAccess(current) { rows in
             // Content rows (relative to `top`) with detail that changed between the frames.
             var moving = [Bool](repeating: false, count: count)
@@ -161,23 +162,39 @@ nonisolated struct ScrollRowSignatures: Sendable {
             var candidates: [Candidate] = []
             var mismatchRows: [Int] = []
             var wideRows: [Bool] = []
+            var stillRows: [Bool] = []
+            /// Mismatched rows that moved and aren't explained by a still part of the screen.
+            var movedRows: [Int] = []
             /// Some delta lines up without contradiction but has too little detail to prove it.
             var blankFit = false
             /// Some delta fails only the stricter no-window rules: the content moved, so it isn't "not scrolled".
             var looseFit = false
 
+            /// Mean bucket difference over the overlap's matching rows at `delta`.
+            func residual(_ delta: Int) -> Float {
+                var total: Float = 0
+                var matched = 0
+                for i in 0..<(count - delta) where rows.match(top + delta + i, top + i) {
+                    total += rows.difference(top + delta + i, top + i)
+                    matched += 1
+                }
+                return total / Float(max(1, matched))
+            }
+
             func evaluate(_ delta: Int) {
                 let overlap = count - delta
                 let available = movingFrom[0] - movingFrom[overlap]
                 if available >= minimumEvidence {
-                    // Coarse pass: up to 16 evenly spread moving rows must mostly match.
+                    // Coarse pass: up to 16 evenly spread moving rows must mostly match (with a window in
+                    // reach, a quarter will do: a playing video may cover most of the overlap).
                     let samples = min(16, available)
+                    let allowedMisses = lenient ? samples * 3 / 4 : samples / 2
                     var sampleMisses = 0
                     for k in 0..<samples {
                         let i = movingRows[k * available / samples]
-                        if !rows.match(top + delta + i, top + i) {
+                        if !rows.match(top + delta + i, top + i), !rows.differsOnlyWhereStill(top + delta + i, top + i) {
                             sampleMisses += 1
-                            if sampleMisses * 2 > samples { return }
+                            if sampleMisses > allowedMisses { return }
                         }
                     }
                 } else if blankFit {
@@ -193,9 +210,13 @@ nonisolated struct ScrollRowSignatures: Sendable {
                     : bandBudget + config.maxInteriorMismatchRuns * runLimit + scatterFloor
                 var mismatches = 0
                 var movedMismatches = 0
+                /// Mismatched rows that didn't change on screen at all (sticky bars): not overlap.
+                var stationary = 0
                 var evidence = 0
                 mismatchRows.removeAll(keepingCapacity: true)
                 wideRows.removeAll(keepingCapacity: true)
+                stillRows.removeAll(keepingCapacity: true)
+                movedRows.removeAll(keepingCapacity: true)
                 for i in 0..<overlap {
                     if rows.match(top + delta + i, top + i) {
                         if moving[i] { evidence += 1 }
@@ -204,21 +225,27 @@ nonisolated struct ScrollRowSignatures: Sendable {
                         mismatchRows.append(i)
                         // Explained: a row (or the part of it that differs, e.g. a fixed sidebar) that
                         // stayed put on screen, or a bar or tint across the row.
+                        if !moving[i], rows.differsOutside(top + delta + i, top + i, still) { stationary += 1 }
                         let still = !moving[i] || rows.differsOnlyWhereStill(top + delta + i, top + i)
-                        if !still { movedMismatches += 1 }
+                        if !still {
+                            movedMismatches += 1
+                            movedRows.append(i)
+                        }
                         wideRows.append(still || rows.wide(top + delta + i, top + i))
-                        if mismatches > mismatchLimit { return }
+                        stillRows.append(still)
+                        if movedMismatches > mismatchLimit { return }
                     }
                 }
                 // Rows nothing explains: decides between candidates, and whether a strict match passes.
                 let scattered = Self.scatteredMismatches(
-                    mismatchRows, explained: wideRows, narrowRuns: lenient, overlap: overlap, bandBudget: bandBudget,
+                    mismatchRows, explained: wideRows, still: stillRows, narrowRuns: lenient, overlap: overlap, bandBudget: bandBudget,
                     runs: config.maxInteriorMismatchRuns, runLimit: runLimit
                 )
-                // Loose count: edge bands are free and runs may be narrow (a caret, a changing block).
+                // Loose count: edge bands are free and runs may be narrow (a caret, a changing block);
+                // rows that stayed put (a fixed sidebar, sticky bars) are explained outright.
                 func looseScattered(runLimit: Int) -> Int {
                     Self.scatteredMismatches(
-                        mismatchRows, explained: nil, narrowRuns: true, overlap: overlap, bandBudget: bandBudget,
+                        movedRows, explained: nil, narrowRuns: true, overlap: overlap, bandBudget: bandBudget,
                         runs: config.maxInteriorMismatchRuns, runLimit: runLimit
                     )
                 }
@@ -232,11 +259,11 @@ nonisolated struct ScrollRowSignatures: Sendable {
                 if lenient {
                     passes = looseScattered(runLimit: height / 2) <= max(scatterFloor, evidence / 4)
                         && movedMismatches <= evidence * 2
-                        && overlap - (mismatches - movedMismatches) >= minimumOverlap
+                        && overlap - stationary >= minimumOverlap
                 } else {
                     passes = scattered <= scatterFloor
                         && movedMismatches * 2 <= evidence
-                        && overlap - (mismatches - movedMismatches) >= minimumOverlap
+                        && overlap - stationary >= minimumOverlap
                         && (hinted || Double(evidence) >= Double(minimumEvidence) * config.unhintedEvidenceFactor)
                 }
                 var candidate = Candidate(
@@ -245,15 +272,7 @@ nonisolated struct ScrollRowSignatures: Sendable {
                 if !passes, !hinted, !looseFit {
                     looseFit = looseScattered(runLimit: runLimit) <= max(scatterFloor, evidence / 8)
                 }
-                if candidate.passes {
-                    var total: Float = 0
-                    var matched = 0
-                    for i in 0..<overlap where rows.match(top + delta + i, top + i) {
-                        total += rows.difference(top + delta + i, top + i)
-                        matched += 1
-                    }
-                    candidate.residual = total / Float(max(1, matched))
-                }
+                if candidate.passes { candidate.residual = residual(delta) }
                 candidates.append(candidate)
             }
 
@@ -286,14 +305,28 @@ nonisolated struct ScrollRowSignatures: Sendable {
                     guard islandLow - candidate.delta <= config.ambiguityRadiusRows else { break }
                     islandLow = candidate.delta
                 }
+                // The fit runs into the smallest overlap allowed while the scroll may be larger: on smooth
+                // content the true delta may lie past the edge, and the closest fit in reach is a neighbor.
+                // Accept only an exact fit short of the edge (the caller retries with the sticky rows
+                // included).
+                if islandHigh >= maxDelta, (window?.upperBound ?? Int.max) > maxDelta,
+                   best.delta == maxDelta || best.residual > config.exactFitResidual {
+                    return .ambiguous
+                }
                 let rivalled = candidates.contains { candidate in
                     guard abs(candidate.delta - best.delta) > config.ambiguityRadiusRows else { return false }
-                    guard candidate.passes else { return candidate.score >= best.score - best.margin }
+                    // Next to the smooth run, a failing neighbor is part of it: only a close fit rivals.
+                    let nearRun = candidate.passes
+                        ? (islandLow...islandHigh).contains(candidate.delta)
+                        : (islandLow - config.ambiguityRadiusRows...islandHigh + config.ambiguityRadiusRows).contains(candidate.delta)
+                    if !candidate.passes, candidate.score < best.score - best.margin { return false }
+                    let fit = candidate.passes ? candidate.residual : residual(candidate.delta)
+                    let closeFit = fit <= best.residual * 2 + config.exactFitResidual
+                    // An exact fit isn't rivalled by one that's clearly off (a repeat would fit exactly too).
+                    if best.residual <= config.exactFitResidual, fit > config.exactFitResidual * 10 { return false }
+                    guard candidate.passes else { return !nearRun || closeFit }
                     guard candidate.scattered <= best.scattered + cleanMargin else { return false }
-                    if (islandLow...islandHigh).contains(candidate.delta) {
-                        return candidate.residual <= best.residual * 2 + 0.01
-                    }
-                    return true
+                    return !nearRun || closeFit
                 }
                 return rivalled ? .ambiguous : .delta(best.delta)
             }
@@ -309,11 +342,12 @@ nonisolated struct ScrollRowSignatures: Sendable {
     /// Mismatched rows left over once two edge bands (from the top and the bottom of the overlap, together
     /// at most `bandBudget` rows) and up to `runs` contiguous runs of at most `runLimit` rows in between
     /// are set aside. `rows` is sorted. The bands are the pair leaving the fewest rows in between.
-    /// With `explained` given, only rows that differ across most of the width or stayed put (bars,
+    /// Rows flagged in `still` (they stayed put on screen: a fixed sidebar, a floating button) never
+    /// count. With `explained` given, only rows that differ across most of the width or stayed put (bars,
     /// tints, sticky rows) may sit in a band: a changed title or a calendar event changes only part of
     /// a row and moves. Unless `narrowRuns`, a run also counts only when most of its rows are such rows.
     static func scatteredMismatches(
-        _ rows: [Int], explained: [Bool]?, narrowRuns: Bool, overlap: Int, bandBudget: Int, runs: Int, runLimit: Int
+        _ rows: [Int], explained: [Bool]?, still: [Bool]? = nil, narrowRuns: Bool, overlap: Int, bandBudget: Int, runs: Int, runLimit: Int
     ) -> Int {
         var bestTop = 0
         var bestBottom = rows.count
@@ -349,7 +383,8 @@ nonisolated struct ScrollRowSignatures: Sendable {
         // Rows still to explain: everything between the bands, plus band rows that a bar doesn't explain.
         var leftover: [Int] = []
         for index in rows.indices
-        where (bestTop..<bestBottom).contains(index) || (explained?[index] == false && !forgiven.contains(index)) {
+        where still?[index] != true
+            && ((bestTop..<bestBottom).contains(index) || (explained?[index] == false && !forgiven.contains(index))) {
             leftover.append(index)
         }
         guard let first = leftover.first else { return 0 }
@@ -380,22 +415,47 @@ nonisolated struct ScrollRowSignatures: Sendable {
 
     /// Sticky rows once `delta` is known: rows near the top / bottom of the overlap that don't follow
     /// the scroll and reach the edge (gaps of matching rows up to `bridgedGap` are bridged, for padding
-    /// inside a bar). A changed row further in (a caret, a highlight) isn't a bar.
+    /// inside a bar). A changed row further in (a caret, a highlight) isn't a bar, and neither is a row
+    /// that differs only in columns that stay put down the whole screen (a fixed sidebar's text).
     func stickyRows(with current: ScrollRowSignatures, delta: Int) -> (header: Int, footer: Int) {
         let overlap = height - delta
         let zone = min(height / 3, overlap / 2)
         let bridgedGap = max(24, height / 40)
+        let still = stillColumns(with: current)
         return withRowAccess(current) { rows in
             var header = 0
             var footer = 0
-            for i in 0..<zone where !rows.match(delta + i, i) {
+            for i in 0..<zone where !rows.match(delta + i, i) && rows.differsOutside(delta + i, i, still) {
                 if i - header <= bridgedGap { header = i + 1 }
             }
-            for i in 0..<zone where !rows.match(height - 1 - i, overlap - 1 - i) {
+            for i in 0..<zone
+            where !rows.match(height - 1 - i, overlap - 1 - i) && rows.differsOutside(height - 1 - i, overlap - 1 - i, still) {
                 if i - footer <= bridgedGap { footer = i + 1 }
             }
             return (header, footer)
         }
+    }
+
+    /// Columns (bit per bucket) that show the same in both frames on nearly every row: a fixed
+    /// sidebar, a floating button's column, a margin.
+    func stillColumns(with current: ScrollRowSignatures) -> UInt64 {
+        var stillRows = [Int](repeating: 0, count: bucketCount)
+        buckets.withUnsafeBufferPointer { a in
+            current.buckets.withUnsafeBufferPointer { b in
+                stillRows.withUnsafeMutableBufferPointer { counts in
+                    var index = 0
+                    for _ in 0..<height {
+                        for k in 0..<bucketCount {
+                            if abs(a[index] - b[index]) <= threshold { counts[k] += 1 }
+                            index += 1
+                        }
+                    }
+                }
+            }
+        }
+        var mask: UInt64 = 0
+        for k in 0..<bucketCount where stillRows[k] * 50 >= height * 49 { mask |= 1 << UInt64(k) }
+        return mask
     }
 
     /// Pointer-based row access, so the hot comparison loop skips per-call array overhead.
@@ -405,10 +465,13 @@ nonisolated struct ScrollRowSignatures: Sendable {
         /// Every bucket where the rows differ shows the same in the previous frame's row at the current
         /// row's screen position: the difference is a still part of the screen (a fixed sidebar).
         let differsOnlyWhereStill: (_ previousRow: Int, _ currentRow: Int) -> Bool
-        /// Mean absolute bucket difference.
+        /// Mean absolute difference over the buckets that agree within tolerance (an overlay's buckets
+        /// left out): near 0 at the true delta, larger at a neighbor on smooth content.
         let difference: (_ previousRow: Int, _ currentRow: Int) -> Float
         /// At least three quarters of the buckets differ (a tint or bar across the row).
         let wide: (_ previousRow: Int, _ currentRow: Int) -> Bool
+        /// The rows differ in a bucket outside `columns` (bit per bucket).
+        let differsOutside: (_ previousRow: Int, _ currentRow: Int, _ columns: UInt64) -> Bool
     }
 
     private func withRowAccess<T>(_ current: ScrollRowSignatures, _ body: (RowAccess) -> T) -> T {
@@ -463,12 +526,17 @@ nonisolated struct ScrollRowSignatures: Sendable {
                                         let ra = a + previousRow * bucketCount
                                         let rb = b + currentRow * bucketCount
                                         var total: Float = 0
+                                        var counted = 0
                                         var k = 0
                                         while k < bucketCount {
-                                            total += abs(ra[k] - rb[k])
+                                            let d = abs(ra[k] - rb[k])
+                                            if d <= threshold {
+                                                total += d
+                                                counted += 1
+                                            }
                                             k += 1
                                         }
-                                        return total / Float(bucketCount)
+                                        return total / Float(max(1, counted))
                                     },
                                     wide: { previousRow, currentRow in
                                         let ra = a + previousRow * bucketCount
@@ -480,6 +548,16 @@ nonisolated struct ScrollRowSignatures: Sendable {
                                             k += 1
                                         }
                                         return differing * 4 >= bucketCount * 3
+                                    },
+                                    differsOutside: { previousRow, currentRow, columns in
+                                        let ra = a + previousRow * bucketCount
+                                        let rb = b + currentRow * bucketCount
+                                        var k = 0
+                                        while k < bucketCount {
+                                            if columns & (1 << UInt64(k)) == 0, abs(ra[k] - rb[k]) > threshold { return true }
+                                            k += 1
+                                        }
+                                        return false
                                     }
                                 ))
                             }

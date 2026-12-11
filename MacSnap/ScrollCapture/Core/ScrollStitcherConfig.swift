@@ -39,6 +39,8 @@ nonisolated struct ScrollStitcherConfig: Equatable, Sendable {
     var unhintedEvidenceFactor: Double = 1.5
     /// Two candidate scroll deltas further apart than this that score about the same make the match ambiguous.
     var ambiguityRadiusRows: Int = 4
+    /// Mean bucket difference (0–255) over matched rows below which a fit counts as exact.
+    var exactFitResidual: Float = 0.01
 
     static let `default` = ScrollStitcherConfig()
 

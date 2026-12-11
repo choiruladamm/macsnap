@@ -13892,6 +13892,7 @@ func testScrollStitcherIssue95() {
     testScrollStitcherReanchorIssue95()
     testScrollStitcherRound3Issue95()
     testScrollStitcherRepeatingPagesIssue95()
+    testScrollStitcherFloatingChromeIssue95()
     testScrollStitcherPerformanceIssue95()
 }
 
@@ -14172,6 +14173,89 @@ private func testScrollStitcherRound3Issue95() {
 
 /// Repeating pages (forms, calendars, short-reply chat, photo grids), where a delta one block off fits
 /// almost as well as the true one; hover highlights; and the expected-delta window.
+/// Chrome floating over the content: translucent headers over smooth gradients, a floating button,
+/// a fixed sidebar holding text (1000×640 at 1x).
+private func testScrollStitcherFloatingChromeIssue95() {
+    func scene(_ kind: ScrollFixtureChromeKind, seed: UInt64 = 11) -> ScrollFixtureScene {
+        var scene = ScrollFixtureScene(page: makeScrollFixtureChromePage(kind, width: 1_000, height: 7_000, seed: seed), frameHeight: 640)
+        scene.fixedOverlay = makeScrollFixtureChromeOverlay(kind, width: 1_000, frameHeight: 640)
+        return scene
+    }
+    /// Warm-up `p0 -> p1` (hinted), then `p1 -> p2`; returns the second result and the stitcher.
+    func pair(
+        _ scene: ScrollFixtureScene, _ p0: Int, _ p1: Int, _ p2: Int, window: ClosedRange<Int>?, warmUp: ((ScrollStitchAppendResult) -> Void)? = nil
+    ) -> (ScrollStitchAppendResult, ScrollStitcher) {
+        var stitcher = ScrollStitcher()
+        _ = stitcher.append(frame: scene.frame(at: p0))
+        let warm = stitcher.append(frame: scene.frame(at: p1), expectedDelta: scrollFixtureHint(p1 - p0))
+        if let warmUp { warmUp(warm) } else { check(warm == .appended(newRows: p1 - p0), "#95 warm-up \(p0)->\(p1) appends exactly (\(warm))") }
+        guard warm == .appended(newRows: p1 - p0) else { return (warm, stitcher) }
+        return (stitcher.append(frame: scene.frame(at: p2), expectedDelta: window), stitcher)
+    }
+    func isMiss(_ result: ScrollStitchAppendResult) -> Bool { result == .noOverlap || result == .ambiguousOverlap }
+
+    // B1: past the sticky-skipping search's last delta (592 content rows - 80), the clamped edge (512)
+    // used to win. Never glue it; inside reach the true delta still wins.
+    let photos = scene(.photoGrid)
+    for delta in [512, 513, 514, 516, 530] {
+        for window in [scrollFixtureHint(delta), nil] {
+            let (result, _) = pair(photos, 3_500, 3_800, 3_800 + delta, window: window)
+            check(isMiss(result) || result == .appended(newRows: delta), "#95 photo grid t=\(delta) window \(String(describing: window)) is never glued at the clamped edge (\(result))")
+        }
+    }
+    for delta in [505, 510] {
+        let (result, _) = pair(photos, 3_500, 3_800, 3_800 + delta, window: scrollFixtureHint(delta))
+        check(result == .appended(newRows: delta), "#95 photo grid t=\(delta) near the edge appends exactly (\(result))")
+    }
+
+    // B2: dark feed, translucent header plus a floating button over gradient images: a smooth neighbor
+    // used to win mid-window.
+    for (seed, p0, warm, delta) in [(UInt64(12), 5_456, 377, 477), (13, 299, 294, 491)] {
+        let feed = scene(.darkFeed, seed: seed)
+        let (result, _) = pair(feed, p0, p0 + warm, p0 + warm + delta, window: scrollFixtureHint(delta))
+        check(isMiss(result) || result == .appended(newRows: delta), "#95 dark feed seed \(seed) t=\(delta) is never glued off by a few rows (\(result))")
+    }
+    let feed = scene(.darkFeed)
+    let (feedResult, _) = pair(feed, 1_078, 1_403, 1_847, window: 378...510)
+    check(feedResult == .appended(newRows: 444), "#95 dark feed under a floating button appends exactly (\(feedResult))")
+
+    // B3: a fixed sidebar of links: its rows stay put and must neither block the match nor count as header.
+    let docs = scene(.docsSidebar)
+    for window in [128...172, nil] as [ClosedRange<Int>?] {
+        let (result, stitcher) = pair(docs, 800, 1_000, 1_150, window: window)
+        check(result == .appended(newRows: 150), "#95 docs beside a fixed sidebar appends exactly, window \(String(describing: window)) (\(result))")
+        check(stitcher.stickyHeaderRows == 52, "#95 docs sticky header is the 52 px top bar, not the sidebar (\(String(describing: stitcher.stickyHeaderRows)))")
+    }
+
+    // Random pairs on all three pages: never wrong; hinted, nearly always exact. A first pair over a
+    // picture whose rows are all alike (a left-to-right gradient) may rightly stay ambiguous.
+    var rng = ScrollFixtureRandom(state: 42)
+    for kind in [ScrollFixtureChromeKind.photoGrid, .darkFeed, .docsSidebar] {
+        let page = scene(kind)
+        var wrong: [String] = []
+        var hintedMisses = 0
+        for _ in 0..<40 {
+            let warm = Int.random(in: 120...380, using: &rng), delta = Int.random(in: 64...480, using: &rng)
+            let p0 = Int.random(in: 0...(7_000 - 640 - warm - delta - 1), using: &rng)
+            for hinted in [true, false] {
+                var warmMissed = false
+                let (result, _) = pair(page, p0, p0 + warm, p0 + warm + delta, window: hinted ? scrollFixtureHint(delta) : nil) { warmResult in
+                    if case .appended(let rows) = warmResult, rows != warm { wrong.append("warm-up \(p0)+\(warm) got \(rows)") }
+                    warmMissed = isMiss(warmResult)
+                }
+                if warmMissed {
+                    if hinted { hintedMisses += 1 }
+                    continue
+                }
+                if case .appended(let rows) = result, rows != delta { wrong.append("\(p0)+\(warm)+\(delta) hinted=\(hinted) got \(rows)") }
+                if hinted, isMiss(result) { hintedMisses += 1 }
+            }
+        }
+        check(wrong.isEmpty, "#95 \(kind) random pairs are never glued wrong \(wrong)")
+        check(hintedMisses <= 2, "#95 \(kind) hinted appends miss at most 2 in 80 (\(hintedMisses))")
+    }
+}
+
 private func testScrollStitcherRepeatingPagesIssue95() {
     func isMiss(_ result: ScrollStitchAppendResult) -> Bool {
         result == .noOverlap || result == .ambiguousOverlap

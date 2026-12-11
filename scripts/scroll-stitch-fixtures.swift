@@ -413,6 +413,176 @@ func makeScrollFixtureBar(width: Int, height: Int, hue: CGFloat) -> CGImage {
     return context.makeImage()!
 }
 
+/// Pages whose chrome floats over the content: smooth gradient pictures under translucent headers, a
+/// floating action button, a fixed sidebar holding text.
+enum ScrollFixtureChromeKind {
+    /// Gradient thumbnails in a grid under a translucent 48 px header.
+    case photoGrid
+    /// Dark posts with gradient images under a translucent 56 px header and a floating action button.
+    case darkFeed
+    /// Prose and code beside a 230 px fixed sidebar of links, under a 52 px top bar.
+    case docsSidebar
+}
+
+/// The scrolling page for `kind`, drawn at 1x.
+func makeScrollFixtureChromePage(_ kind: ScrollFixtureChromeKind, width: Int, height: Int, seed: UInt64) -> CGImage {
+    var rng = ScrollFixtureRandom(state: seed)
+    let c = scrollFixtureContext(width: width, height: height)
+    c.setBlendMode(.normal)
+    let W = CGFloat(width), H = CGFloat(height)
+    func color(_ hex: Int, _ alpha: CGFloat = 1) -> CGColor {
+        CGColor(srgbRed: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+                blue: CGFloat(hex & 255) / 255, alpha: alpha)
+    }
+    func rect(_ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat, _ fill: CGColor) {
+        c.setFillColor(fill)
+        c.fill(CGRect(x: x, y: H - top - h, width: w, height: h))
+    }
+    func gradient(_ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat, _ from: CGColor, _ to: CGColor, vertical: Bool) {
+        let g = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: [from, to] as CFArray, locations: [0, 1])!
+        c.saveGState()
+        c.clip(to: CGRect(x: x, y: H - top - h, width: w, height: h))
+        let start = CGPoint(x: x, y: H - top), end = vertical ? CGPoint(x: x, y: H - top - h) : CGPoint(x: x + w, y: H - top - h)
+        c.drawLinearGradient(g, start: start, end: end, options: [])
+        c.restoreGState()
+    }
+    /// A line of word-shaped blocks (text without fonts), `size` px tall.
+    func words(_ x: CGFloat, _ top: CGFloat, _ maxWidth: CGFloat, _ size: CGFloat, _ fill: CGColor) {
+        var cursor = x
+        while cursor < x + maxWidth {
+            let word = CGFloat(Int.random(in: 3...11, using: &rng)) * size * 0.5
+            guard cursor + word <= x + maxWidth else { break }
+            var glyph = cursor
+            while glyph < cursor + word {
+                let glyphWidth = CGFloat(Int.random(in: 2...5, using: &rng))
+                let glyphHeight = CGFloat(Int.random(in: Int(size / 2)...Int(size), using: &rng))
+                rect(glyph, top + size - glyphHeight, glyphWidth, glyphHeight, fill)
+                glyph += glyphWidth + 1
+            }
+            cursor += word + size * 0.4
+        }
+    }
+    let palette = [0x3B82F6, 0xEF4444, 0x10B981, 0xF59E0B, 0x8B5CF6, 0xEC4899, 0x14B8A6, 0xF97316, 0x6366F1, 0x84CC16]
+    func pick() -> CGColor { color(palette[Int.random(in: 0..<palette.count, using: &rng)]) }
+    switch kind {
+    case .photoGrid:
+        rect(0, 0, W, H, color(0xFFFFFF))
+        let tile: CGFloat = 200, gap: CGFloat = 16
+        let columns = Int((W - 32) / (tile + gap))
+        var y: CGFloat = 60, row = 0
+        while y < H - tile - 40 {
+            if row % 5 == 0 {
+                words(24, y + 8, 160, 18, color(0x111827))
+                y += 40
+            }
+            for column in 0..<columns {
+                let x = 24 + CGFloat(column) * (tile + gap)
+                gradient(x, y, tile, tile, pick(), pick(), vertical: Bool.random(using: &rng))
+                words(x, y + tile + 4, 90, 11, color(0x6B7280))
+            }
+            y += tile + 30
+            row += 1
+        }
+    case .darkFeed:
+        rect(0, 0, W, H, color(0x121212))
+        let x0 = max(20, (W - 640) / 2), contentWidth = min(640, W - 40)
+        var y: CGFloat = 72
+        while y < H - 500 {
+            let lines = Int.random(in: 1...5, using: &rng)
+            let image = Int.random(in: 0..<3, using: &rng)
+            let imageHeight = CGFloat(Int.random(in: 180...360, using: &rng))
+            let postHeight = 64 + CGFloat(lines) * 21 + (image > 0 ? imageHeight + 12 : 0) + 40
+            c.setFillColor(pick())
+            c.fillEllipse(in: CGRect(x: x0 + 2, y: H - y - 50, width: 40, height: 40))
+            words(x0 + 54, y + 14, 140, 15, color(0xF3F4F6))
+            words(x0 + 54, y + 34, 120, 13, color(0x9CA3AF))
+            var lineTop = y + 64
+            for _ in 0..<lines {
+                words(x0 + 54, lineTop, contentWidth - 60, 15, color(0xE5E7EB))
+                lineTop += 21
+            }
+            if image > 0 {
+                gradient(x0 + 54, lineTop + 6, contentWidth - 54, imageHeight, pick(), pick(), vertical: image == 1)
+                lineTop += imageHeight + 12
+            }
+            words(x0 + 54, lineTop + 10, 160, 13, color(0x9CA3AF))
+            rect(x0, y + postHeight - 1, contentWidth, 1, color(0x2A2A2A))
+            y += postHeight
+        }
+    case .docsSidebar:
+        rect(0, 0, W, H, color(0xFFFFFF))
+        let x0: CGFloat = 260, contentWidth = W - 320
+        var y: CGFloat = 80
+        while y < H - 400 {
+            switch Int.random(in: 0..<10, using: &rng) {
+            case 0:
+                words(x0, y, contentWidth / 2, 24, color(0x111827))
+                y += 48
+            case 1, 2:
+                let lines = Int.random(in: 3...12, using: &rng)
+                let blockHeight = CGFloat(lines) * 20 + 24
+                rect(x0, y, contentWidth, blockHeight, color(0x1E1E2E))
+                for line in 0..<lines {
+                    words(x0 + 12, y + 12 + CGFloat(line) * 20, 16, 12, color(0x6B7280))
+                    words(x0 + 44, y + 12 + CGFloat(line) * 20, contentWidth * 0.7, 13, color(0xCDD6F4))
+                }
+                y += blockHeight + 20
+            default:
+                for _ in 0..<Int.random(in: 2...7, using: &rng) {
+                    words(x0, y, contentWidth, 15, color(0x374151))
+                    y += 24
+                }
+                y += 14
+            }
+        }
+    }
+    return c.makeImage()!
+}
+
+/// The chrome `kind` floats over a `width` × `frameHeight` screen, transparent elsewhere.
+func makeScrollFixtureChromeOverlay(_ kind: ScrollFixtureChromeKind, width: Int, frameHeight: Int, seed: UInt64 = 5) -> CGImage {
+    var rng = ScrollFixtureRandom(state: seed)
+    let c = scrollFixtureContext(width: width, height: frameHeight)
+    c.setBlendMode(.normal)
+    let W = CGFloat(width), H = CGFloat(frameHeight)
+    func rect(_ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat, _ gray: CGFloat, _ alpha: CGFloat = 1) {
+        c.setFillColor(CGColor(srgbRed: gray, green: gray, blue: gray, alpha: alpha))
+        c.fill(CGRect(x: x, y: H - top - h, width: w, height: h))
+    }
+    func label(_ x: CGFloat, _ top: CGFloat, _ width: CGFloat, _ size: CGFloat, _ gray: CGFloat) {
+        var glyph = x
+        while glyph < x + width {
+            let glyphHeight = CGFloat(Int.random(in: Int(size / 2)...Int(size), using: &rng))
+            rect(glyph, top + size - glyphHeight, 3, glyphHeight, gray)
+            glyph += Int.random(in: 0..<5, using: &rng) == 0 ? 9 : 4
+        }
+    }
+    switch kind {
+    case .photoGrid:
+        rect(0, 0, W, 48, 1, 0.92)
+        label(20, 14, 60, 17, 0.07)
+    case .darkFeed:
+        rect(0, 0, W, 56, 0.118, 0.86)
+        label(24, 18, 50, 18, 1)
+        c.setFillColor(CGColor(srgbRed: 0.11, green: 0.61, blue: 0.94, alpha: 1))
+        c.fillEllipse(in: CGRect(x: W - 98, y: 42, width: 56, height: 56))
+        rect(W - 72, H - 84, 4, 24, 1)
+        rect(W - 82, H - 74, 24, 4, 1)
+    case .docsSidebar:
+        rect(0, 0, W, 52, 0.976)
+        rect(0, 51, W, 1, 0.9)
+        label(20, 16, 120, 17, 0.07)
+        label(W - 260, 18, 70, 13, 0.6)
+        rect(0, 52, 230, H - 52, 0.953)
+        var top: CGFloat = 70
+        while top < H - 20 {
+            label(20, top, CGFloat(Int.random(in: 50...170, using: &rng)), 13, 0.3)
+            top += 28
+        }
+    }
+    return c.makeImage()!
+}
+
 /// What the screen shows with `page` scrolled to an offset.
 struct ScrollFixtureScene {
     let page: CGImage
@@ -435,6 +605,8 @@ struct ScrollFixtureScene {
     var hoverRowHeight = 112
     /// A progress bar fixed at this screen y, filling up with each frame's `tick`.
     var progressScreenY: Int?
+    /// Screen-sized chrome drawn over everything (a translucent header, a fixed sidebar, a floating button).
+    var fixedOverlay: CGImage?
 
     var contentHeight: Int { frameHeight - (header?.height ?? 0) - (footer?.height ?? 0) }
 
@@ -492,6 +664,9 @@ struct ScrollFixtureScene {
             context.fill(CGRect(x: width / 36, y: frameHeight - progressScreenY - 12, width: barWidth, height: 12))
             context.setFillColor(CGColor(srgbRed: 0.2, green: 0.5, blue: 1, alpha: 1))
             context.fill(CGRect(x: width / 36, y: frameHeight - progressScreenY - 12, width: barWidth * (tick % 50) / 50, height: 12))
+        }
+        if let fixedOverlay {
+            context.draw(fixedOverlay, in: CGRect(x: 0, y: 0, width: width, height: frameHeight))
         }
         if let overlayHeader, offset >= overlayFromOffset {
             context.setAlpha(overlayAlpha)
