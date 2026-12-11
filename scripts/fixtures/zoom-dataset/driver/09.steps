@@ -1,0 +1,28 @@
+wait 1.5
+sekey 37 command
+wait 0.6
+type en.wikipedia.org/wiki/Screencast
+wait 0.5
+sekey 36
+wait 3.5
+sekey 3 command
+wait 0.6
+type video
+wait 0.6
+sekey 36
+wait 1.5
+sekey 36
+wait 1.5
+sekey 53
+wait 1.5
+sekey 49
+wait 2.0
+sekey 49
+wait 2.5
+sekey 33 command
+wait 3.0
+sekey 37 command
+wait 0.5
+type en.wikipedia.org/wiki/Swift_(programming_language)
+sekey 36
+wait 4.0

@@ -1,0 +1,14 @@
+wait 1.5
+move 600 520
+wait 9.0
+move 976 473
+click
+wait 1.0
+move 1100 620
+wait 8.5
+move 640 450
+wait 1.0
+scroll -50 10
+wait 7.0
+move 1250 820
+wait 2.0

@@ -1,0 +1,30 @@
+wait 1.4
+hover 560 260 1.2
+move 682 220
+wait 0.4
+drag 768 221 0.9
+wait 0.5
+drag 740 220 0.5
+wait 1.2
+move 586 258
+wait 0.3
+drag 702 259 1.0
+wait 1.0
+move 538 296
+drag 498 296 0.6
+wait 0.9
+move 592 334
+drag 650 333 0.8
+wait 1.3
+move 472 448
+click
+wait 0.8
+move 472 412
+click
+wait 1.0
+hover 600 420 1.0
+move 429 493
+click
+wait 2.0
+move 1250 820
+wait 2.0

@@ -1,0 +1,33 @@
+wait 1.4
+hover 600 200 1.0
+move 420 246
+click
+wait 0.5
+type Dimas Pratama
+wait 0.6
+key 48
+type dimas.pratama@example.com
+wait 1.0
+move 430 384
+click
+wait 0.9
+key 125
+wait 0.4
+key 125
+wait 0.5
+key 36
+wait 1.0
+move 480 467
+click
+wait 0.6
+type Please schedule the visit after 10am. Access is through the loading dock on the north side.
+wait 1.5
+move 312 530
+click
+wait 1.0
+hover 600 560 1.0
+move 360 579
+click
+wait 2.5
+move 1250 820
+wait 2.0

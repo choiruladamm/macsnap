@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Site visit request</title>
+<style>body{font:15px -apple-system;margin:40px 60px;background:#f6f6f7;color:#222}h1{font-size:22px}
+.card{background:#fff;border-radius:12px;padding:20px 28px;box-shadow:0 1px 3px #0002;max-width:760px}
+label{display:block;margin:14px 0 4px;font-weight:600}input[type=text],input[type=email],select,textarea{font:15px -apple-system;width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;box-sizing:border-box}
+.inline{display:flex;gap:10px;align-items:center;margin-top:14px;font-weight:normal}
+button{font:15px -apple-system;padding:9px 20px;border-radius:8px;border:none;background:#2a6df4;color:#fff;margin-top:18px}</style></head><body>
+<h1>Site visit request</h1><form class="card" onsubmit="event.preventDefault();this.querySelector('button').textContent='Sent'">
+<label>Full name</label><input type="text">
+<label>Email</label><input type="email">
+<label>Project</label><select><option>Level 2 east side</option><option>Lobby renovation</option><option>Parking structure</option></select>
+<label>Notes</label><textarea rows="3"></textarea>
+<label class="inline"><input type="checkbox"> Send me a copy</label>
+<button>Submit request</button></form></body></html>

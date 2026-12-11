@@ -1,0 +1,18 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Export settings</title>
+<style>body{font:15px -apple-system;margin:40px 60px;background:#f6f6f7;color:#222}h1{font-size:22px}
+.row{display:flex;align-items:center;gap:16px;margin:18px 0}.row label{width:160px}input[type=range]{width:360px}
+.card{background:#fff;border-radius:12px;padding:20px 28px;box-shadow:0 1px 3px #0002;max-width:760px}
+button{font:15px -apple-system;padding:8px 18px;border-radius:8px;border:1px solid #ccc;background:#fff}
+.primary{background:#2a6df4;color:#fff;border:none}</style></head><body>
+<h1>Export settings</h1><div class="card">
+<div class="row"><label>Quality</label><input type="range" id="q" value="60"><span>60%</span></div>
+<div class="row"><label>Frame rate</label><input type="range" min="15" max="60" value="30"><span>30 fps</span></div>
+<div class="row"><label>Corner radius</label><input type="range" value="20"><span>20 px</span></div>
+<div class="row"><label>Padding</label><input type="range" value="35"><span>35 px</span></div>
+<div class="row"><label>Background</label><input type="color" value="#6a5acd"></div>
+<div class="row"><label>Include audio</label><input type="checkbox" checked></div>
+<div class="row"><label>Show clicks</label><input type="checkbox"></div>
+<div class="row"><button>Cancel</button><button class="primary">Export</button></div>
+</div>
+<script>document.querySelectorAll('input[type=range]').forEach(r=>r.oninput=()=>r.nextElementSibling.textContent=r.value+(r.max==60?' fps':r.id=='q'?'%':' px'))</script>
+</body></html>
