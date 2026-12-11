@@ -127,9 +127,10 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         self.events = try container.decode([InputEvent].self, forKey: .events)
         self.geometryUpdates = try container.decode([SourceGeometrySnapshot].self, forKey: .geometryUpdates)
         self.shortcutEvents = try container.decodeIfPresent([ShortcutEvent].self, forKey: .shortcutEvents)
-        self.elementFrames = try container.decodeIfPresent([ElementFrame].self, forKey: .elementFrames)
-        self.caretBounds = try container.decodeIfPresent([CaretBounds].self, forKey: .caretBounds)
-        self.accessibilityTiming = try container.decodeIfPresent(AccessibilityTiming.self, forKey: .accessibilityTiming)
+        // Optional extras: a malformed or future entry drops the field, never the whole log.
+        self.elementFrames = (try? container.decodeIfPresent([ElementFrame].self, forKey: .elementFrames)) ?? nil
+        self.caretBounds = (try? container.decodeIfPresent([CaretBounds].self, forKey: .caretBounds)) ?? nil
+        self.accessibilityTiming = (try? container.decodeIfPresent(AccessibilityTiming.self, forKey: .accessibilityTiming)) ?? nil
     }
 
     static func makeEncoder() -> JSONEncoder {

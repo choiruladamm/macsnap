@@ -14,7 +14,8 @@ import Foundation
 ///
 /// Element-aware framing (#130): when Accessibility was already granted at recording start
 /// (`accessibilityQueries` non-nil), each mouse-down also logs the frame and role of the element under the
-/// pointer, and key-downs log the focused caret bounds at most every 0.5 s. The reads run off the main thread.
+/// pointer, and key-downs log the focused caret bounds at most every 0.5 s (never while Secure Event Input is on).
+/// The reads run off the main thread.
 final class RecordingEventMonitor {
     private static let cursorSampleInterval: Duration = .microseconds(16_667)
     private static let windowGeometryPollStride = 6
@@ -233,8 +234,9 @@ final class RecordingEventMonitor {
             guard isRunning else { return }
             let hostTime = RecordingTimelineClock.currentHostTimeSeconds()
             writer.appendKeyDownTiming(hostTime: hostTime)
-            requestCaretBounds(hostTime: hostTime)
-            guard recordShortcuts, !isSecureInputEnabled(), let keyCode else { return }
+            let secureInput = isSecureInputEnabled()
+            if !secureInput { requestCaretBounds(hostTime: hostTime) }
+            guard recordShortcuts, !secureInput, let keyCode else { return }
             recordShortcutIfEligible(
                 keyCode: keyCode,
                 modifiers: modifiers,
@@ -254,8 +256,9 @@ final class RecordingEventMonitor {
         hostTime: Double
     ) {
         writer.appendKeyDownTiming(hostTime: hostTime)
-        requestCaretBounds(hostTime: hostTime)
-        guard recordShortcuts, !isSecureInputEnabled() else { return }
+        let secureInput = isSecureInputEnabled()
+        if !secureInput { requestCaretBounds(hostTime: hostTime) }
+        guard recordShortcuts, !secureInput else { return }
         recordShortcutIfEligible(
             keyCode: keyCode,
             modifiers: modifiers,

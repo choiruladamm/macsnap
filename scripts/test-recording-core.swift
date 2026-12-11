@@ -19079,9 +19079,11 @@ private func testElementAwareFramingIssue130() async throws {
                 lostClicks += 1
             }
             check(lostClicks == 0, "#130 fuzz \(seed) \(name): \(lostClicks) clicks pushed out of frame")
-            // The cursor is checked on held shots (camera at rest), where the planner's guarantee applies.
+            // The cursor is checked on held shots (camera at rest) within the pin window around a click (review S3:
+            // later samples no longer pin the shot), where the planner's guarantee applies.
+            let clickTimes = events.compactMap { event -> Double? in if case let .mouseDown(ct, _, _, _, _, _) = event { return ct }; return nil }
             var lostCursor = 0
-            for sample in log.cursorSamples {
+            for sample in log.cursorSamples where clickTimes.contains(where: { sample.t >= $0 - 0.5 && sample.t <= $0 + 1.0 }) {
                 let a = plainCam.cameraRect(at: sample.t), b = framedCam.cameraRect(at: sample.t)
                 let resting = plainCam.cameraRect(at: sample.t - 0.9) == a && framedCam.cameraRect(at: sample.t - 0.9) == b
                 if resting && inside(a, sample.x, sample.y) && !inside(b, sample.x, sample.y) { lostCursor += 1 }
@@ -19114,9 +19116,9 @@ private func testElementAwareFramingIssue130() async throws {
         cursorSamples: parkedCursorSamples([(0.0, 300, 200), (1.2, 1850, 1040)], duration: 12),
         events: click(1.0, 300, 200) + stride(from: 1.5, through: 5.0, by: 0.1).map { .keyDown(t: $0) }
     )
-    for (name, cfg) in styles {
-        let segments = ZoomPlanner.plan(log: withAccessibility(parkedTyping, carets: fieldCarets), config: cfg)
-        let cam = ZoomCameraTimeline(duration: 12, videoSize: CGSize(width: 1920, height: 1080), segments: segments, cursorSamples: parkedTyping.cursorSamples)
+    func typedTextOffFrame(_ log: RecordingEventLog, _ cfg: ZoomPlannerConfig) -> Double {
+        let segments = ZoomPlanner.plan(log: log, config: cfg)
+        let cam = ZoomCameraTimeline(duration: 12, videoSize: CGSize(width: 1920, height: 1080), segments: segments, cursorSamples: log.cursorSamples)
         var offFrame = 0.0
         var t = 1.5
         while t <= 6.0 {
@@ -19125,10 +19127,200 @@ private func testElementAwareFramingIssue130() async throws {
             if caretX < r.x || caretX > r.x + r.width || 200.0 / 1080 < r.y || 200.0 / 1080 > r.y + r.height { offFrame += 1.0 / 60 }
             t += 1.0 / 60
         }
-        check(offFrame < 1e-9, "#130/#140 \(name): typed text off frame for \(offFrame) s between the first key and 1 s after the last")
+        return offFrame
     }
+    let clicksOff = typedTextOffFrame(withAccessibility(parkedTyping, carets: fieldCarets), clicks)
+    check(clicksOff < 1e-9, "#130/#140 clicks: typed text off frame for \(clicksOff) s between the first key and 1 s after the last")
+    // Follow follows the pointer that moved away on purpose (review S-follow); caret data must not make it worse.
+    let followOff = typedTextOffFrame(withAccessibility(parkedTyping, carets: fieldCarets), follow)
+    check(followOff <= typedTextOffFrame(parkedTyping, follow) + 1e-9, "#130/#140 follow: caret data never adds typed-text off-frame time (\(followOff) s)")
+    try await testElementAwareFramingReviewIssue130()
 }
 
+
+
+/// #130 review round: with AX data present, zoom is never weaker than the same log without it.
+private func testElementAwareFramingReviewIssue130() async throws {
+    print("Running testElementAwareFramingReviewIssue130...")
+    let follow = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: .follow)
+    let clicks = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: .clicks)
+    let styles = [("follow", follow), ("clicks", clicks)]
+    let size = CGSize(width: 1920, height: 1080)
+    func click(_ t: Double, _ x: Double, _ y: Double) -> [RecordingEventLog.InputEvent] {
+        [.mouseDown(t: t, x: x, y: y, button: .left, clickCount: 1, inside: true), .mouseUp(t: t + 0.08, x: x, y: y, button: .left, inside: true)]
+    }
+    func keys(_ from: Double, _ to: Double) -> [RecordingEventLog.InputEvent] {
+        stride(from: from, through: to, by: 0.1).map { .keyDown(t: $0) }
+    }
+    func carets(_ from: Double, _ to: Double, x: Double, y: Double) -> [RecordingEventLog.CaretBounds] {
+        stride(from: from, through: to, by: 0.5).enumerated().map { i, t in .init(t: t, frame: .init(x: x + Double(i) * 8, y: y - 8, width: 0, height: 16)) }
+    }
+    func inside(_ r: CameraRect, _ x: Double, _ y: Double) -> Bool {
+        x / 1920 >= r.x - 1e-9 && x / 1920 <= r.x + r.width + 1e-9 && y / 1080 >= r.y - 1e-9 && y / 1080 <= r.y + r.height + 1e-9
+    }
+    /// Never weaker: camera width at rest never larger, and no click or caret framed without AX data lost with it.
+    func neverWeaker(_ plainLog: RecordingEventLog, _ axLog: RecordingEventLog, _ cfg: ZoomPlannerConfig) -> String? {
+        let d = plainLog.video.duration
+        let plain = ZoomCameraTimeline(duration: d, videoSize: size, segments: ZoomPlanner.plan(log: plainLog, config: cfg), cursorSamples: plainLog.cursorSamples)
+        let ax = ZoomCameraTimeline(duration: d, videoSize: size, segments: ZoomPlanner.plan(log: axLog, config: cfg), cursorSamples: plainLog.cursorSamples)
+        func resting(_ t: Double) -> Bool { plain.cameraRect(at: t - 0.9) == plain.cameraRect(at: t) && ax.cameraRect(at: t - 0.9) == ax.cameraRect(at: t) }
+        var t = 1.0
+        while t <= d {
+            if resting(t), ax.cameraRect(at: t).width > plain.cameraRect(at: t).width + 1e-9 {
+                return "lower zoom at \(t): \(ax.cameraRect(at: t).width) vs \(plain.cameraRect(at: t).width)"
+            }
+            t += 0.05
+        }
+        var points: [(t: Double, x: Double, y: Double)] = (axLog.caretBounds ?? []).map { ($0.t, $0.frame.x + $0.frame.width / 2, $0.frame.y + $0.frame.height / 2) }
+        for case let .mouseDown(ct, x, y, _, _, _) in plainLog.events { points.append((ct, x, y)) }
+        for p in points where resting(p.t) && inside(plain.cameraRect(at: p.t), p.x, p.y) && !inside(ax.cameraRect(at: p.t), p.x, p.y) {
+            return "lost point (\(p.x), \(p.y)) at \(p.t)"
+        }
+        return nil
+    }
+    func parked(_ stops: [(t: Double, x: Double, y: Double)], _ d: Double) -> [RecordingEventLog.CursorSample] { parkedCursorSamples(stops, duration: d) }
+
+    // M1: quick form fill A -> B keeps the user's zoom; caret data never widens it.
+    let formEvents = click(1.0, 300, 200) + keys(1.5, 4.0) + click(4.8, 1500, 800) + keys(5.3, 7.8)
+    let form = makeTestLog(duration: 11, cursorSamples: parked([(0, 300, 200), (4.2, 1500, 800)], 11), events: formEvents)
+    let formAX = withAccessibility(form, carets: carets(1.5, 4.0, x: 310, y: 200) + carets(5.3, 7.8, x: 1510, y: 800))
+    // Tab from A to B inside one burst.
+    let tab = makeTestLog(duration: 10, cursorSamples: parked([(0, 300, 200)], 10), events: click(1.0, 300, 200) + keys(1.5, 6.0))
+    let tabAX = withAccessibility(tab, carets: carets(1.5, 3.4, x: 310, y: 200) + carets(3.5, 6.0, x: 1510, y: 800))
+    // Review A S1: sidebar click, then typing in a chat box at the bottom.
+    let chat = makeTestLog(duration: 10, cursorSamples: parked([(0, 120, 300)], 10), events: click(1.0, 120, 300) + click(2.0, 120, 420) + keys(2.6, 6.0))
+    let chatAX = withAccessibility(chat, carets: carets(2.6, 6.0, x: 900, y: 1000))
+    for (label, plainLog, axLog) in [("form fill", form, formAX), ("tab", tab, tabAX), ("chat box", chat, chatAX)] {
+        for (name, cfg) in styles {
+            let failure = neverWeaker(plainLog, axLog, cfg)
+            check(failure == nil, "#130 M1 \(name) \(label): caret data makes zoom weaker (\(failure ?? ""))")
+        }
+    }
+    if let plainForm = ZoomPlanner.plan(log: form, config: clicks).first, let axForm = ZoomPlanner.plan(log: formAX, config: clicks).first {
+        check(abs(axForm.zoomLevel - plainForm.zoomLevel) < 1e-9 && abs(axForm.zoomLevel - 1.8) < 1e-9,
+              "#130 M1 clicks form fill: session stays at 1.8x (got \(axForm.zoomLevel))")
+    }
+
+    // M2: an element shift never pushes a caret out of the shot.
+    let field = makeTestLog(duration: 8, cursorSamples: parked([(0, 1000, 540)], 8), events: click(2.0, 1000, 540))
+    let fieldElement = [RecordingEventLog.ElementFrame(t: 2.0, frame: .init(x: 950, y: 520, width: 630, height: 44), role: .textField)]
+    let caretLeft = [RecordingEventLog.CaretBounds(t: 3.0, frame: .init(x: 500, y: 532, width: 0, height: 16))]
+    for (name, cfg) in styles {
+        let plain = ZoomPlanner.plan(log: field, config: cfg)
+        let both = ZoomPlanner.plan(log: withAccessibility(field, elements: fieldElement, carets: caretLeft), config: cfg)
+        let cam = ZoomCameraTimeline(duration: 8, videoSize: size, segments: both, cursorSamples: field.cursorSamples)
+        check(inside(cam.cameraRect(at: 3.0), 500, 540), "#130 M2 \(name): the caret stays in the shot when the element would push it out")
+        check(both == plain, "#130 M2 \(name): a conflicting element shift is skipped")
+    }
+
+    // S3: a cursor that wanders inside the shot long after the click no longer pins it.
+    let wander = makeTestLog(duration: 9, cursorSamples: parked([(0, 1000, 540), (3.5, 480, 540)], 9), events: click(2.0, 1000, 540))
+    for (name, cfg) in styles {
+        let cam = ZoomCameraTimeline(duration: 9, videoSize: size, segments: ZoomPlanner.plan(log: withAccessibility(wander, elements: fieldElement), config: cfg), cursorSamples: wander.cursorSamples)
+        let r = cam.cameraRect(at: 3.0)
+        check(r.width < 0.99 && r.x + r.width >= 1580.0 / 1920 - 1e-6, "#130 S3 \(name): later cursor wandering does not block framing the field (got \(r))")
+    }
+
+    // S-race: roles a click often swaps (menu item, other) are not framed.
+    for role in [RecordingEventLog.ElementRole.menuItem, .other] {
+        for (name, cfg) in styles {
+            let swapped = [RecordingEventLog.ElementFrame(t: 2.0, frame: .init(x: 950, y: 520, width: 630, height: 44), role: role)]
+            check(ZoomPlanner.plan(log: withAccessibility(field, elements: swapped), config: cfg) == ZoomPlanner.plan(log: field, config: cfg),
+                  "#130 S-race \(name): \(role) element leaves the plan unchanged")
+        }
+    }
+
+    // S-sel: a selection-sized or multi-line rect is not a caret.
+    let typing = makeTestLog(duration: 10, cursorSamples: parked([(0, 1700, 900)], 10), events: keys(2.0, 5.0))
+    for (label, frame) in [("wide selection", RecordingEventLog.EventRect(x: 200, y: 290, width: 900, height: 20)),
+                           ("multi-line block", RecordingEventLog.EventRect(x: 300, y: 100, width: 300, height: 400))] {
+        let selected = withAccessibility(typing, carets: [.init(t: 2.0, frame: frame), .init(t: 3.0, frame: frame)])
+        for (name, cfg) in styles {
+            check(ZoomPlanner.plan(log: selected, config: cfg) == ZoomPlanner.plan(log: typing, config: cfg), "#130 S-sel \(name): \(label) is ignored")
+        }
+    }
+    check(RecordingAccessibilityQuery.caretPlausible(CGRect(x: 120, y: 40, width: 0, height: 16), in: CGRect(x: 100, y: 30, width: 400, height: 30))
+              && !RecordingAccessibilityQuery.caretPlausible(CGRect(x: 900, y: 40, width: 0, height: 16), in: CGRect(x: 100, y: 30, width: 400, height: 30))
+              && !RecordingAccessibilityQuery.caretPlausible(CGRect(x: 120, y: 30, width: 0, height: 2), in: CGRect(x: 100, y: 30, width: 400, height: 30))
+              && !RecordingAccessibilityQuery.caretPlausible(CGRect(x: 120, y: 30, width: 0, height: 300), in: CGRect(x: 100, y: 0, width: 400, height: 900)),
+          "#130 S-sanity: a caret must sit in its field with a line-like height")
+
+    // S-priv: password guard fails closed; Secure Event Input stops caret reads entirely.
+    check(!RecordingAccessibilityQuery.caretAllowed(subroleError: .success, subrole: "AXSecureTextField")
+              && RecordingAccessibilityQuery.caretAllowed(subroleError: .success, subrole: "AXSearchField")
+              && RecordingAccessibilityQuery.caretAllowed(subroleError: .noValue, subrole: nil)
+              && RecordingAccessibilityQuery.caretAllowed(subroleError: .attributeUnsupported, subrole: nil)
+              && !RecordingAccessibilityQuery.caretAllowed(subroleError: .cannotComplete, subrole: nil)
+              && !RecordingAccessibilityQuery.caretAllowed(subroleError: .failure, subrole: nil),
+          "#130 S-priv: subrole timeout or failure blocks the caret read")
+    let mapper = RecordingCoordinateMapper(primaryDisplayHeight: 900, sourceFrameCG: CGRect(x: 0, y: 0, width: 1440, height: 900), videoWidth: 2880, videoHeight: 1800)
+    let secureWriter = RecordingEventLogWriter()
+    let secureMonitor = RecordingEventMonitor(
+        mapper: mapper, writer: secureWriter, trackedWindowID: nil, displayBoundsCG: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: 2.0, recordShortcuts: false, isSecureInputEnabled: { true }, keyCapResolver: { _ in nil },
+        accessibilityQueries: .init(element: { _ in nil }, caret: { CGRect(x: 300, y: 200, width: 0, height: 16) })
+    )
+    let base = RecordingTimelineClock.currentHostTimeSeconds()
+    for i in 0..<10 { secureMonitor.handleKeyDownForTesting(keyCode: 0, modifiers: [], hostTime: base + Double(i) * 0.6) }
+    try await Task.sleep(for: .milliseconds(50))
+    secureMonitor.stop()
+    check(secureWriter.accessibilityTiming?.queryCount == 0, "#130 S-priv: no caret read while Secure Event Input is on")
+
+    // Nice: a click's element waits behind a caret read instead of being dropped.
+    let sampler = RecordingAccessibilitySampler(queries: .init(
+        element: { _ in (CGRect(x: 10, y: 10, width: 40, height: 20), .button) },
+        caret: { Thread.sleep(forTimeInterval: 0.1); return CGRect(x: 300, y: 200, width: 0, height: 16) }
+    ))
+    var delivered = 0
+    sampler.requestCaret(hostTime: base) { _ in }
+    sampler.requestElement(atCG: CGPoint(x: 20, y: 20)) { _, _ in delivered += 1 }
+    try await Task.sleep(for: .milliseconds(300))
+    check(delivered == 1 && sampler.timing.queryCount == 2 && sampler.timing.skippedCount == 0,
+          "#130 nice: element read queued behind the caret read (delivered \(delivered), \(sampler.timing))")
+
+    // Nice: a malformed AX field drops that field, not the log.
+    var obj = try JSONSerialization.jsonObject(with: field.encodeJSON()) as? [String: Any] ?? [:]
+    obj["elementFrames"] = "garbage"
+    obj["caretBounds"] = [["t": "soon"]]
+    let tolerant = try? RecordingEventLog.decodeJSON(JSONSerialization.data(withJSONObject: obj))
+    check(tolerant != nil && tolerant?.elementFrames == nil && tolerant?.caretBounds == nil, "#130 nice: malformed AX fields are dropped, the log still opens")
+
+    // Fuzz: random clicks, typing bursts, carets and elements never make zoom weaker than the same log without them.
+    var failures = 0
+    for seed in 0..<80 {
+        var gen = RedactSeededRNG(seed: UInt64(seed) &+ 1300)
+        var events: [RecordingEventLog.InputEvent] = []
+        var caretList: [RecordingEventLog.CaretBounds] = []
+        var elementList: [RecordingEventLog.ElementFrame] = []
+        var stops: [(t: Double, x: Double, y: Double)] = [(0, 960, 540)]
+        var t = 0.8
+        while t < 14 {
+            let x = Double.random(in: 60...1860, using: &gen), y = Double.random(in: 60...1020, using: &gen)
+            stops.append((t - 0.3, x, y))
+            events += click(t, x, y)
+            elementList.append(.init(t: t, frame: .init(x: x - 30, y: y - 12, width: Double.random(in: 40...700, using: &gen), height: 24), role: .textField))
+            if Bool.random(using: &gen) {
+                let typeEnd = t + Double.random(in: 1.0...3.0, using: &gen)
+                events += keys(t + 0.4, typeEnd)
+                let cx = Bool.random(using: &gen) ? x + 10 : Double.random(in: 60...1860, using: &gen)
+                let cy = Bool.random(using: &gen) ? y : Double.random(in: 60...1020, using: &gen)
+                caretList += carets(t + 0.4, typeEnd, x: cx, y: cy)
+                t = typeEnd
+            }
+            t += Double.random(in: 0.3...3.0, using: &gen)
+        }
+        events.sort { $0.timestamp < $1.timestamp }
+        let log = makeTestLog(duration: 18, cursorSamples: parked(stops, 18), events: events)
+        let axLog = withAccessibility(log, elements: elementList, carets: caretList)
+        for (name, cfg) in styles {
+            if let failure = neverWeaker(log, axLog, cfg) {
+                failures += 1
+                if failures <= 5 { print("  #130 fuzz \(seed) \(name): \(failure)") }
+            }
+        }
+    }
+    check(failures == 0, "#130 fuzz: AX data made zoom weaker in \(failures) of 160 cases")
+}
 
 private func benchmarkOutcomeAnalysisIssue129() async throws {
     print("Running benchmarkOutcomeAnalysisIssue129 (60s 1080p60)...")
