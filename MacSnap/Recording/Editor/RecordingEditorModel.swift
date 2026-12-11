@@ -41,6 +41,7 @@ final class RecordingEditorModel {
         didSet {
             refreshPlayheadDerivedState()
             refreshAddZoomState()
+            setTimelineZoom(timelineZoom)
         }
     }
     private(set) var sourceSize = CGSize(width: 1920, height: 1080) {
@@ -95,6 +96,9 @@ final class RecordingEditorModel {
     private(set) var canAddZoomSegment = false
     private(set) var addZoomHelpText = "Add a zoom segment at the playhead (Z)"
     private(set) var previewOutputSize = CGSize(width: 1920, height: 1080)
+
+    /// Horizontal timeline zoom (1 = Fit, whole clip visible). Shared by pinch, ⌘+/⌘−, and the header control.
+    private(set) var timelineZoom = 1.0
 
     private(set) var thumbnails: [CGImage] = []
     private(set) var waveformSamples: [Float] = [] {
@@ -595,6 +599,39 @@ final class RecordingEditorModel {
     func clearSelection() {
         selectedSegmentID = nil
         isTrimSelected = false
+    }
+
+    // MARK: Timeline zoom
+
+    var maxTimelineZoom: Double {
+        RecordingTimelineZoomGeometry.maxZoom(totalDuration: totalDuration)
+    }
+
+    var canZoomTimelineIn: Bool {
+        timelineZoom < maxTimelineZoom - 0.001
+    }
+
+    var canZoomTimelineOut: Bool {
+        timelineZoom > 1.001
+    }
+
+    func setTimelineZoom(_ zoom: Double) {
+        let clamped = RecordingTimelineZoomGeometry.clampedZoom(zoom, totalDuration: totalDuration)
+        if clamped != timelineZoom {
+            timelineZoom = clamped
+        }
+    }
+
+    func zoomTimelineIn() {
+        setTimelineZoom(timelineZoom * RecordingTimelineZoomGeometry.zoomStepFactor)
+    }
+
+    func zoomTimelineOut() {
+        setTimelineZoom(timelineZoom / RecordingTimelineZoomGeometry.zoomStepFactor)
+    }
+
+    func fitTimeline() {
+        setTimelineZoom(1.0)
     }
 
     @discardableResult

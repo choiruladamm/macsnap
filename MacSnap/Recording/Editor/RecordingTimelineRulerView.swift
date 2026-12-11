@@ -5,6 +5,7 @@ import SwiftUI
 struct RecordingTimelineRulerView: View {
     let model: RecordingEditorModel
     let tracksWidth: Double
+    let visibleWindow: RecordingTimelineVisibleWindow
     let height: Double
     let onFocusWorkspace: () -> Void
 
@@ -16,41 +17,33 @@ struct RecordingTimelineRulerView: View {
         #if MACSNAP_RENDER_METRICS
         let _ = RecordingEditorRenderMetrics.timelineRulerBody += 1
         #endif
-        let tickInterval = Self.tickInterval(for: totalDuration, width: max(1.0, tracksWidth))
-        let tickCount = max(1, Int(floor(totalDuration / tickInterval)))
+        let tickInterval = RecordingTimelineZoomGeometry.rulerTickInterval(
+            totalDuration: totalDuration,
+            contentWidth: tracksWidth
+        )
+        let contentWidth = tracksWidth
+        let duration = totalDuration
 
-        Canvas { context, size in
-            guard size.width > 1 else { return }
-            var seconds = 0.0
-            while seconds <= totalDuration + 0.001 {
-                let x = (seconds / totalDuration) * Double(size.width)
-                let rect = CGRect(x: x, y: Double(size.height) - 7, width: 1, height: 7)
-                context.fill(Path(rect), with: .color(.secondary.opacity(0.45)))
-                seconds += tickInterval
-            }
-        }
-        .frame(minWidth: 0, maxWidth: .infinity, minHeight: height, maxHeight: height)
-        .overlay(alignment: .bottomLeading) {
-            if tracksWidth > 1 {
-                ZStack(alignment: .bottomLeading) {
-                    ForEach(0...tickCount, id: \.self) { index in
-                        let seconds = Double(index) * tickInterval
-                        if seconds <= totalDuration + 0.01 {
-                            let x = (seconds / totalDuration) * tracksWidth
-                            if x < tracksWidth - 36 {
-                                Text(RecordingTransportBarView.formatTimecode(seconds))
-                                    .font(.caption2)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .offset(x: x + 3, y: -8)
-                            }
-                        }
-                    }
+        // Tiled: a zoomed-in ruler can be hundreds of thousands of points wide, so only the tiles
+        // near the visible window are created and drawn.
+        RecordingTimelineTiledTrack(
+            window: visibleWindow,
+            contentWidth: contentWidth,
+            maxTileWidth: Self.maxTileWidth,
+            height: height
+        ) { _, tileMinX, _, _ in
+                Canvas { context, size in
+                    Self.drawTicks(
+                        in: &context,
+                        size: size,
+                        tileMinX: tileMinX,
+                        contentWidth: contentWidth,
+                        totalDuration: duration,
+                        tickInterval: tickInterval
+                    )
                 }
-                .allowsHitTesting(false)
-            }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
         .clipped()
         .contentShape(.rect)
         .gesture(scrubGesture)
@@ -71,14 +64,44 @@ struct RecordingTimelineRulerView: View {
 
     private func seekToX(_ x: Double, exact: Bool = false) {
         guard tracksWidth > 1 else { return }
-        let fraction = min(max(x / tracksWidth, 0.0), 1.0)
-        model.seek(to: fraction * totalDuration, exact: exact)
+        model.seek(
+            to: RecordingTimelineZoomGeometry.time(forX: x, totalDuration: totalDuration, contentWidth: tracksWidth),
+            exact: exact
+        )
     }
 
-    private static func tickInterval(for duration: Double, width: Double) -> Double {
-        let desiredTickCount = max(2.0, width / 95.0)
-        let rawStep = duration / desiredTickCount
-        let niceSteps: [Double] = [0.5, 1, 2, 5, 10, 15, 30, 60, 120]
-        return niceSteps.first { $0 >= rawStep } ?? 120.0
+    private static let maxTileWidth = 512.0
+    /// Labels can overhang the next tile by about this much, so each tile also draws its neighbour's labels.
+    private static let labelOverhang = 64.0
+
+    private static func drawTicks(
+        in context: inout GraphicsContext,
+        size: CGSize,
+        tileMinX: Double,
+        contentWidth: Double,
+        totalDuration: Double,
+        tickInterval: Double
+    ) {
+        guard contentWidth > 1, totalDuration > 0, tickInterval > 0 else { return }
+        let pointsPerTick = tickInterval / totalDuration * contentWidth
+        let tileMaxX = tileMinX + Double(size.width)
+        var index = max(0, Int(((tileMinX - labelOverhang) / pointsPerTick).rounded(.down)))
+        while true {
+            let seconds = Double(index) * tickInterval
+            guard seconds <= totalDuration + 0.001 else { break }
+            let x = RecordingTimelineZoomGeometry.x(forTime: seconds, totalDuration: totalDuration, contentWidth: contentWidth)
+            guard x <= tileMaxX else { break }
+            let localX = x - tileMinX
+            let tick = CGRect(x: localX, y: Double(size.height) - 7, width: 1, height: 7)
+            context.fill(Path(tick), with: .color(.secondary.opacity(0.45)))
+            if x < contentWidth - 36 {
+                let label = Text(RecordingTransportBarView.formatTimecode(seconds))
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                context.draw(label, at: CGPoint(x: localX + 3, y: Double(size.height) - 8), anchor: .bottomLeading)
+            }
+            index += 1
+        }
     }
 }

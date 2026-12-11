@@ -114,6 +114,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProject.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineEditor.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingZoomTrackGeometry.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineZoomGeometry.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingIdleRange.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingIdleDetector.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingPacingMode.swift" \
@@ -220,6 +221,10 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTransportBarView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingZoomSegmentBlockView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelinePlayheadView.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineScrollState.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineVisibleWindow.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineTiledTrack.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineZoomControlsView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineScrubberAccessibilityModifier.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineRulerView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Editor/RecordingTimelineVideoStripView.swift" \

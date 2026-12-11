@@ -131,7 +131,9 @@ struct RecordingTimelineZoomTrackView: View {
 
     private func seekToX(_ x: Double, exact: Bool = false) {
         guard tracksWidth > 1 else { return }
-        let fraction = min(max(x / tracksWidth, 0.0), 1.0)
-        model.seek(to: fraction * totalDuration, exact: exact)
+        model.seek(
+            to: RecordingTimelineZoomGeometry.time(forX: x, totalDuration: totalDuration, contentWidth: tracksWidth),
+            exact: exact
+        )
     }
 }

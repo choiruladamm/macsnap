@@ -5,6 +5,7 @@ import SwiftUI
 struct RecordingTimelineAudioWaveformView: View {
     let model: RecordingEditorModel
     let tracksWidth: Double
+    let visibleWindow: RecordingTimelineVisibleWindow
     let height: Double
     let onFocusWorkspace: () -> Void
 
@@ -37,33 +38,7 @@ struct RecordingTimelineAudioWaveformView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             case .loaded:
-                Canvas { context, size in
-                    let samples = model.waveformSamples
-                    guard !samples.isEmpty else { return }
-                    let width = Double(size.width)
-                    let height = Double(size.height)
-                    let midY = height * 0.5
-                    let step = width / Double(samples.count)
-                    let barWidth = max(1.0, step * 0.68)
-
-                    for (index, amplitude) in samples.enumerated() {
-                        let x = Double(index) * step
-                        let timeFraction = (Double(index) + 0.5) / Double(samples.count)
-                        let seconds = timeFraction * totalDuration
-                        let insideTrim = trimRange.contains(seconds)
-                        let barHeight = max(2.0, Double(amplitude) * (height - 6.0))
-                        let rect = CGRect(
-                            x: x,
-                            y: midY - barHeight * 0.5,
-                            width: barWidth,
-                            height: barHeight
-                        )
-                        let color: Color = insideTrim ? .accentColor.opacity(0.65) : .secondary.opacity(0.28)
-                        context.fill(Path(roundedRect: rect, cornerRadius: barWidth * 0.5), with: .color(color))
-                    }
-                }
-                .padding(.horizontal, 2)
-                .accessibilityHidden(true)
+                waveformTiles(trimRange: trimRange)
             }
         }
         .frame(height: height)
@@ -71,6 +46,75 @@ struct RecordingTimelineAudioWaveformView: View {
         .gesture(scrubGesture)
         .accessibilityElement(children: .combine)
         .accessibilityHidden(status == .loaded)
+    }
+
+    /// Lazily drawn waveform tiles. Bars keep a fixed on-screen pitch and resample (interpolate) the cached
+    /// amplitude envelope at each bar's time, so zooming never regenerates audio data.
+    private func waveformTiles(trimRange: RecordingTrimRange) -> some View {
+        let samples = model.waveformSamples
+        let contentWidth = tracksWidth
+        let duration = totalDuration
+        return RecordingTimelineTiledTrack(
+            window: visibleWindow,
+            contentWidth: contentWidth,
+            maxTileWidth: 512,
+            height: height
+        ) { _, tileMinX, _, _ in
+                Canvas { context, size in
+                    Self.drawBars(
+                        in: &context,
+                        size: size,
+                        tileMinX: tileMinX,
+                        contentWidth: contentWidth,
+                        totalDuration: duration,
+                        samples: samples,
+                        trimRange: trimRange
+                    )
+                }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .accessibilityHidden(true)
+    }
+
+    private static let barPitch = 4.0
+
+    private static func drawBars(
+        in context: inout GraphicsContext,
+        size: CGSize,
+        tileMinX: Double,
+        contentWidth: Double,
+        totalDuration: Double,
+        samples: [Float],
+        trimRange: RecordingTrimRange
+    ) {
+        guard !samples.isEmpty, contentWidth > 1 else { return }
+        let height = Double(size.height)
+        let midY = height * 0.5
+        let barWidth = barPitch * 0.68
+        let tileMaxX = tileMinX + Double(size.width)
+        var barIndex = Int((tileMinX / barPitch).rounded(.down))
+        while true {
+            let x = Double(barIndex) * barPitch
+            guard x < tileMaxX, x < contentWidth else { break }
+            barIndex += 1
+            let fraction = min(1.0, (x + barPitch * 0.5) / contentWidth)
+            let amplitude = resampledAmplitude(samples, at: fraction)
+            let seconds = fraction * totalDuration
+            let barHeight = max(2.0, amplitude * (height - 6.0))
+            let rect = CGRect(x: x - tileMinX, y: midY - barHeight * 0.5, width: barWidth, height: barHeight)
+            let color: Color = trimRange.contains(seconds) ? .accentColor.opacity(0.65) : .secondary.opacity(0.28)
+            context.fill(Path(roundedRect: rect, cornerRadius: barWidth * 0.5), with: .color(color))
+        }
+    }
+
+    /// Linear interpolation of the amplitude envelope at `fraction` (0...1) of the clip.
+    static func resampledAmplitude(_ samples: [Float], at fraction: Double) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        let position = min(max(fraction * Double(samples.count) - 0.5, 0.0), Double(samples.count - 1))
+        let lower = Int(position.rounded(.down))
+        let upper = min(samples.count - 1, lower + 1)
+        let t = position - Double(lower)
+        return Double(samples[lower]) * (1 - t) + Double(samples[upper]) * t
     }
 
     private var scrubGesture: some Gesture {
@@ -87,7 +131,9 @@ struct RecordingTimelineAudioWaveformView: View {
 
     private func seekToX(_ x: Double, exact: Bool = false) {
         guard tracksWidth > 1 else { return }
-        let fraction = min(max(x / tracksWidth, 0.0), 1.0)
-        model.seek(to: fraction * totalDuration, exact: exact)
+        model.seek(
+            to: RecordingTimelineZoomGeometry.time(forX: x, totalDuration: totalDuration, contentWidth: tracksWidth),
+            exact: exact
+        )
     }
 }
