@@ -6,6 +6,7 @@ struct RecordingEditorInspectorView: View {
     let model: RecordingEditorModel
     let onFocusWorkspace: () -> Void
     @Environment(\.undoManager) private var undoManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: RecordingEditorModel, onFocusWorkspace: @escaping () -> Void = {}) {
         self.model = model
@@ -31,12 +32,85 @@ struct RecordingEditorInspectorView: View {
         #if MACSNAP_RENDER_METRICS
         let _ = RecordingEditorRenderMetrics.inspectorBody += 1
         #endif
-        inspectorForm
-            .frame(width: Self.width)
-            .background(.background.secondary, ignoresSafeAreaEdges: [])
-            .onAppear(perform: syncDraftsFromModel)
-            .onChange(of: model.project) { syncDraftsFromModel() }
-            .onChange(of: model.selectedSegmentID) { syncDraftsFromModel() }
+        // Keyed on recording vs. selection, not the segment id or selection kind, so switching
+        // between two segments, or between a segment and trim, updates in place instead of sliding.
+        ZStack {
+            VStack(spacing: 0) {
+                if let title = context.title {
+                    contextHeader(title: title)
+                    Divider()
+                }
+                inspectorForm
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .id(context == .recording)
+            .transition(transition(for: context))
+        }
+        .clipped()
+        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.2), value: context == .recording)
+        .frame(width: Self.width)
+        .background(.background.secondary, ignoresSafeAreaEdges: [])
+        .onAppear(perform: syncDraftsFromModel)
+        .onChange(of: model.project) { syncDraftsFromModel() }
+        .onChange(of: model.selectedSegmentID) { syncDraftsFromModel() }
+    }
+
+    private enum Context: Hashable {
+        case recording, segment, trim
+
+        var title: String? {
+            switch self {
+            case .recording: nil
+            case .segment: "Zoom Segment"
+            case .trim: "Trim"
+            }
+        }
+    }
+
+    private var context: Context {
+        if model.selectedSegment != nil { .segment } else if model.isTrimSelected { .trim } else { .recording }
+    }
+
+    /// Push-style: recording settings live on the leading side, selection contexts on the trailing
+    /// side, so drilling in slides from trailing and going back slides from leading.
+    private func transition(for context: Context) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .move(edge: context == .recording ? .leading : .trailing).combined(with: .opacity)
+    }
+
+    private func contextHeader(title: String) -> some View {
+        HStack(spacing: 4) {
+            Button(action: backToRecording) {
+                Label("Recording", systemImage: "chevron.left")
+            }
+            .help("Back to recording settings (Esc)")
+            .accessibilityLabel("Back to recording settings")
+
+            Spacer()
+
+            Button("Done", action: backToRecording)
+                .help("Done editing \(title.lowercased()), back to recording settings (Esc)")
+                .accessibilityLabel("Done editing \(title.lowercased())")
+        }
+        // Accent, not the default secondary label colour, which read as disabled on device.
+        .foregroundStyle(.tint)
+        // Overlay, not between spacers, so the title stays centred although the back button is
+        // wider than Done.
+        .overlay {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+    }
+
+    private func backToRecording() {
+        model.clearSelection()
+        onFocusWorkspace()
     }
 
     @ViewBuilder
@@ -310,7 +384,7 @@ struct RecordingEditorInspectorView: View {
                     .monospacedDigit()
             }
         } header: {
-            Text("Zoom Segment")
+            Text("Zoom")
         }
 
         Section {
@@ -336,10 +410,6 @@ struct RecordingEditorInspectorView: View {
                 onFocusWorkspace()
             }
             .help("Delete the selected zoom segment (Delete)")
-        } footer: {
-            Text("Press Esc to show recording settings.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -347,7 +417,7 @@ struct RecordingEditorInspectorView: View {
 
     @ViewBuilder
     private var trimSections: some View {
-        Section("Trim") {
+        Section("Range") {
             trimSummaryRows
         }
         Section {
@@ -363,10 +433,6 @@ struct RecordingEditorInspectorView: View {
                 model.resetTrim(undoManager: undoManager)
             }
             .disabled(!model.isTrimmed)
-        } footer: {
-            Text("Press Esc to show recording settings.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 

@@ -12846,6 +12846,78 @@ private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
     print("  Saved #78 editor layout screenshots to \(screenshotDir.path(percentEncoded: false))")
 }
 
+// MARK: - Issue #117: visible way back to recording settings
+
+private func testInspectorBackIssue117(screenshotDir: URL?) throws {
+    print("Running testInspectorBackIssue117...")
+
+    func makeModel() -> RecordingEditorModel {
+        let model = RecordingEditorModel(
+            masterVideoURL: URL(filePath: "/tmp/macsnap-preview.mp4"),
+            persistsToDisk: false
+        )
+        model.configureForTesting(
+            duration: 12.0,
+            project: RecordingEditProject(
+                segments: [
+                    ZoomSegment(startTime: 1.0, endTime: 4.5, zoomLevel: 1.8, focus: .center, source: .click),
+                    ZoomSegment(startTime: 6.5, endTime: 10.0, zoomLevel: 2.0, focus: .center, source: .manual),
+                ],
+                trimRange: .full(duration: 12.0)
+            )
+        )
+        return model
+    }
+
+    // Video occupies the middle of a 400x300 stage; the rest is letterbox / frame padding.
+    let contentRect = CGRect(x: 50, y: 30, width: 300, height: 240)
+    let letterbox = CGPoint(x: 10, y: 150)
+    let insideVideo = CGPoint(x: 125, y: 90)
+
+    let model = makeModel()
+    defer { model.tearDown() }
+    let firstID = model.project.segments[0].id
+
+    model.selectSegment(firstID)
+    RecordingPreviewFocusOverlayView.applyTap(at: letterbox, contentRect: contentRect, model: model, undoManager: nil)
+    check(model.selectedSegmentID == nil && !model.isTrimSelected, "#117: letterbox click deselects a segment")
+
+    model.selectTrim()
+    RecordingPreviewFocusOverlayView.applyTap(at: letterbox, contentRect: contentRect, model: model, undoManager: nil)
+    check(!model.isTrimSelected, "#117: letterbox click deselects trim even though focus can't be set")
+
+    model.selectSegment(firstID)
+    RecordingPreviewFocusOverlayView.applyTap(at: insideVideo, contentRect: contentRect, model: model, undoManager: nil)
+    check(model.selectedSegmentID == firstID, "#117: click inside the video keeps the segment selected")
+    check(model.project.segments[0].focus != .center, "#117: click inside the video still moves the focus point")
+
+    model.clearSelection()
+    RecordingPreviewFocusOverlayView.applyTap(at: letterbox, contentRect: contentRect, model: model, undoManager: nil)
+    check(model.selectedSegmentID == nil && !model.isTrimSelected, "#117: letterbox click with nothing selected is a no-op")
+
+    guard let screenshotDir else { return }
+    try FileManager.default.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+    let states: [(name: String, select: (RecordingEditorModel) -> Void)] = [
+        ("01-nothing-selected", { _ in }),
+        ("02-segment-selected", { $0.selectSegment($0.project.segments[1].id) }),
+        ("03-trim-selected", { $0.selectTrim() }),
+    ]
+    for state in states {
+        let shotModel = makeModel()
+        defer { shotModel.tearDown() }
+        state.select(shotModel)
+        for (suffix, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            try renderOffscreenView(
+                RecordingEditorInspectorView(model: shotModel),
+                size: CGSize(width: RecordingEditorInspectorView.width, height: 560),
+                appearance: appearance,
+                to: screenshotDir.appending(path: "\(state.name)-\(suffix).png")
+            )
+        }
+    }
+    print("  Saved #117 inspector back screenshots to \(screenshotDir.path(percentEncoded: false))")
+}
+
 // MARK: - Issue #105: timeline zoom + separable trim handles
 
 /// Which tenth of the frame width holds the bright moving band drawn by `renderMovingBand` clips.
@@ -16420,6 +16492,10 @@ struct RecordingCoreTestRunner {
         if let flagIndex = args.firstIndex(of: "--save-recording-chrome-screenshots"), flagIndex + 1 < args.count {
             recordingChromeScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
+        var inspectorBackScreenshotDir: URL?
+        if let flagIndex = args.firstIndex(of: "--save-inspector-back-screenshots"), flagIndex + 1 < args.count {
+            inspectorBackScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
         var timelineZoomScreenshotDir: URL?
         if let flagIndex = args.firstIndex(of: "--save-timeline-zoom-screenshots"), flagIndex + 1 < args.count {
             timelineZoomScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
@@ -16476,6 +16552,11 @@ struct RecordingCoreTestRunner {
             }
             if args.contains("--timeline-zoom-only") {
                 try await testTimelineZoomAndTrimHandlesIssue105(screenshotDir: timelineZoomScreenshotDir)
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
+            if args.contains("--inspector-back-only") {
+                try testInspectorBackIssue117(screenshotDir: inspectorBackScreenshotDir)
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
@@ -16538,6 +16619,7 @@ struct RecordingCoreTestRunner {
             try testEditorLayoutAndPolishIssue78(screenshotDir: editorLayoutScreenshotDir)
             try await testEditorPerformanceAndWaveformIssue83()
             try await testTimelineZoomAndTrimHandlesIssue105(screenshotDir: timelineZoomScreenshotDir)
+            try testInspectorBackIssue117(screenshotDir: inspectorBackScreenshotDir)
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()
