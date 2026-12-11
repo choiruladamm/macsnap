@@ -196,7 +196,7 @@ struct LibraryView: View {
     /// Picks up files other paths write into the folder (editor and post-stop exports, scroll captures).
     /// Runs only while this view is on screen and restarts when the save folder changes.
     private func observeFolderChanges(in folder: URL) async {
-        for await _ in LibraryFolderWatcher.changes(in: folder) {
+        await LibraryFolderWatcher.watch(folder) {
             await store.reload(force: true)
         }
     }
