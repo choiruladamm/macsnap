@@ -1,0 +1,33 @@
+wait 1.3
+hover 640 300 0.9
+move 577 208
+rclick
+hover 640 290 1.0
+hover 650 380 1.2
+move 900 600
+click
+wait 1.4
+move 820 520
+rclick
+hover 880 600 1.4
+move 960 640
+click
+wait 1.5
+move 125 16
+click
+hover 160 150 1.0
+move 214 16 0.5
+hover 260 200 1.3
+move 309 16 0.5
+hover 340 120 1.0
+move 900 600
+click
+wait 1.6
+move 1025 208
+rclick
+hover 1090 330 1.5
+move 980 650
+click
+wait 1.5
+move 1250 820
+wait 2.0

@@ -1,0 +1,26 @@
+wait 1.4
+move 700 300
+click
+wait 0.8
+type Site visit notes, Level 2 east side.
+key 36
+key 36
+wait 1.2
+type The ceiling panels near the stairwell still need sealing before the inspection on Monday. 
+wait 2.6
+type Electrical rough-in is complete in rooms 204 to 210.
+key 36
+wait 3.5
+move 620 230
+click
+wait 1.0
+type Updated 
+wait 1.5
+move 760 420
+click
+wait 0.8
+key 36
+type Next steps: confirm the delivery window with the supplier and send photos to the site manager.
+wait 3.0
+move 1250 820
+wait 2.0

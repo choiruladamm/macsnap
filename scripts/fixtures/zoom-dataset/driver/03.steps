@@ -1,0 +1,34 @@
+wait 1.5
+hover 560 420 2.2
+move 620 560
+wait 1.5
+scroll -60 14
+wait 2.5
+move 540 480
+wait 1.8
+scroll -60 12
+wait 3.0
+move 700 600
+wait 1.2
+scroll -80 16
+wait 2.2
+move 520 400
+wait 1.5
+scroll -60 12
+wait 2.8
+scroll 120 30
+wait 0.6
+scroll 120 30
+wait 1.0
+scroll 120 30
+wait 1.2
+hover 1100 520 1.4
+move 1086 583
+click
+wait 3.0
+move 600 500
+wait 1.5
+scroll -50 10
+wait 2.0
+move 1250 820
+wait 2.0
