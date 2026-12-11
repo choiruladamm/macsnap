@@ -10,18 +10,21 @@ import SwiftUI
 /// Closing the card fades it out. Opening the editor from the card opens the editor first and fades
 /// the card once the editor window is on screen, so there is never an empty gap between the two.
 /// With Reduce Motion the card hides without a fade, still only after the editor is up.
+/// The fade runs on the card's content layer, so Core Animation finishes it even while the main
+/// thread is busy (the editor loading its recording); a window `alphaValue` fade would freeze.
 final class RecordingPostStopController {
     private static let logger = Logger(subsystem: "com.choiruladamm.macsnap", category: "recording")
     static let shared = RecordingPostStopController()
 
-    private var panel: RecordingPostStopPanel?
+    private var panel: NSPanel?
     private(set) var model: RecordingPostStopModel?
     private var detachedModels: [UUID: RecordingPostStopModel] = [:]
     private var latestLookupTask: Task<Void, Never>?
     /// The card that is fading out (or waiting for the editor window), if any. At most one at a time.
-    private var closingPanel: RecordingPostStopPanel?
+    private var closingPanel: NSPanel?
+    private var closingPanelHadShadow = false
     private var closingTask: Task<Void, Never>?
-    private let panelBuilder: (RecordingPostStopModel) -> RecordingPostStopPanel?
+    private let panelBuilder: (RecordingPostStopModel) -> NSPanel?
     private let editorOpener: (URL) -> Void
     private let isEditorOnScreen: () -> Bool
     private let reduceMotion: () -> Bool
@@ -35,9 +38,9 @@ final class RecordingPostStopController {
     }
 
     init(
-        panelBuilder: ((RecordingPostStopModel) -> RecordingPostStopPanel?)? = nil,
+        panelBuilder: ((RecordingPostStopModel) -> NSPanel?)? = nil,
         editorOpener: @escaping (URL) -> Void = { RecordingEditorCoordinator.shared.open(masterVideoURL: $0) },
-        isEditorOnScreen: @escaping () -> Bool = { WindowActivation.hasWindow(windowID: RecordingEditorWindow.id) },
+        isEditorOnScreen: @escaping () -> Bool = { WindowActivation.isWindowOnScreen(windowID: RecordingEditorWindow.id) },
         reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     ) {
         self.panelBuilder = panelBuilder ?? Self.makePanel
@@ -172,14 +175,6 @@ final class RecordingPostStopController {
         }
     }
 
-    func dismiss() {
-        model?.cancelExport()
-        model?.cancelNonExportTasks()
-        close(panel, waitingForEditor: false)
-        panel = nil
-        model = nil
-    }
-
     private func dismissPanelIfActive(_ target: RecordingPostStopModel) {
         guard model === target else { return }
         close(panel, waitingForEditor: false)
@@ -205,12 +200,13 @@ final class RecordingPostStopController {
     }
 
     /// Fades `panel` out and orders it out at the end, or hides it at once with Reduce Motion.
-    /// With `waitingForEditor`, the card stays up (ignoring clicks) until the editor window is on screen.
-    private func close(_ panel: RecordingPostStopPanel?, waitingForEditor: Bool) {
+    /// With `waitingForEditor`, the card stays up until the editor window is on screen. The model is
+    /// already closing (`RecordingPostStopModel.isClosing`), so clicks and keys on it do nothing.
+    private func close(_ panel: NSPanel?, waitingForEditor: Bool) {
         finishClosingPanel()
         guard let panel else { return }
-        panel.ignoresMouseEvents = true
         closingPanel = panel
+        closingPanelHadShadow = panel.hasShadow
         guard waitingForEditor else {
             fadeOut(panel)
             return
@@ -230,15 +226,19 @@ final class RecordingPostStopController {
         }
     }
 
-    private func fadeOut(_ panel: RecordingPostStopPanel) {
-        guard !reduceMotion() else {
+    private func fadeOut(_ panel: NSPanel) {
+        guard !reduceMotion(), let content = panel.contentView else {
             finishClosingPanel()
             return
         }
+        // A layer-backed view's alpha animates as a Core Animation `opacity` animation in the render
+        // server. The window shadow can't follow it, so it goes first instead of lingering after the card.
+        content.wantsLayer = true
+        panel.hasShadow = false
         NSAnimationContext.runAnimationGroup { context in
             context.duration = Self.fadeOutDuration
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 0
+            content.animator().alphaValue = 0
         } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
                 // A newer close or present already finished this panel.
@@ -255,8 +255,8 @@ final class RecordingPostStopController {
         guard let panel = closingPanel else { return }
         closingPanel = nil
         panel.orderOut(nil)
-        panel.alphaValue = 1
-        panel.ignoresMouseEvents = false
+        panel.contentView?.alphaValue = 1
+        panel.hasShadow = closingPanelHadShadow
     }
 
     private func detachOrCleanup(_ target: RecordingPostStopModel) {

@@ -211,6 +211,7 @@ struct RecordingPostStopPhaseFooter: View {
     }
 
     private func toggleExportOptions() {
+        guard !model.isClosing else { return }
         model.isShowingExportOptions.toggle()
     }
 

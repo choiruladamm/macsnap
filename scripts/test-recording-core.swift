@@ -4213,7 +4213,7 @@ private func testPostStopPanelDetachesRunningExport() async throws {
     check(posted.contains(where: { $0.0 == "Auto-zoom export ready" && $0.1 == outA.lastPathComponent }),
           "Detached export must post completion notification (got \(posted))")
 
-    controller.dismiss()
+    controller.cancelIfRunning()
 }
 
 private func testPostStopStaleExportTaskCannotResetState() async throws {
@@ -17616,11 +17616,16 @@ private func testPostStopExportUsesSavedEditsIssue123(screenshotDir: URL?) async
 // MARK: - Post-stop card transitions (#120)
 
 /// Records order-in/out instead of putting a window on screen, so the dismiss state machine runs headless.
-private final class TrackingPostStopPanel: RecordingPostStopPanel {
+private final class TrackingPostStopPanel: NSPanel {
     private(set) var isOrderedIn = false
     override func orderFrontRegardless() { isOrderedIn = true }
     override func orderOut(_ sender: Any?) { isOrderedIn = false }
     override func makeKey() {}
+
+    /// Window and content both at alpha 1, with the shadow back on.
+    var isFullyVisible: Bool { alphaValue == 1 && contentView?.alphaValue == 1 && hasShadow }
+    /// A Core Animation opacity fade (render server, survives a busy main thread) is on the content layer.
+    var hasLayerFade: Bool { contentView?.layer?.animation(forKey: "opacity") != nil }
 }
 
 /// Lets the main run loop (animation completions) and main-actor tasks run until `condition` holds or `timeout` passes.
@@ -17630,6 +17635,11 @@ private func spinMainRunLoop(for timeout: TimeInterval, until condition: () -> B
         pumpMainRunLoop(for: 0.005)
         try? await Task.sleep(for: .milliseconds(5))
     }
+}
+
+/// Blocks the main thread like a long synchronous load would.
+private func stallMainThread(for interval: TimeInterval) {
+    Thread.sleep(forTimeInterval: interval)
 }
 
 private func pumpMainRunLoop(for interval: TimeInterval) {
@@ -17744,13 +17754,14 @@ private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
         panel.contentView = nil
     }
 
-    // 3. Closing fades the card: it stays ordered in (unclickable) during the fade, then orders out at alpha 1.
+    // 3. Closing fades the card's content layer: it stays ordered in during the fade, then orders out fully restored.
     var builtPanels: [TrackingPostStopPanel] = []
     func makeController(reduceMotion: Bool, editorOnScreen: @escaping () -> Bool = { true }, openedEditor: @escaping (URL) -> Void = { _ in }) -> RecordingPostStopController {
         RecordingPostStopController(
             panelBuilder: { _ in
                 let panel = TrackingPostStopPanel(contentRect: CGRect(x: 0, y: 0, width: 360, height: 360),
                                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+                panel.hasShadow = true
                 builtPanels.append(panel)
                 return panel
             },
@@ -17770,14 +17781,30 @@ private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
         }
         model.configureForPreview(phase: .completed(result))
         model.dismiss()
-        check(controller.model == nil, "#120: close clears the active card")
-        check(panel.isOrderedIn && panel.ignoresMouseEvents, "#120: closing card stays on screen (no hard cut) and ignores clicks while it fades")
+        check(controller.model == nil && model.isClosing, "#120: close clears the active card and marks the model closing")
+        check(panel.isOrderedIn, "#120: closing card stays on screen while it fades (no hard cut)")
+        check(panel.hasLayerFade && !panel.hasShadow, "#120: the fade is a Core Animation opacity animation on the content layer, shadow off")
         model.handleEscape()
         model.dismiss()
         check(panel.isOrderedIn, "#120: a second close during the fade is harmless")
         await spinMainRunLoop(for: settle) { !panel.isOrderedIn }
         check(!panel.isOrderedIn, "#120: card orders out when the fade ends")
-        check(panel.alphaValue == 1 && !panel.ignoresMouseEvents, "#120: faded card is restored to alpha 1 and clickable (got \(panel.alphaValue))")
+        check(panel.isFullyVisible, "#120: faded card is restored to alpha 1 with its shadow (content alpha \(panel.contentView?.alphaValue ?? -1))")
+    }
+
+    // 3b. A busy main thread (the editor loading its recording) can't freeze the fade: once the main thread
+    //     is free again the card is already gone, never left frozen at full alpha.
+    do {
+        let controller = makeController(reduceMotion: false)
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
+        guard let panel = builtPanels.last else {
+            check(false, "#120: present builds a panel (stall)")
+            return
+        }
+        controller.model?.dismiss()
+        stallMainThread(for: RecordingPostStopController.fadeOutDuration + 0.25)
+        await spinMainRunLoop(for: 0.1) { !panel.isOrderedIn }
+        check(!panel.isOrderedIn && panel.isFullyVisible, "#120: fade finished during a main-thread stall; card ordered out right after, fully restored")
     }
 
     // 4. Present during a fade: the old card goes at once, the new one shows at alpha 1 and survives the old fade's completion.
@@ -17796,20 +17823,20 @@ private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
             check(false, "#120: second present builds a new panel")
             return
         }
-        check(!first.isOrderedIn && first.alphaValue == 1, "#120: present during a fade orders the old card out and restores its alpha")
-        check(second.isOrderedIn && second.alphaValue == 1 && !second.ignoresMouseEvents, "#120: new card shows at alpha 1 and is clickable")
+        check(!first.isOrderedIn && first.isFullyVisible, "#120: present during a fade orders the old card out and restores it")
+        check(second.isOrderedIn && second.isFullyVisible && controller.model?.isClosing == false, "#120: new card shows at alpha 1 and takes actions")
         await spinMainRunLoop(for: settle)
-        check(second.isOrderedIn && second.alphaValue == 1, "#120: the old fade's completion leaves the new card visible at alpha 1")
+        check(second.isOrderedIn && second.isFullyVisible, "#120: the old fade's completion leaves the new card visible at alpha 1")
         check(controller.model?.masterVideoURL == otherURL, "#120: the new card stays the active one")
 
         // Close the new card and re-present before its fade ends, then cancel everything (app quit).
         controller.model?.dismiss()
         controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
         let third = builtPanels.last
-        check(!second.isOrderedIn && third?.isOrderedIn == true && third?.alphaValue == 1, "#120: repeated close + present leaves exactly the new card up")
+        check(!second.isOrderedIn && third?.isOrderedIn == true && third?.isFullyVisible == true, "#120: repeated close + present leaves exactly the new card up")
         controller.model?.dismiss()
         controller.cancelIfRunning()
-        check(third?.isOrderedIn == false && third?.alphaValue == 1, "#120: quitting during a fade orders the card out at once")
+        check(third?.isOrderedIn == false && third?.isFullyVisible == true, "#120: quitting during a fade orders the card out at once")
     }
 
     // 5. Reduce Motion: close hides at once with no fade.
@@ -17818,20 +17845,21 @@ private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
         controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default)
         let panel = builtPanels.last
         controller.model?.dismiss()
-        check(panel?.isOrderedIn == false && panel?.alphaValue == 1, "#120: Reduce Motion closes the card with no fade")
+        check(panel?.isOrderedIn == false && panel?.isFullyVisible == true && panel?.hasLayerFade == false,
+              "#120: Reduce Motion closes the card with no fade")
     }
 
     // 6. Edit from the finished card: editor opens first, the card stays until the editor window is up, then goes.
     for reduceMotion in [false, true] {
         let label = reduceMotion ? " (Reduce Motion)" : ""
         var editorUp = false
-        var openedURL: URL?
+        var openedURLs: [URL] = []
         var cardUpWhenEditorOpened = false
         let controller = makeController(
             reduceMotion: reduceMotion,
             editorOnScreen: { editorUp },
             openedEditor: { url in
-                openedURL = url
+                openedURLs.append(url)
                 cardUpWhenEditorOpened = builtPanels.last?.isOrderedIn == true
             }
         )
@@ -17842,13 +17870,62 @@ private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
         }
         model.configureForPreview(phase: .completed(result))
         model.openInEditor()
-        check(openedURL == masterURL && cardUpWhenEditorOpened, "#120: Edit opens the editor while the card is still up\(label)")
+        check(openedURLs == [masterURL] && cardUpWhenEditorOpened, "#120: Edit opens the editor while the card is still up\(label)")
         check(controller.model == nil, "#120: Edit clears the active card\(label)")
         await spinMainRunLoop(for: 0.15)
-        check(panel.isOrderedIn && panel.alphaValue == 1, "#120: card waits, fully visible, until the editor window is on screen\(label)")
+        check(panel.isOrderedIn && panel.isFullyVisible, "#120: card waits, fully visible, until the editor window is on screen\(label)")
         editorUp = true
         await spinMainRunLoop(for: settle) { !panel.isOrderedIn }
-        check(!panel.isOrderedIn && panel.alphaValue == 1, "#120: card closes once the editor is up\(label)")
+        check(!panel.isOrderedIn && panel.isFullyVisible, "#120: card closes once the editor is up\(label)")
+    }
+
+    // 6b. A card that is closing ignores every action: Return (default button), clicks, menu items, Esc.
+    do {
+        let exportCalls = Mutex<Int>(0)
+        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _, _ in
+            exportCalls.withLock { $0 += 1 }
+            throw CancellationError()
+        }
+        var openedURLs: [URL] = []
+        let controller = makeController(reduceMotion: false, editorOnScreen: { false }, openedEditor: { openedURLs.append($0) })
+
+        // Ready card: Edit, then Return before the editor takes key would hit Export.
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default, exportRunner: runner)
+        guard let readyModel = controller.model, let readyPanel = builtPanels.last else {
+            check(false, "#120: present builds a ready card")
+            return
+        }
+        readyModel.openInEditor()
+        check(readyModel.isClosing && readyPanel.isOrderedIn, "#120: ready card is closing and still up while it waits for the editor")
+        readyModel.startExport()
+        readyModel.startExport(allowWithoutEventLog: true)
+        readyModel.openInEditor()
+        readyModel.keepOriginal()
+        readyModel.moveOriginalToTrash()
+        readyModel.dismiss()
+        readyModel.handleEscape()
+        await spinMainRunLoop(for: 0.05)
+        check(readyModel.phase == .ready && exportCalls.withLock { $0 } == 0, "#120: Return/Export on a closing card starts no export")
+        check(openedURLs == [masterURL], "#120: a second Edit on a closing card doesn't reopen the editor")
+        check(readyModel.pendingAction == nil, "#120: no confirmation appears on a closing card")
+        controller.cancelIfRunning()
+
+        // Completed card closing: Edit / Export / Trash stay no-ops too. (Open, Copy and Show in Finder use the
+        // same guard; they aren't called here so a regression can't touch Finder or the clipboard.)
+        controller.present(masterVideoURL: masterURL, eventLog: nil, autoStartExport: false, defaultConfig: .default, exportRunner: runner)
+        guard let doneModel = controller.model else {
+            check(false, "#120: present builds a completed card")
+            return
+        }
+        doneModel.configureForPreview(phase: .completed(result))
+        doneModel.dismiss()
+        doneModel.openInEditor()
+        doneModel.startExport()
+        doneModel.moveOriginalToTrash()
+        await spinMainRunLoop(for: 0.05)
+        check(doneModel.phase == .completed(result) && openedURLs == [masterURL] && exportCalls.withLock { $0 } == 0,
+              "#120: closing completed card ignores Edit, Export and Trash")
+        controller.cancelIfRunning()
     }
 
     // 7. Editor never appears (e.g. it failed to open): the card still closes after the handoff timeout.
@@ -17862,6 +17939,9 @@ private func testPostStopTransitionsIssue120(screenshotDir: URL?) async throws {
         await spinMainRunLoop(for: timeout + settle + 0.3) { panel?.isOrderedIn == false }
         check(panel?.isOrderedIn == false, "#120: card closes after the editor handoff timeout")
     }
+
+    // 7b. Editor "on screen" means visible, not in the Dock and on the active Space; an ordered-out window isn't.
+    check(!WindowActivation.isWindowOnScreen(windowID: RecordingEditorWindow.id), "#120: no editor window, so not on screen")
 
     // 8. Offscreen screenshots: ready / exporting / completed in light and dark.
     if let dir = screenshotDir {

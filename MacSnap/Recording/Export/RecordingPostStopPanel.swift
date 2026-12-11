@@ -1,8 +1,7 @@
 import AppKit
 
 /// Borderless floating utility panel hosting `RecordingPostStopView`.
-/// Not `final`: the core tests subclass it to track ordering without putting a window on screen.
-class RecordingPostStopPanel: NSPanel {
+final class RecordingPostStopPanel: NSPanel {
     /// Bottom-right corner the card stays pinned to, and the area it must stay inside.
     /// AppKit keeps the top-left corner when SwiftUI resizes the window, which pushed the card
     /// off the right edge (it is created before SwiftUI reports its real width).

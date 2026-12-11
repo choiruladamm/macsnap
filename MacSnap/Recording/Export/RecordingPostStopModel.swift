@@ -47,6 +47,9 @@ final class RecordingPostStopModel {
     private(set) var phase: RecordingPostStopPhase = .ready
     private(set) var thumbnail: NSImage?
 
+    /// Set once the card starts closing (fade, editor handoff, background, trash). Every card action is
+    /// a no-op from then on, so a click or Return on the fading card can't start work nobody tracks.
+    @ObservationIgnored private(set) var isClosing = false
     @ObservationIgnored private var isDetached = false
     @ObservationIgnored private var exportGeneration: UInt64 = 0
     @ObservationIgnored private var exportTask: Task<Void, Never>?
@@ -338,7 +341,7 @@ final class RecordingPostStopModel {
     }
 
     func startExport(allowWithoutEventLog: Bool = false) {
-        guard !phase.isExporting else { return }
+        guard !isClosing, !phase.isExporting else { return }
 
         isShowingExportOptions = false
         pendingAction = nil
@@ -455,6 +458,7 @@ final class RecordingPostStopModel {
     /// Returns `true` when Escape was handled.
     @discardableResult
     func handleEscape() -> Bool {
+        guard !isClosing else { return true }
         if isShowingExportOptions {
             isShowingExportOptions = false
             return true
@@ -472,16 +476,18 @@ final class RecordingPostStopModel {
     }
 
     func requestCancelExport() {
-        guard phase.isExporting else { return }
+        guard !isClosing, phase.isExporting else { return }
         isShowingExportOptions = false
         pendingAction = .cancelExport
     }
 
     func cancelPendingAction() {
+        guard !isClosing else { return }
         pendingAction = nil
     }
 
     func continueExportInBackground() {
+        guard !isClosing else { return }
         guard phase.isExporting else {
             pendingAction = nil
             dismissImmediately()
@@ -489,11 +495,12 @@ final class RecordingPostStopModel {
         }
         isShowingExportOptions = false
         pendingAction = nil
+        isClosing = true
         onDetachToBackground()
     }
 
     func confirmPendingAction() {
-        guard let action = pendingAction else { return }
+        guard !isClosing, let action = pendingAction else { return }
         pendingAction = nil
         switch action {
         case .dismiss:
@@ -534,6 +541,7 @@ final class RecordingPostStopModel {
     }
 
     func keepOriginal() {
+        guard !isClosing else { return }
         if phase.isExporting {
             isShowingExportOptions = false
             pendingAction = .keepOriginal
@@ -543,6 +551,7 @@ final class RecordingPostStopModel {
     }
 
     func openInEditor() {
+        guard !isClosing else { return }
         if phase.isExporting {
             isShowingExportOptions = false
             pendingAction = .openInEditor
@@ -552,6 +561,7 @@ final class RecordingPostStopModel {
     }
 
     func dismiss() {
+        guard !isClosing else { return }
         if phase.isExporting {
             isShowingExportOptions = false
             pendingAction = .dismiss
@@ -561,20 +571,23 @@ final class RecordingPostStopModel {
     }
 
     func revealOriginal() {
+        guard !isClosing else { return }
         NSWorkspace.shared.activateFileViewerSelecting([masterVideoURL])
     }
 
     func copyOriginal() {
+        guard !isClosing else { return }
         Clipboard.copyCaptures(at: [masterVideoURL])
     }
 
     func copyExported() {
-        guard case let .completed(result) = phase else { return }
+        guard !isClosing, case let .completed(result) = phase else { return }
         Clipboard.copyCaptures(at: [result.outputURL])
     }
 
     /// Moves the recording and its sidecars to the Trash and closes the card.
     func moveOriginalToTrash() {
+        guard !isClosing else { return }
         if phase.isExporting {
             isShowingExportOptions = false
             pendingAction = .moveToTrash
@@ -584,12 +597,12 @@ final class RecordingPostStopModel {
     }
 
     func revealExported() {
-        guard case let .completed(result) = phase else { return }
+        guard !isClosing, case let .completed(result) = phase else { return }
         NSWorkspace.shared.activateFileViewerSelecting([result.outputURL])
     }
 
     func openExported() {
-        guard case let .completed(result) = phase else { return }
+        guard !isClosing, case let .completed(result) = phase else { return }
         NSWorkspace.shared.open(result.outputURL)
     }
 
@@ -611,6 +624,7 @@ final class RecordingPostStopModel {
     }
 
     private func dismissImmediately() {
+        isClosing = true
         isShowingExportOptions = false
         pendingAction = nil
         cancelNonExportTasks()
@@ -619,6 +633,7 @@ final class RecordingPostStopModel {
 
     private func openEditorImmediately() {
         let targetURL = masterVideoURL
+        isClosing = true
         isShowingExportOptions = false
         pendingAction = nil
         cancelNonExportTasks()
@@ -648,6 +663,7 @@ final class RecordingPostStopModel {
             object: nil,
             userInfo: [LibraryFileOperations.trashedURLsUserInfoKey: trashed]
         )
+        isClosing = true
         onDismiss()
     }
 
