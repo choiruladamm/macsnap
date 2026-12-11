@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 
 // Synthetic scrolling-capture fixtures for issue #95, shared by scripts/test-recording-core.swift
@@ -103,6 +104,90 @@ func makeScrollFixtureListPage(width: Int, height: Int) -> CGImage {
         fill(56, 25, 360, 7, 0.5)
         fill(56, 43, width - 56, 1, 0.85)
         top += 44
+    }
+    return context.makeImage()!
+}
+
+enum ScrollFixtureTextKind {
+    /// Mail-style list: icon, two-word title, three-word grey subtitle, separator.
+    case list
+    /// List rows that only differ in a short time label.
+    case shortLabelList
+    /// Chat bubbles left and right.
+    case chat
+    /// Monospaced code with line numbers, indentation, braces and blank lines.
+    case code
+}
+
+private let scrollFixtureWords = (
+    "report quarterly budget meeting schedule north east level site manager delivery invoice "
+    + "project timeline update review notes summary customer account settings profile window table column "
+    + "the and of to in for with on at by from about after before during between under over again further "
+    + "return value index count result config frame height width offset total order supplier week month"
+).split(separator: " ").map(String.init)
+
+/// A page of real CoreText-rendered text, laid out like a list, a chat or a code editor.
+func makeScrollFixtureTextPage(width: Int, height: Int, scale: CGFloat, kind: ScrollFixtureTextKind, seed: UInt64) -> CGImage {
+    let context = scrollFixtureContext(width: width, height: height)
+    context.setBlendMode(.normal)
+    context.setShouldAntialias(true)
+    context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    var rng = ScrollFixtureRandom(state: seed)
+    func word() -> String { scrollFixtureWords[Int.random(in: 0..<scrollFixtureWords.count, using: &rng)] }
+    let font = CTFontCreateWithName((kind == .code ? "Menlo" : "Helvetica") as CFString, 13 * scale, nil)
+    func draw(_ text: String, x: CGFloat, top: CGFloat, gray: CGFloat = 0.1) {
+        let attributed = NSAttributedString(string: text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(srgbRed: gray, green: gray, blue: gray, alpha: 1),
+        ])
+        context.textPosition = CGPoint(x: x, y: CGFloat(height) - top)
+        CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+    }
+    func fill(_ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat, _ gray: CGFloat) {
+        context.setFillColor(CGColor(srgbRed: gray, green: gray, blue: gray, alpha: 1))
+        context.fill(CGRect(x: x, y: CGFloat(height) - top - h, width: w, height: h))
+    }
+    let lineHeight = 18 * scale
+    var y = 20 * scale
+    var lineNumber = 1
+    while y < CGFloat(height) - 20 * scale {
+        switch kind {
+        case .list, .shortLabelList:
+            fill(16 * scale, y + 8 * scale, 28 * scale, 28 * scale, 0.55)
+            if kind == .list {
+                draw(word().capitalized + " " + word(), x: 56 * scale, top: y + 20 * scale)
+                draw(word() + " " + word() + " " + word(), x: 56 * scale, top: y + 36 * scale, gray: 0.5)
+            } else {
+                draw("Site Manager", x: 56 * scale, top: y + 20 * scale)
+                draw("Weekly delivery report for level 2 east side", x: 56 * scale, top: y + 36 * scale, gray: 0.5)
+                let time = String(format: "%d:%02d", Int.random(in: 1...12, using: &rng), Int.random(in: 0..<60, using: &rng))
+                draw(time, x: CGFloat(width) - 60 * scale, top: y + 20 * scale, gray: 0.5)
+            }
+            fill(56 * scale, y + 43 * scale, CGFloat(width) - 56 * scale, 1, 0.85)
+            y += 44 * scale
+        case .chat:
+            let right = Bool.random(using: &rng)
+            let lines = Int.random(in: 1...3, using: &rng)
+            let bubbleWidth = CGFloat(Int.random(in: 200..<500, using: &rng)) * scale
+            let x = right ? CGFloat(width) - bubbleWidth - 20 * scale : 20 * scale
+            fill(x, y, bubbleWidth, CGFloat(lines) * lineHeight + 12 * scale, right ? 0.8 : 0.93)
+            for line in 0..<lines {
+                var text = ""
+                while CGFloat(text.count) * 7 * scale < bubbleWidth - 30 * scale { text += word() + " " }
+                draw(text, x: x + 10 * scale, top: y + 6 * scale + CGFloat(line + 1) * lineHeight - 4 * scale)
+            }
+            y += CGFloat(lines) * lineHeight + 24 * scale
+        case .code:
+            let indent = CGFloat(Int.random(in: 0..<4, using: &rng)) * 28 * scale
+            let kindRoll = Int.random(in: 0..<10, using: &rng)
+            let text = kindRoll < 2 ? "}" : kindRoll == 2 ? "" : kindRoll == 3 ? "return result"
+                : "let \(word()) = \(word())(\(word()))"
+            draw(String(format: "%4d", lineNumber), x: 8 * scale, top: y + 13 * scale, gray: 0.6)
+            draw(text, x: 60 * scale + indent, top: y + 13 * scale)
+            lineNumber += 1
+            y += lineHeight
+        }
     }
     return context.makeImage()!
 }

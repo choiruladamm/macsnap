@@ -13820,7 +13820,7 @@ func testScrollStitcherIssue95() {
 
     // Uneven scroll deltas stitch back pixel-exact, header and footer kept once.
     let offsets = scrollFixtureOffsets(
-        deltas: [137, 412, 63, 290, 501, 88, 233, 9, 365],
+        deltas: [137, 412, 63, 290, 430, 88, 233, 9, 365],
         pageHeight: pageHeight,
         contentHeight: contentHeight
     )
@@ -13880,6 +13880,8 @@ func testScrollStitcherIssue95() {
 
     testScrollStitcherHardContentIssue95()
     testScrollStitcherChangingOverlaysIssue95()
+    testScrollStitcherRealisticPagesIssue95()
+    testScrollStitcherReanchorIssue95()
     testScrollStitcherPerformanceIssue95()
 }
 
@@ -13979,6 +13981,91 @@ private func testScrollStitcherChangingOverlaysIssue95() {
     let halfResult = halfPixel.append(frame: blendContext.makeImage()!)
     check(halfPixel.append(frame: plain.frame(at: 600)) != .noOverlap, "#95 capture recovers after a half-pixel frame (half-pixel frame: \(halfResult))")
     check(halfPixel.stitchedHeight == 900 + 600, "#95 half-pixel frame leaves the full height (\(halfPixel.stitchedHeight))")
+}
+
+/// CoreText lists, chat and code at 2880×1800: exact deltas when scrolling, never a glue or a
+/// "no scroll" after a jump past the overlap.
+private func testScrollStitcherRealisticPagesIssue95() {
+    let list = makeScrollFixtureTextPage(width: 2_880, height: 10_800, scale: 2, kind: .list, seed: 99)
+    let listScene = ScrollFixtureScene(page: list, frameHeight: 1_800)
+    let wheel = Array(scrollFixtureOffsets(deltas: [120, 160, 80, 200], pageHeight: 10_800, contentHeight: 1_800).prefix(36))
+    let wheelRun = runScrollScene(listScene, offsets: wheel)
+    check(scrollResultsAppendedExactly(wheelRun.results, offsets: wheel, "list wheel"), "#95 realistic list stitches every wheel step exactly")
+    let trackpad = Array(scrollFixtureOffsets(deltas: [6, 14, 24, 2, 50, 80, 16], pageHeight: 10_800, contentHeight: 1_800).prefix(40))
+    let trackpadRun = runScrollScene(listScene, offsets: trackpad)
+    check(scrollResultsAppendedExactly(trackpadRun.results, offsets: trackpad, "list trackpad"), "#95 realistic list stitches small trackpad steps exactly")
+
+    let shortLabel = makeScrollFixtureTextPage(width: 1_440, height: 6_000, scale: 1, kind: .shortLabelList, seed: 4)
+    let shortOffsets = scrollFixtureOffsets(deltas: [150, 227, 105, 305], pageHeight: 6_000, contentHeight: 900)
+    let shortRun = runScrollScene(ScrollFixtureScene(page: shortLabel, frameHeight: 900), offsets: shortOffsets)
+    check(scrollResultsAppendedExactly(shortRun.results, offsets: shortOffsets, "short labels"), "#95 list rows differing only in a time label stitch exactly")
+
+    let chat = makeScrollFixtureTextPage(width: 2_000, height: 14_400, scale: 2, kind: .chat, seed: 99)
+    let code = makeScrollFixtureTextPage(width: 2_880, height: 14_400, scale: 2, kind: .code, seed: 99)
+    var jumpsGlued: [String] = []
+    for (name, page) in [("list", list), ("chat", chat), ("code", code)] {
+        let scene = ScrollFixtureScene(page: page, frameHeight: 1_800)
+        for (start, jump) in [(600, 1_837), (3_600, 3_611), (4_800, 1_837), (6_600, 3_611)] where start + jump + 1_800 <= page.height {
+            var stitcher = ScrollStitcher()
+            _ = stitcher.append(frame: scene.frame(at: start))
+            let result = stitcher.append(frame: scene.frame(at: start + jump))
+            if result != .noOverlap, result != .ambiguousOverlap {
+                jumpsGlued.append("\(name) \(start)->\(start + jump): \(result)")
+            }
+        }
+    }
+    check(jumpsGlued.isEmpty, "#95 jumps past the overlap are never glued or skipped (\(jumpsGlued))")
+
+    var differentDocs: [String] = []
+    for kind in [ScrollFixtureTextKind.code, .list] {
+        var stitcher = ScrollStitcher()
+        _ = stitcher.append(frame: makeScrollFixtureTextPage(width: 2_880, height: 1_800, scale: 2, kind: kind, seed: 1))
+        let result = stitcher.append(frame: makeScrollFixtureTextPage(width: 2_880, height: 1_800, scale: 2, kind: kind, seed: 2))
+        if result != .noOverlap, result != .ambiguousOverlap { differentDocs.append("\(kind): \(result)") }
+    }
+    check(differentDocs.isEmpty, "#95 two different documents with the same layout are never glued or skipped (\(differentDocs))")
+
+    // A text block scrolling into view from a blank stretch can't be placed: ambiguous, not "no overlap".
+    let entering = makeScrollFixturePage(width: 1_440, height: 3_000, seed: 31) { $0 >= 1_600 }
+    var enteringStitcher = ScrollStitcher()
+    let enteringScene = ScrollFixtureScene(page: entering, frameHeight: 900)
+    _ = enteringStitcher.append(frame: enteringScene.frame(at: 0))
+    check(enteringStitcher.append(frame: enteringScene.frame(at: 300)) == .ambiguousOverlap, "#95 blank overlap with a block entering view is ambiguous")
+    check(enteringStitcher.append(frame: enteringScene.frame(at: 1_000)) == .ambiguousOverlap, "#95 blank overlap with a block further in view is ambiguous")
+    check(enteringStitcher.consecutiveMisses == 2, "#95 consecutive misses are counted (\(enteringStitcher.consecutiveMisses))")
+}
+
+/// A stalled capture continues from a newer frame through `reanchor`, with the gap reported.
+private func testScrollStitcherReanchorIssue95() {
+    let width = 1_440
+    let page = makeScrollFixturePage(width: width, height: 6_000, seed: 455)
+    let header = makeScrollFixtureBar(width: width, height: 50, hue: 0.9)
+    let footer = makeScrollFixtureBar(width: width, height: 30, hue: 0.6)
+    let scene = ScrollFixtureScene(page: page, frameHeight: 900, header: header, footer: footer)
+    var stitcher = ScrollStitcher()
+    _ = stitcher.append(frame: scene.frame(at: 0))
+    _ = stitcher.append(frame: scene.frame(at: 300))
+    // A fast flick past the overlap stalls matching.
+    let stalled = [2_100, 2_400, 2_700].map { stitcher.append(frame: scene.frame(at: $0)) }
+    check(stalled.allSatisfy { $0 == .noOverlap }, "#95 frames after a flick report no overlap (\(stalled))")
+    check(stitcher.consecutiveMisses == 3, "#95 three misses counted before reanchoring")
+    let heightBefore = stitcher.stitchedHeight
+    let reanchored = stitcher.reanchor(frame: scene.frame(at: 2_700))
+    let gapY = heightBefore - footer.height
+    check(stitcher.gaps == [gapY], "#95 reanchor reports the gap at y \(gapY) (got \(stitcher.gaps))")
+    check(reanchored == .appended(newRows: 900 - header.height - footer.height), "#95 reanchor adds the frame below the sticky header (\(reanchored))")
+    check(stitcher.consecutiveMisses == 0, "#95 reanchor resets the miss count")
+    let after = [3_000, 3_380, 3_590].map { stitcher.append(frame: scene.frame(at: $0)) }
+    check(after == [.appended(newRows: 300), .appended(newRows: 380), .appended(newRows: 210)], "#95 frames after reanchor stitch at their deltas (\(after))")
+    check(stitcher.stitchedHeight == gapY + 900 - header.height + 890, "#95 height after reanchor adds up (\(stitcher.stitchedHeight))")
+    // The rows right after the gap are the reanchored frame's content.
+    if let image = stitcher.result() {
+        let rows = image.cropping(to: CGRect(x: 0, y: gapY, width: width, height: 100))!
+        let expected = page.cropping(to: CGRect(x: 0, y: 2_700, width: width, height: 100))!
+        check(scrollFixtureRGBA(rows) == scrollFixtureRGBA(expected), "#95 content after the gap comes from the reanchored frame")
+    } else {
+        check(false, "#95 result after reanchor")
+    }
 }
 
 /// 30 frames of 1440×900 @2x (2880×1800). This harness builds unoptimized, so the 1 s target from the

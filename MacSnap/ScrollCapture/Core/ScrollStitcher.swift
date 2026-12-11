@@ -7,6 +7,10 @@ import Foundation
 /// overlaps are reported as ambiguous instead of being glued at a guess. Sticky header and footer
 /// rows are detected for every frame pair, so bars that appear, change or are translucent are kept
 /// once. Memory stays bounded: only the stitched strip and the previous frame's row signatures are kept.
+///
+/// After a miss (`.noOverlap` / `.ambiguousOverlap`) the last stitched frame stays the anchor, so
+/// scrolling back to it resumes. To carry on from a newer frame instead, call `reanchor(frame:)`:
+/// it records a gap in `gaps` so the UI can show where content may be missing.
 nonisolated struct ScrollStitcher: Sendable {
     let config: ScrollStitcherConfig
 
@@ -16,6 +20,12 @@ nonisolated struct ScrollStitcher: Sendable {
     private(set) var stickyHeaderRows: Int?
     private(set) var stickyFooterRows: Int?
     private(set) var isHeightLimitReached = false
+    /// Misses (`.noOverlap` / `.ambiguousOverlap`) since the last stitched frame. A UI can ask the
+    /// user to scroll back, or offer `reanchor(frame:)`, once this grows.
+    private(set) var consecutiveMisses = 0
+    /// Output y positions where `reanchor(frame:)` continued from an unmatched frame: content between
+    /// the rows above and below each one may be missing.
+    private(set) var gaps: [Int] = []
 
     private var colorSpace: CGColorSpace?
     /// Output pixels so far (RGBA8 premultiplied, `frameWidth * 4` bytes per row). Always ends with
@@ -50,7 +60,10 @@ nonisolated struct ScrollStitcher: Sendable {
             frameWidth = width
             frameHeight = height
             self.previous = signatures(of: pixels)
-            strip = pixels
+            // Reserve up to the cap once: untouched pages cost no memory, and the strip never has to
+            // be copied into a doubled buffer as it grows.
+            strip.reserveCapacity(config.maxOutputHeight * width * 4)
+            strip.append(contentsOf: pixels)
             return .appended(newRows: height)
         }
 
@@ -72,9 +85,15 @@ nonisolated struct ScrollStitcher: Sendable {
         }
         let delta: Int
         switch overlap {
-        case .ambiguous: return .ambiguousOverlap
-        case .none: return .noOverlap
-        case .delta(0): return .skippedNoScroll
+        case .ambiguous:
+            consecutiveMisses += 1
+            return .ambiguousOverlap
+        case .none:
+            consecutiveMisses += 1
+            return .noOverlap
+        case .delta(0):
+            consecutiveMisses = 0
+            return .skippedNoScroll
         case .delta(let found): delta = found
         }
         guard stitchedHeight + delta <= config.maxOutputHeight else {
@@ -93,17 +112,66 @@ nonisolated struct ScrollStitcher: Sendable {
         stickyHeaderRows = sticky.header
         stickyFooterRows = sticky.footer
         lastDelta = delta
+        consecutiveMisses = 0
         self.previous = current
         return .appended(newRows: delta)
     }
 
-    /// The stitched image so far, or `nil` before the first frame. It copies the whole strip
-    /// (about 10 ms for a 13 000 px tall Retina capture), so call it once when the capture ends,
-    /// not for every live preview update.
+    /// Continues the capture from `frame` without matching it, e.g. after a fast flick or an animated
+    /// region stalled matching. The frame's rows below the last known sticky header are added under
+    /// the output (replacing the previous frame's sticky footer), and the join is recorded in `gaps`.
+    /// Later frames are matched against `frame`. Before the first frame this is a plain `append`.
+    mutating func reanchor(frame: CGImage) -> ScrollStitchAppendResult {
+        guard previous != nil else { return append(frame: frame) }
+        guard !isHeightLimitReached else { return .heightLimitReached }
+        let height = frame.height
+        guard frame.width == frameWidth, height == frameHeight, let colorSpace,
+              let pixels = Self.rgbaPixels(of: frame, colorSpace: colorSpace)
+        else { return .invalidFrame }
+        let header = stickyHeaderRows ?? 0
+        let footer = stickyFooterRows ?? 0
+        let added = height - header
+        guard stitchedHeight - footer + added <= config.maxOutputHeight else {
+            isHeightLimitReached = true
+            return .heightLimitReached
+        }
+        let rowBytes = frameWidth * 4
+        strip.removeLast(footer * rowBytes)
+        gaps.append(stitchedHeight)
+        pixels.withUnsafeBufferPointer { source in
+            strip.append(contentsOf: UnsafeBufferPointer(rebasing: source[(header * rowBytes)...]))
+        }
+        previous = signatures(of: pixels)
+        lastDelta = nil
+        consecutiveMisses = 0
+        return .appended(newRows: added - footer)
+    }
+
+    /// The stitched image so far, or `nil` before the first frame. The image reads the stitcher's
+    /// bytes in place (no copy). Appending after this copies the strip once, so call it when the
+    /// capture ends, not for every live preview update.
     func result() -> CGImage? {
-        guard frameWidth > 0, let colorSpace,
-              let provider = CGDataProvider(data: Data(strip) as CFData)
-        else { return nil }
+        guard frameWidth > 0, let colorSpace else { return nil }
+        let storage = Unmanaged.passRetained(StripStorage(bytes: strip)).toOpaque()
+        var callbacks = CGDataProviderDirectCallbacks(
+            version: 0,
+            getBytePointer: nil,
+            releaseBytePointer: nil,
+            getBytesAtPosition: { info, buffer, position, count in
+                let storage = Unmanaged<StripStorage>.fromOpaque(info!).takeUnretainedValue()
+                return storage.bytes.withUnsafeBytes { source in
+                    let start = min(Int(position), source.count)
+                    let length = min(count, source.count - start)
+                    buffer.copyMemory(from: source.baseAddress! + start, byteCount: length)
+                    return length
+                }
+            },
+            releaseInfo: { info in Unmanaged<StripStorage>.fromOpaque(info!).release() }
+        )
+        guard let provider = CGDataProvider(directInfo: storage, size: off_t(strip.count), callbacks: &callbacks) else {
+            Unmanaged<StripStorage>.fromOpaque(storage).release()
+            return nil
+        }
         return CGImage(
             width: frameWidth,
             height: stitchedHeight,
@@ -167,5 +235,14 @@ nonisolated struct ScrollStitcher: Sendable {
             drawn = true
         }
         return drawn ? pixels : nil
+    }
+}
+
+/// Immutable bytes shared with a `CGImage` from `ScrollStitcher.result()`.
+private nonisolated final class StripStorage: Sendable {
+    let bytes: [UInt8]
+
+    init(bytes: [UInt8]) {
+        self.bytes = bytes
     }
 }

@@ -2,8 +2,8 @@ import Accelerate
 import Foundation
 
 /// Downsampled per-row signatures of an RGBA8 frame. Each row is cut into up to 64 column buckets
-/// holding the bucket's mean channel value. Two rows match when nearly all buckets agree within the
-/// tolerance, so noise and narrow changing columns (scrollbar thumb, caret) don't break a match.
+/// holding the bucket's mean channel value, plus the row's background value and a mask of the
+/// buckets that carry detail (differ from the background). Rows are compared on detail buckets only.
 nonisolated struct ScrollRowSignatures: Sendable {
     /// How the previous frame's content lines up with the current frame's.
     enum Overlap: Equatable, Sendable {
@@ -26,66 +26,89 @@ nonisolated struct ScrollRowSignatures: Sendable {
     let bucketCount: Int
     /// `height * bucketCount` bucket means, row-major.
     private let buckets: [Float]
-    /// Rows with visible detail; flat-colored rows match anything flat of that color and prove nothing.
-    private let informative: [Bool]
+    /// Each row's background (most common bucket value).
+    private let backgrounds: [Float]
+    /// Bit `b` set when bucket `b` differs from the row's background. Zero means a flat row.
+    private let detailMasks: [UInt64]
     private let threshold: Float
-    private let maxMismatchedBuckets: Int
+    private let mismatchedBucketFraction: Double
 
     /// - Parameter rgba: tightly packed RGBA8 rows (`width * 4` bytes each).
     init(rgba: UnsafeRawBufferPointer, width: Int, height: Int, config: ScrollStitcherConfig) {
-        let bucketCount = min(Self.maxBucketCount, width)
+        let matchedWidth = max(1, width - Int(Double(width) * config.ignoredTrailingWidthFraction))
+        let bucketCount = min(Self.maxBucketCount, matchedWidth)
         let channels = width * 4
-        let edges = (0...bucketCount).map { $0 * width / bucketCount }
-        let maxMismatchedBuckets = Int(Double(bucketCount) * config.maxMismatchedBucketFraction)
+        let edges = (0...bucketCount).map { $0 * matchedWidth / bucketCount }
         // The mean runs over all four channels; alpha stays put, so a per-color-channel tolerance
         // spread over RGBA is three quarters of it.
         let threshold = Float(config.rowTolerance * 0.75)
         var buckets = [Float](repeating: 0, count: height * bucketCount)
-        var informative = [Bool](repeating: false, count: height)
+        var backgrounds = [Float](repeating: 0, count: height)
+        var detailMasks = [UInt64](repeating: 0, count: height)
         var rowFloats = [Float](repeating: 0, count: channels)
         let base = rgba.bindMemory(to: UInt8.self).baseAddress!
         rowFloats.withUnsafeMutableBufferPointer { row in
             buckets.withUnsafeMutableBufferPointer { out in
                 for y in 0..<height {
-                    vDSP_vfltu8(base + y * channels, 1, row.baseAddress!, 1, vDSP_Length(channels))
+                    vDSP_vfltu8(base + y * channels, 1, row.baseAddress!, 1, vDSP_Length(edges[bucketCount] * 4))
                     let rowOut = out.baseAddress! + y * bucketCount
                     for b in 0..<bucketCount {
                         let start = edges[b] * 4
                         vDSP_meanv(row.baseAddress! + start, 1, rowOut + b, vDSP_Length(edges[b + 1] * 4 - start))
                     }
-                    // Flat if nearly every bucket equals the first or the middle bucket.
-                    var flat = false
-                    for reference in [rowOut[0], rowOut[bucketCount / 2]] where !flat {
-                        var differing = 0
-                        for b in 0..<bucketCount where abs(rowOut[b] - reference) > threshold { differing += 1 }
-                        flat = differing <= maxMismatchedBuckets
+                    // Background: whichever of the first, middle and last bucket most others agree with.
+                    var background = rowOut[0]
+                    var bestAgreeing = -1
+                    for referenceIndex in [0, bucketCount / 2, bucketCount - 1] {
+                        let reference = rowOut[referenceIndex]
+                        var agreeing = 0
+                        var b = 0
+                        while b < bucketCount {
+                            if abs(rowOut[b] - reference) <= threshold { agreeing += 1 }
+                            b += 1
+                        }
+                        if agreeing > bestAgreeing {
+                            bestAgreeing = agreeing
+                            background = reference
+                        }
+                        if agreeing == bucketCount { break }
                     }
-                    informative[y] = !flat
+                    var mask: UInt64 = 0
+                    if bestAgreeing < bucketCount {
+                        var b = 0
+                        while b < bucketCount {
+                            if abs(rowOut[b] - background) > threshold { mask |= 1 << UInt64(b) }
+                            b += 1
+                        }
+                    }
+                    backgrounds[y] = background
+                    detailMasks[y] = mask
                 }
             }
         }
         self.height = height
         self.bucketCount = bucketCount
         self.buckets = buckets
-        self.informative = informative
+        self.backgrounds = backgrounds
+        self.detailMasks = detailMasks
         self.threshold = threshold
-        self.maxMismatchedBuckets = maxMismatchedBuckets
+        self.mismatchedBucketFraction = config.maxMismatchedBucketFraction
     }
 
     /// Finds the scroll delta between this (previous) frame and `current`, comparing only rows
-    /// `top..<bottom` (sticky rows outside are skipped). Evidence comes from detailed rows that moved
+    /// `top..<bottom` (sticky rows outside are skipped). Evidence comes from detail rows that moved
     /// (didn't stay put between the frames), so sticky bars can't vote for "no scroll". Each delta
     /// scores matched evidence rows minus mismatched rows; a clear winner is returned, while a near-tie
-    /// between far-apart deltas or an overlap without evidence is `.ambiguous`. `hint` (usually the
-    /// last delta) is tried first so the rest can be pruned early.
+    /// between far-apart deltas or an overlap that is consistent but blank is `.ambiguous`. `hint`
+    /// (usually the last delta) is tried first so the rest can be pruned early.
     func overlap(
         with current: ScrollRowSignatures, top: Int, bottom: Int, hint: Int?, config: ScrollStitcherConfig
     ) -> Overlap {
         let count = bottom - top
-        let minimumOverlap = max(1, config.minimumOverlapRows)
+        let minimumOverlap = config.minimumOverlap(frameHeight: height)
+        let minimumEvidence = config.minimumEvidence(frameHeight: height)
         guard count >= minimumOverlap else { return .none }
         let maxDelta = count - minimumOverlap
-        let minimumEvidence = max(1, config.minimumEvidenceRows)
 
         struct Candidate {
             let delta: Int
@@ -100,9 +123,13 @@ nonisolated struct ScrollRowSignatures: Sendable {
             // Content rows (relative to `top`) with detail that changed between the frames.
             var moving = [Bool](repeating: false, count: count)
             var movingRows: [Int] = []
-            for i in 0..<count where rows.informative(top + i) && !rows.match(top + i, top + i) {
-                moving[i] = true
-                movingRows.append(i)
+            var detailed = 0
+            for i in 0..<count where rows.informative(top + i) {
+                detailed += 1
+                if !rows.match(top + i, top + i) {
+                    moving[i] = true
+                    movingRows.append(i)
+                }
             }
             // Moving rows from relative row i to the end, to bound the evidence still reachable.
             var movingFrom = [Int](repeating: 0, count: count + 1)
@@ -112,24 +139,29 @@ nonisolated struct ScrollRowSignatures: Sendable {
 
             var best: Candidate?
             var contenders: [Candidate] = []
+            /// Some delta lines up without contradiction but has too little detail to prove it.
+            var blankFit = false
 
             func evaluate(_ delta: Int) {
                 let overlap = count - delta
-                // Coarse pass: up to 16 evenly spread moving rows must mostly match.
                 let available = movingFrom[0] - movingFrom[overlap]
-                guard available >= minimumEvidence else { return }
-                let samples = min(16, available)
-                var sampleMisses = 0
-                for k in 0..<samples {
-                    let i = movingRows[k * available / samples]
-                    if !rows.match(top + delta + i, top + i) {
-                        sampleMisses += 1
-                        if sampleMisses * 2 > samples { return }
+                if available >= minimumEvidence {
+                    // Coarse pass: up to 16 evenly spread moving rows must mostly match.
+                    let samples = min(16, available)
+                    var sampleMisses = 0
+                    for k in 0..<samples {
+                        let i = movingRows[k * available / samples]
+                        if !rows.match(top + delta + i, top + i) {
+                            sampleMisses += 1
+                            if sampleMisses * 2 > samples { return }
+                        }
                     }
+                } else if blankFit {
+                    return
                 }
 
                 let allowance = Int(Double(overlap) * config.maxMismatchedRowFraction)
-                let floor = best.map { $0.score - $0.margin }
+                let floor = available >= minimumEvidence ? best.map { $0.score - $0.margin } : nil
                 var mismatches = 0
                 var evidence = 0
                 for i in 0..<overlap {
@@ -143,7 +175,10 @@ nonisolated struct ScrollRowSignatures: Sendable {
                         }
                     }
                 }
-                guard evidence >= minimumEvidence else { return }
+                guard evidence >= minimumEvidence else {
+                    blankFit = true
+                    return
+                }
                 let candidate = Candidate(delta: delta, mismatches: mismatches, evidence: evidence)
                 contenders.append(candidate)
                 if best == nil || candidate.score > best!.score { best = candidate }
@@ -162,16 +197,11 @@ nonisolated struct ScrollRowSignatures: Sendable {
                 }
                 return rivalled ? .ambiguous : .delta(best.delta)
             }
-            // Nothing scrolled into place: same content (allowing a few changed rows), or no evidence at all.
-            var unchanged = 0
-            var detailed = 0
-            for i in 0..<count where rows.informative(top + i) {
-                detailed += 1
-                if !moving[i] { unchanged += 1 }
-            }
-            let allowance = Int(Double(count) * config.maxMismatchedRowFraction)
-            if unchanged >= minimumEvidence, detailed - unchanged <= allowance { return .delta(0) }
-            return movingRows.count < minimumEvidence ? .ambiguous : .none
+            // Nothing scrolled into place. "Not scrolled" needs nearly all detail rows unchanged.
+            let unchanged = detailed - movingRows.count
+            let changedAllowance = Int(Double(detailed) * config.maxChangedRowFractionForNoScroll)
+            if unchanged >= minimumEvidence, movingRows.count <= changedAllowance { return .delta(0) }
+            return blankFit || movingRows.count < minimumEvidence ? .ambiguous : .none
         }
     }
 
@@ -198,28 +228,44 @@ nonisolated struct ScrollRowSignatures: Sendable {
     private func withRowAccess<T>(_ current: ScrollRowSignatures, _ body: (RowAccess) -> T) -> T {
         buckets.withUnsafeBufferPointer { a in
             current.buckets.withUnsafeBufferPointer { b in
-                current.informative.withUnsafeBufferPointer { info in
-                    let a = a.baseAddress!, b = b.baseAddress!, info = info.baseAddress!
-                    let bucketCount = bucketCount
-                    let threshold = threshold
-                    let maxMismatchedBuckets = maxMismatchedBuckets
-                    return body(RowAccess(
-                        match: { previousRow, currentRow in
-                            let ra = a + previousRow * bucketCount
-                            let rb = b + currentRow * bucketCount
-                            var differing = 0
-                            var k = 0
-                            while k < bucketCount {
-                                if abs(ra[k] - rb[k]) > threshold {
-                                    differing += 1
-                                    if differing > maxMismatchedBuckets { return false }
-                                }
-                                k += 1
+                backgrounds.withUnsafeBufferPointer { bgA in
+                    current.backgrounds.withUnsafeBufferPointer { bgB in
+                        detailMasks.withUnsafeBufferPointer { maskA in
+                            current.detailMasks.withUnsafeBufferPointer { maskB in
+                                let a = a.baseAddress!, b = b.baseAddress!
+                                let bgA = bgA.baseAddress!, bgB = bgB.baseAddress!
+                                let maskA = maskA.baseAddress!, maskB = maskB.baseAddress!
+                                let bucketCount = bucketCount
+                                let threshold = threshold
+                                let fraction = mismatchedBucketFraction
+                                return body(RowAccess(
+                                    match: { previousRow, currentRow in
+                                        let ma = maskA[previousRow]
+                                        let mb = maskB[currentRow]
+                                        let sameBackground = abs(bgA[previousRow] - bgB[currentRow]) <= threshold
+                                        // Flat rows: only the color matters.
+                                        if ma | mb == 0 { return sameBackground }
+                                        let allowed = Int(Double((ma | mb).nonzeroBitCount) * fraction)
+                                        // Detail where the other row has background is a difference for sure.
+                                        if sameBackground, (ma ^ mb).nonzeroBitCount > allowed { return false }
+                                        let ra = a + previousRow * bucketCount
+                                        let rb = b + currentRow * bucketCount
+                                        var differing = 0
+                                        var k = 0
+                                        while k < bucketCount {
+                                            if abs(ra[k] - rb[k]) > threshold {
+                                                differing += 1
+                                                if differing > allowed { return false }
+                                            }
+                                            k += 1
+                                        }
+                                        return true
+                                    },
+                                    informative: { maskB[$0] != 0 }
+                                ))
                             }
-                            return true
-                        },
-                        informative: { info[$0] }
-                    ))
+                        }
+                    }
                 }
             }
         }
