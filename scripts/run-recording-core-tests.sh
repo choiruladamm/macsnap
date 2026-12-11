@@ -83,6 +83,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingCoordinateMapper.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineClock.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEventLogWriter.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingAccessibilitySampler.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineSegment.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomSensitivity.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/ZoomStyle.swift" \
@@ -154,6 +155,8 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopView.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopController.swift" \
   "$ROOT_DIR/MacSnap/Recording/InputMonitoringPermission.swift" \
+  "$ROOT_DIR/MacSnap/Recording/AccessibilityPermission.swift" \
+  "$ROOT_DIR/MacSnap/Recording/RecordingAccessibilityQuery.swift" \
   "$ROOT_DIR/MacSnap/Recording/MicrophonePermission.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingState.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingSourceTarget.swift" \

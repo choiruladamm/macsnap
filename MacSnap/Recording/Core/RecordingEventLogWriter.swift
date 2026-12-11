@@ -45,6 +45,10 @@ nonisolated final class RecordingEventLogWriter {
     private var rawEvents: [RawInputEvent] = []
     private var rawGeometryUpdates: [RawGeometrySnapshot] = []
     private var rawShortcutEvents: [RawShortcutEvent] = []
+    /// #130: video-pixel frames keyed by host time (element under a click, caret while typing).
+    private var rawElementFrames: [(hostTime: Double, frame: RecordingEventLog.EventRect, role: RecordingEventLog.ElementRole)] = []
+    private var rawCaretBounds: [(hostTime: Double, frame: RecordingEventLog.EventRect)] = []
+    var accessibilityTiming: RecordingEventLog.AccessibilityTiming?
     /// Host-time spans where writing was paused. Fallback mapping for sessions that can't report segments:
     /// samples inside are dropped and everything after is shifted back by the paused time.
     private(set) var pauses: [ClosedRange<Double>] = []
@@ -198,6 +202,25 @@ nonisolated final class RecordingEventLogWriter {
         rawShortcutEvents.append(RawShortcutEvent(hostTime: hostTime, display: display))
     }
 
+    /// #130: frame (video pixels) and role of the element under the `mouseDown` at the same `hostTime`.
+    func appendElementFrame(hostTime: Double, frame: CGRect, role: RecordingEventLog.ElementRole) {
+        guard let rect = Self.validRect(frame) else { return }
+        rawElementFrames.append((hostTime, rect, role))
+    }
+
+    /// #130: caret/selection bounds (video pixels) of the focused text element.
+    func appendCaretBounds(hostTime: Double, frame: CGRect) {
+        guard let rect = Self.validRect(frame) else { return }
+        rawCaretBounds.append((hostTime, rect))
+    }
+
+    private static func validRect(_ rect: CGRect) -> RecordingEventLog.EventRect? {
+        let r = rect.standardized
+        guard r.origin.x.isFinite, r.origin.y.isFinite, r.width.isFinite, r.height.isFinite,
+              r.width >= 0, r.height > 0 else { return nil }
+        return RecordingEventLog.EventRect(r)
+    }
+
     func appendGeometryUpdate(
         hostTime: Double,
         sourceRectCG: CGRect,
@@ -300,6 +323,16 @@ nonisolated final class RecordingEventLogWriter {
             return RecordingEventLog.ShortcutEvent(t: t, display: shortcut.display)
         }
         let shortcutEvents: [RecordingEventLog.ShortcutEvent]? = mappedShortcuts.isEmpty ? nil : mappedShortcuts
+        let elementFrames: [RecordingEventLog.ElementFrame] = rawElementFrames.compactMap { raw in
+            alignedTimestamp(for: raw.hostTime, anchor: anchor, maxDuration: duration)
+                .map { RecordingEventLog.ElementFrame(t: $0, frame: raw.frame, role: raw.role) }
+        }
+        let caretBounds: [RecordingEventLog.CaretBounds] = rawCaretBounds
+            .sorted { $0.hostTime < $1.hostTime }
+            .compactMap { raw in
+                alignedTimestamp(for: raw.hostTime, anchor: anchor, maxDuration: duration)
+                    .map { RecordingEventLog.CaretBounds(t: $0, frame: raw.frame) }
+            }
 
         return RecordingEventLog(
             schemaVersion: RecordingEventLog.currentSchemaVersion,
@@ -319,7 +352,10 @@ nonisolated final class RecordingEventLogWriter {
             cursorSamples: cursorSamples,
             events: events,
             geometryUpdates: geometryUpdates,
-            shortcutEvents: shortcutEvents
+            shortcutEvents: shortcutEvents,
+            elementFrames: elementFrames.isEmpty ? nil : elementFrames,
+            caretBounds: caretBounds.isEmpty ? nil : caretBounds,
+            accessibilityTiming: accessibilityTiming
         )
     }
 

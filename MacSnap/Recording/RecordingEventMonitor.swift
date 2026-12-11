@@ -11,6 +11,10 @@ import Foundation
 /// is `true`, only `⌘`/`⌃` combos, navigation/F-keys, and modified Delete keys are stored as display
 /// glyphs (never plain typing, `⌥`-only character keys, or bare Delete), and nothing is recorded while
 /// Secure Event Input is active.
+///
+/// Element-aware framing (#130): when Accessibility was already granted at recording start
+/// (`accessibilityQueries` non-nil), each mouse-down also logs the frame and role of the element under the
+/// pointer, and key-downs log the focused caret bounds at most every 0.5 s. The reads run off the main thread.
 final class RecordingEventMonitor {
     private static let cursorSampleInterval: Duration = .microseconds(16_667)
     private static let windowGeometryPollStride = 6
@@ -23,6 +27,7 @@ final class RecordingEventMonitor {
     private nonisolated let recordShortcuts: Bool
     private let isSecureInputEnabled: () -> Bool
     private let keyCapResolver: (UInt16) -> String?
+    private let accessibilitySampler: RecordingAccessibilitySampler?
 
     private(set) var keyTimingEnabled = false
 
@@ -41,7 +46,8 @@ final class RecordingEventMonitor {
         scaleFactor: Double,
         recordShortcuts: Bool = false,
         isSecureInputEnabled: @escaping () -> Bool = { RecordingShortcutFormatter.isSecureInputEnabled },
-        keyCapResolver: @escaping (UInt16) -> String? = { RecordingShortcutFormatter.currentLayoutKeyCap(for: $0) }
+        keyCapResolver: @escaping (UInt16) -> String? = { RecordingShortcutFormatter.currentLayoutKeyCap(for: $0) },
+        accessibilityQueries: RecordingAccessibilitySampler.Queries? = nil
     ) {
         self.mapper = mapper
         self.writer = writer
@@ -51,6 +57,7 @@ final class RecordingEventMonitor {
         self.recordShortcuts = recordShortcuts
         self.isSecureInputEnabled = isSecureInputEnabled
         self.keyCapResolver = keyCapResolver
+        self.accessibilitySampler = accessibilityQueries.map(RecordingAccessibilitySampler.init)
     }
 
     func start() {
@@ -90,6 +97,9 @@ final class RecordingEventMonitor {
     }
 
     func stop() {
+        if let accessibilitySampler {
+            writer.accessibilityTiming = accessibilitySampler.timing
+        }
         guard isRunning else { return }
         isRunning = false
 
@@ -223,6 +233,7 @@ final class RecordingEventMonitor {
             guard isRunning else { return }
             let hostTime = RecordingTimelineClock.currentHostTimeSeconds()
             writer.appendKeyDownTiming(hostTime: hostTime)
+            requestCaretBounds(hostTime: hostTime)
             guard recordShortcuts, !isSecureInputEnabled(), let keyCode else { return }
             recordShortcutIfEligible(
                 keyCode: keyCode,
@@ -243,6 +254,7 @@ final class RecordingEventMonitor {
         hostTime: Double
     ) {
         writer.appendKeyDownTiming(hostTime: hostTime)
+        requestCaretBounds(hostTime: hostTime)
         guard recordShortcuts, !isSecureInputEnabled() else { return }
         recordShortcutIfEligible(
             keyCode: keyCode,
@@ -250,6 +262,27 @@ final class RecordingEventMonitor {
             isAutoRepeat: isAutoRepeat,
             hostTime: hostTime
         )
+    }
+
+    /// Processes a synthetic mouse-down (CG global point) through the same path as the live monitor.
+    func handleMouseDownForTesting(atCG point: CGPoint, hostTime: Double) {
+        writer.appendMouseDown(hostTime: hostTime, mappedPoint: mapper.mapCGPoint(point), button: .left, clickCount: 1)
+        requestElementFrame(atCG: point, hostTime: hostTime)
+    }
+
+    /// #130: element under the click, logged with the click's own `hostTime` so the planner can match them.
+    private func requestElementFrame(atCG point: CGPoint, hostTime: Double) {
+        accessibilitySampler?.requestElement(atCG: point) { [weak self] frame, role in
+            guard let self else { return }
+            self.writer.appendElementFrame(hostTime: hostTime, frame: self.mapper.mapCGRect(frame), role: role)
+        }
+    }
+
+    private func requestCaretBounds(hostTime: Double) {
+        accessibilitySampler?.requestCaret(hostTime: hostTime) { [weak self] frame in
+            guard let self else { return }
+            self.writer.appendCaretBounds(hostTime: hostTime, frame: self.mapper.mapCGRect(frame))
+        }
     }
 
     private func recordShortcutIfEligible(
@@ -272,7 +305,12 @@ final class RecordingEventMonitor {
     private func handleMouseEvent(_ event: NSEvent) {
         guard isRunning else { return }
         let hostTime = Self.hostTime(for: event)
-        let mapped = mapper.mapAppKitPoint(NSEvent.mouseLocation)
+        let mouseLocation = NSEvent.mouseLocation
+        let mapped = mapper.mapAppKitPoint(mouseLocation)
+        if accessibilitySampler != nil, [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
+            let point = RecordingCoordinateMapper.cgPoint(fromAppKitPoint: mouseLocation, primaryDisplayHeight: mapper.primaryDisplayHeight)
+            requestElementFrame(atCG: point, hostTime: hostTime)
+        }
 
         switch event.type {
         case .leftMouseDown:

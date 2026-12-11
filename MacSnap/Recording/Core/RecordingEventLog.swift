@@ -32,6 +32,10 @@ nonisolated enum RecordingEventLogError: LocalizedError, Equatable, Sendable {
 ///   recordings", `shortcutEvents` stores display-only glyphs for `⌘`/`⌃` combos, navigation/F-keys,
 ///   and modified Delete keys; plain typing, `⌥`-only character keys, bare Delete, raw key codes,
 ///   and Secure Event Input are never captured or persisted.
+/// - **Element-aware framing (#130)**: when Accessibility is already granted, `elementFrames` holds the
+///   frame and role of the element under each `mouseDown` and `caretBounds` the focused text caret while
+///   typing, both in video pixels. Only frames, a fixed role vocabulary and timestamps are stored: never
+///   titles, values, labels or text. Both are optional and omitted when empty; older readers ignore them.
 nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
     static let currentSchemaVersion = 1
 
@@ -47,6 +51,12 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
     let geometryUpdates: [SourceGeometrySnapshot]
     /// Optional display-only keyboard shortcuts (`nil` and omitted from JSON when the setting is off).
     let shortcutEvents: [ShortcutEvent]?
+    /// Optional (#130): element under each `mouseDown`, matched to it by `t`.
+    let elementFrames: [ElementFrame]?
+    /// Optional (#130): caret/selection bounds of the focused text element while typing.
+    let caretBounds: [CaretBounds]?
+    /// Optional (#130): cost of the Accessibility queries behind `elementFrames` / `caretBounds`.
+    let accessibilityTiming: AccessibilityTiming?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
@@ -60,6 +70,9 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         case events
         case geometryUpdates
         case shortcutEvents
+        case elementFrames
+        case caretBounds
+        case accessibilityTiming
     }
 
     init(
@@ -73,7 +86,10 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         cursorSamples: [CursorSample],
         events: [InputEvent],
         geometryUpdates: [SourceGeometrySnapshot],
-        shortcutEvents: [ShortcutEvent]? = nil
+        shortcutEvents: [ShortcutEvent]? = nil,
+        elementFrames: [ElementFrame]? = nil,
+        caretBounds: [CaretBounds]? = nil,
+        accessibilityTiming: AccessibilityTiming? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.createdAt = createdAt
@@ -86,6 +102,9 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         self.events = events
         self.geometryUpdates = geometryUpdates
         self.shortcutEvents = shortcutEvents
+        self.elementFrames = elementFrames
+        self.caretBounds = caretBounds
+        self.accessibilityTiming = accessibilityTiming
     }
 
     init(from decoder: Decoder) throws {
@@ -108,6 +127,9 @@ nonisolated struct RecordingEventLog: Codable, Equatable, Sendable {
         self.events = try container.decode([InputEvent].self, forKey: .events)
         self.geometryUpdates = try container.decode([SourceGeometrySnapshot].self, forKey: .geometryUpdates)
         self.shortcutEvents = try container.decodeIfPresent([ShortcutEvent].self, forKey: .shortcutEvents)
+        self.elementFrames = try container.decodeIfPresent([ElementFrame].self, forKey: .elementFrames)
+        self.caretBounds = try container.decodeIfPresent([CaretBounds].self, forKey: .caretBounds)
+        self.accessibilityTiming = try container.decodeIfPresent(AccessibilityTiming.self, forKey: .accessibilityTiming)
     }
 
     static func makeEncoder() -> JSONEncoder {
@@ -204,6 +226,79 @@ extension RecordingEventLog {
     nonisolated struct ShortcutEvent: Codable, Equatable, Sendable {
         let t: Double
         let display: String
+    }
+
+    /// Fixed role vocabulary for `ElementFrame` (#130). The app's own role string never reaches the log;
+    /// unknown roles are stored as `other`.
+    nonisolated enum ElementRole: String, Codable, CaseIterable, Sendable {
+        case button
+        case checkBox
+        case radioButton
+        case popUpButton
+        case menuItem
+        case link
+        case textField
+        case textArea
+        case slider
+        case tab
+        case cell
+        case image
+        case staticText
+        case other
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = ElementRole(rawValue: raw) ?? .other
+        }
+
+        /// Maps an Accessibility role (`kAXRoleAttribute`, e.g. `"AXButton"`) onto the fixed vocabulary.
+        init(axRole: String?) {
+            self = switch axRole {
+            case "AXButton": .button
+            case "AXCheckBox": .checkBox
+            case "AXRadioButton": .radioButton
+            case "AXPopUpButton", "AXMenuButton", "AXComboBox": .popUpButton
+            case "AXMenuItem", "AXMenuBarItem": .menuItem
+            case "AXLink": .link
+            case "AXTextField", "AXSearchField": .textField
+            case "AXTextArea": .textArea
+            case "AXSlider", "AXIncrementor": .slider
+            case "AXTab", "AXTabButton": .tab
+            case "AXCell", "AXRow": .cell
+            case "AXImage": .image
+            case "AXStaticText": .staticText
+            default: .other
+            }
+        }
+    }
+
+    /// Frame (video pixels) and role of the element under a `mouseDown` at the same `t` (#130).
+    nonisolated struct ElementFrame: Codable, Equatable, Sendable {
+        let t: Double
+        let frame: EventRect
+        let role: ElementRole
+    }
+
+    /// Caret or selection bounds (video pixels) of the focused text element while typing (#130).
+    nonisolated struct CaretBounds: Codable, Equatable, Sendable {
+        let t: Double
+        let frame: EventRect
+    }
+
+    /// Accessibility query cost for one recording (#130). Queries run off the main thread; `mainThreadSeconds`
+    /// is what the event monitor spent on the main thread handing them off.
+    nonisolated struct AccessibilityTiming: Codable, Equatable, Sendable {
+        var queryCount: Int
+        var failedCount: Int
+        var skippedCount: Int
+        var totalQuerySeconds: Double
+        var maxQuerySeconds: Double
+        var mainThreadSeconds: Double
+
+        static let zero = AccessibilityTiming(
+            queryCount: 0, failedCount: 0, skippedCount: 0,
+            totalQuerySeconds: 0, maxQuerySeconds: 0, mainThreadSeconds: 0
+        )
     }
 
     nonisolated enum MouseButton: String, Codable, Equatable, Sendable {

@@ -98,7 +98,9 @@ final class RecordingCoordinator {
                         trackedWindowID: target.trackedWindowID,
                         displayBoundsCG: target.displayBoundsCG,
                         scaleFactor: target.scaleFactor,
-                        recordShortcuts: AppPreferences.recordingShowKeyboardShortcuts
+                        recordShortcuts: AppPreferences.recordingShowKeyboardShortcuts,
+                        // Re-checked per recording, never prompts (#130).
+                        accessibilityQueries: AccessibilityPermission.isGranted ? RecordingAccessibilityQuery.live : nil
                     )
                     monitor.start()
                     return EventMonitorHandle(

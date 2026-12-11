@@ -111,6 +111,14 @@ nonisolated struct RecordingCoordinateMapper: Equatable, Sendable {
         return mapCGPoint(cg)
     }
 
+    /// Maps a CG global rectangle into encoded video pixel coordinates (same scaling as `mapCGPoint`).
+    func mapCGRect(_ rect: CGRect) -> CGRect {
+        let r = rect.standardized
+        let a = mapCGPoint(CGPoint(x: r.minX, y: r.minY))
+        let b = mapCGPoint(CGPoint(x: r.maxX, y: r.maxY))
+        return CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)
+    }
+
     /// Maps a CG global point directly into encoded video pixel coordinates using centered aspect-fit scaling.
     func mapCGPoint(_ cgPoint: CGPoint) -> MappedPoint {
         let sourceWidth = Double(sourceFrameCG.width)
