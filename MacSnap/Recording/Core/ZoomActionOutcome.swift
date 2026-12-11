@@ -22,8 +22,11 @@ nonisolated struct ZoomActionOutcome: Equatable, Sendable {
     let kind: Kind
     /// Bounding box of the changed cells (normalized, top-left origin); `nil` for `.noChange`.
     let changedRect: CameraRect?
-    /// When the screen stopped changing after the action.
+    /// When the screen stopped changing after the action; the release when it changed at once or never
+    /// settled within the sampled frames (continuous motion such as a video or spinner).
     let settleTime: Double
+    /// Cells over `cellChangeThreshold` anywhere in the frame; the planner only drops a click when this is 0.
+    let changedCells: Int
 
     static let gridWidth = 64
     static let gridHeight = 36
@@ -34,6 +37,12 @@ nonisolated struct ZoomActionOutcome: Equatable, Sendable {
     static let fullScreenMinFraction = 0.5
     /// A changed box this close to the click (normalized) is a local change.
     static let localMaxDistance = 0.12
+    /// Cells around the click checked with the finer threshold: a toggle or a small button fills only
+    /// part of one cell, so its change is diluted below `cellChangeThreshold` and the noise floor.
+    static let nearClickRadiusCells = 2
+    static let nearClickChangeThreshold: Float = 0.025
+    /// "No change" is only trusted when the frames reach this long after release (popovers take a moment).
+    static let noChangeMinObservedSeconds = 0.4
     /// Frame offsets after `mouseUp`; the "before" frame is taken just before `mouseDown`.
     static let afterOffsets: [Double] = [0.15, 0.4, 0.8, 1.4]
     static let beforeOffset = 0.05
@@ -51,48 +60,73 @@ nonisolated struct ZoomActionOutcome: Equatable, Sendable {
 
     /// Classifies one action from luminance grids (`gridWidth × gridHeight`, row-major, 0...1).
     /// `after` must be in time order; the last frame is the outcome, the first one matching it the settle.
+    /// `nil` when nothing changed but the frames stop too soon after release to call it "no change".
     static func classify(
         action: Action,
         before: [Float],
         after: [(t: Double, grid: [Float])],
         gridWidth: Int = gridWidth,
         gridHeight: Int = gridHeight
-    ) -> ZoomActionOutcome {
-        guard let final = after.last?.grid else {
-            return ZoomActionOutcome(time: action.down, kind: .noChange, changedRect: nil, settleTime: action.up)
-        }
+    ) -> ZoomActionOutcome? {
+        guard let final = after.last?.grid else { return nil }
         let total = gridWidth * gridHeight
         let noiseCells = Int(Double(total) * noChangeMaxFraction)
+        var box = CellBox()
         var count = 0
-        var minX = gridWidth, minY = gridHeight, maxX = -1, maxY = -1
         for row in 0..<gridHeight {
             for col in 0..<gridWidth where abs(final[row * gridWidth + col] - before[row * gridWidth + col]) > cellChangeThreshold {
                 count += 1
-                minX = min(minX, col); maxX = max(maxX, col)
-                minY = min(minY, row); maxY = max(maxY, row)
+                box.add(col, row)
             }
         }
-        // Settled at the first frame that already looks like the final one; the first frame means "at release".
-        let settleIndex = after.firstIndex { changedCells($0.grid, final) <= noiseCells } ?? after.count - 1
-        let settleTime = settleIndex == 0 ? action.up : after[settleIndex].t
-        guard count > noiseCells else {
-            return ZoomActionOutcome(time: action.down, kind: .noChange, changedRect: nil, settleTime: settleTime)
+        var nearBox = CellBox()
+        let clickCol = min(gridWidth - 1, Int(action.focus.x * Double(gridWidth)))
+        let clickRow = min(gridHeight - 1, Int(action.focus.y * Double(gridHeight)))
+        for row in max(0, clickRow - nearClickRadiusCells)...min(gridHeight - 1, clickRow + nearClickRadiusCells) {
+            for col in max(0, clickCol - nearClickRadiusCells)...min(gridWidth - 1, clickCol + nearClickRadiusCells)
+            where abs(final[row * gridWidth + col] - before[row * gridWidth + col]) > nearClickChangeThreshold {
+                nearBox.add(col, row)
+            }
         }
-        let rect = CameraRect(
-            x: Double(minX) / Double(gridWidth),
-            y: Double(minY) / Double(gridHeight),
-            width: Double(maxX - minX + 1) / Double(gridWidth),
-            height: Double(maxY - minY + 1) / Double(gridHeight)
-        )
+        // Settled at the first frame that already looks like the final one (the first frame means "at
+        // release"); a change only the last frame matches never settled, so it earns no extra hold.
+        let settleIndex = after.firstIndex { changedCells($0.grid, final) <= noiseCells } ?? after.count - 1
+        let settleTime = settleIndex == 0 || settleIndex == after.count - 1 ? action.up : after[settleIndex].t
+
+        func rect(_ b: CellBox) -> CameraRect {
+            CameraRect(
+                x: Double(b.minX) / Double(gridWidth),
+                y: Double(b.minY) / Double(gridHeight),
+                width: Double(b.maxX - b.minX + 1) / Double(gridWidth),
+                height: Double(b.maxY - b.minY + 1) / Double(gridHeight)
+            )
+        }
+        guard count > noiseCells else {
+            if !nearBox.isEmpty {
+                return ZoomActionOutcome(time: action.down, kind: .local, changedRect: rect(nearBox), settleTime: settleTime, changedCells: count)
+            }
+            guard after[after.count - 1].t >= action.up + noChangeMinObservedSeconds - 1e-6 else { return nil }
+            return ZoomActionOutcome(time: action.down, kind: .noChange, changedRect: nil, settleTime: settleTime, changedCells: count)
+        }
+        let changed = rect(box)
         let kind: Kind
         if Double(count) >= Double(total) * fullScreenMinFraction {
             kind = .fullScreen
         } else {
-            let dx = max(rect.x - action.focus.x, 0, action.focus.x - (rect.x + rect.width))
-            let dy = max(rect.y - action.focus.y, 0, action.focus.y - (rect.y + rect.height))
+            let dx = max(changed.x - action.focus.x, 0, action.focus.x - (changed.x + changed.width))
+            let dy = max(changed.y - action.focus.y, 0, action.focus.y - (changed.y + changed.height))
             kind = hypot(dx, dy) <= localMaxDistance ? .local : .remote
         }
-        return ZoomActionOutcome(time: action.down, kind: kind, changedRect: rect, settleTime: settleTime)
+        return ZoomActionOutcome(time: action.down, kind: kind, changedRect: changed, settleTime: settleTime, changedCells: count)
+    }
+
+    private struct CellBox {
+        var minX = Int.max, minY = Int.max, maxX = -1, maxY = -1
+        var isEmpty: Bool { maxX < 0 }
+        mutating func add(_ col: Int, _ row: Int) {
+            minX = min(minX, col); maxX = max(maxX, col)
+            minY = min(minY, row); maxY = max(maxY, row)
+        }
     }
 
     private static func changedCells(_ a: [Float], _ b: [Float]) -> Int {

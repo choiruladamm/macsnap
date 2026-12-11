@@ -377,12 +377,6 @@ final class RecordingEditorModel {
             self.videoTrackID = loaded.videoTrackID
             self.hasAudioTrack = loaded.hasAudioTrack
 
-            var outcomes: [ZoomActionOutcome] = []
-            if case .loaded = loaded.savedProjectResult {} else {
-                outcomes = await zoomOutcomesForPlanning()
-                guard !Task.isCancelled, !isTornDown else { return }
-            }
-
             switch loaded.savedProjectResult {
             case let .loaded(restored):
                 self.project = restored.clamped(to: loaded.duration.seconds)
@@ -392,8 +386,7 @@ final class RecordingEditorModel {
                 self.project = RecordingEditProject.initial(
                     duration: loaded.duration.seconds,
                     eventLog: self.eventLog,
-                    defaultConfig: fallbackConfig,
-                    outcomes: outcomes
+                    defaultConfig: fallbackConfig
                 )
                 self.projectFileErrorMessage = nil
                 self.isSavingDisabled = false
@@ -401,8 +394,7 @@ final class RecordingEditorModel {
                 self.project = RecordingEditProject.initial(
                     duration: loaded.duration.seconds,
                     eventLog: self.eventLog,
-                    defaultConfig: fallbackConfig,
-                    outcomes: outcomes
+                    defaultConfig: fallbackConfig
                 )
                 self.projectFileErrorMessage = message
                 self.isSavingDisabled = true
@@ -432,6 +424,11 @@ final class RecordingEditorModel {
             installPlayerObservers(for: playerItem)
             self.isLoaded = true
             startMediaGeneration()
+            if case .loaded = loaded.savedProjectResult {
+                startZoomOutcomeAnalysis(replanning: nil)
+            } else {
+                startZoomOutcomeAnalysis(replanning: self.project)
+            }
         } catch {
             if !Task.isCancelled, !isTornDown {
                 loadErrorMessage = error.localizedDescription
@@ -452,7 +449,6 @@ final class RecordingEditorModel {
     ) {
         cancelCoalescedLiveCompositionUpdate()
         self.eventLog = eventLog
-        self.zoomOutcomes = []
         self.totalDuration = max(0.0, duration)
         self.assetDuration = CMTime(seconds: max(0.0, duration), preferredTimescale: 600)
         self.sourceSize = sourceSize
@@ -799,17 +795,13 @@ final class RecordingEditorModel {
 
     /// Auto-detects zoom segments from recorded activity while keeping manual and user-edited segments.
     func autoDetectSegments(undoManager: UndoManager?) {
-        withZoomOutcomes { $0.autoDetectSegments(undoManager: undoManager, outcomes: $1) }
-    }
-
-    private func autoDetectSegments(undoManager: UndoManager?, outcomes: [ZoomActionOutcome]) {
         applyDiscreteEdit(actionName: Self.autoDetectUndoActionName, undoManager: undoManager) { current in
             RecordingTimelineEditor.replanAutoSegments(
                 eventLog: eventLog,
                 plannerConfig: effectivePlannerConfig,
                 in: current,
                 totalDuration: totalDuration,
-                outcomes: outcomes
+                outcomes: zoomOutcomes ?? []
             )
         }
         if let selectedSegmentID, !project.segments.contains(where: { $0.id == selectedSegmentID }) {
@@ -878,15 +870,6 @@ final class RecordingEditorModel {
     private func applyZoomPlanning(
         actionName: String,
         undoManager: UndoManager?,
-        change: @escaping (inout RecordingEditProject) -> Void
-    ) {
-        withZoomOutcomes { $0.applyZoomPlanning(actionName: actionName, undoManager: undoManager, outcomes: $1, change: change) }
-    }
-
-    private func applyZoomPlanning(
-        actionName: String,
-        undoManager: UndoManager?,
-        outcomes: [ZoomActionOutcome],
         change: (inout RecordingEditProject) -> Void
     ) {
         let base = defaultConfig.plannerConfig
@@ -898,7 +881,7 @@ final class RecordingEditorModel {
                 plannerConfig: next.plannerConfig(base: base),
                 in: next,
                 totalDuration: totalDuration,
-                outcomes: outcomes
+                outcomes: zoomOutcomes ?? []
             )
         }
         if let selectedSegmentID, !project.segments.contains(where: { $0.id == selectedSegmentID }) {
@@ -1290,34 +1273,37 @@ final class RecordingEditorModel {
 
     // MARK: - Private Helpers
 
-    /// Runs `apply` with this recording's click outcomes (#129), analyzing the master first when not cached yet.
-    private func withZoomOutcomes(_ apply: @escaping (RecordingEditorModel, [ZoomActionOutcome]) -> Void) {
-        if let zoomOutcomes {
-            apply(self, zoomOutcomes)
-            return
+    /// #129: reads what each click did on screen once per recording, in the background and memory only.
+    /// Re-plans use whatever is cached by then; an untouched first plan is re-planned with the outcomes
+    /// and saved, so a later export without the editor shows the same zoom.
+    private func startZoomOutcomeAnalysis(replanning plannedProject: RecordingEditProject?) {
+        guard let eventLog, zoomOutcomeTask == nil else { return }
+        let url = masterVideoURL
+        let analysis = Task.detached(priority: .utility) {
+            await ZoomActionOutcome.analyze(videoURL: url, log: eventLog)
         }
+        zoomOutcomeTask = analysis
         Task { [weak self] in
-            guard let outcomes = await self?.zoomOutcomesForPlanning(), let self, !self.isTornDown else { return }
-            apply(self, outcomes)
+            let outcomes = await analysis.value
+            guard let self, !analysis.isCancelled, self.zoomOutcomeTask == analysis, !self.isTornDown else { return }
+            self.zoomOutcomes = outcomes
+            guard let plannedProject, self.project == plannedProject, !outcomes.isEmpty else { return }
+            let next = RecordingTimelineEditor.replanAutoSegments(
+                eventLog: self.eventLog,
+                plannerConfig: self.effectivePlannerConfig,
+                in: self.project,
+                totalDuration: self.totalDuration,
+                outcomes: outcomes
+            )
+            guard next != self.project else { return }
+            self.project = next
+            if let selected = self.selectedSegmentID, !next.segments.contains(where: { $0.id == selected }) {
+                self.selectedSegmentID = nil
+            }
+            self.applyLiveCompositionUpdate(fullRebuild: true)
+            self.hasUnsavedChanges = true
+            self.scheduleAutoSave()
         }
-    }
-
-    /// Analyzes the master off the main actor once; callers share the running task. `[]` without an event log.
-    private func zoomOutcomesForPlanning() async -> [ZoomActionOutcome] {
-        if let zoomOutcomes { return zoomOutcomes }
-        guard let eventLog else {
-            zoomOutcomes = []
-            return []
-        }
-        let task = zoomOutcomeTask ?? Task.detached(priority: .userInitiated) { [masterVideoURL] in
-            await ZoomActionOutcome.analyze(videoURL: masterVideoURL, log: eventLog)
-        }
-        zoomOutcomeTask = task
-        let outcomes = await task.value
-        if !task.isCancelled, zoomOutcomeTask == task {
-            zoomOutcomes = outcomes
-        }
-        return outcomes
     }
 
     private func applyDiscreteEdit(

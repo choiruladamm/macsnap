@@ -18603,22 +18603,38 @@ private func testOutcomeAwareZoomIssue129() async throws {
 
     // 1. Synthetic grids, one per classification.
     let none = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, base), (2.48, painted(base, cols: 60..<62, rows: 0..<2))])
-    check(none.kind == .noChange && none.changedRect == nil, "#129 grid: a caret-sized blip is no change (got \(none.kind))")
+    check(none?.kind == .noChange && none?.changedRect == nil && none?.changedCells == 4,
+          "#129 grid: a caret-sized blip far away is no change, with its cells counted (got \(String(describing: none)))")
     let popover = painted(base, cols: 19..<30, rows: 14..<24)
     let local = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, popover), (2.48, popover)])
-    check(local.kind == .local, "#129 grid: popover next to the click is local (got \(local.kind))")
-    if let r = local.changedRect {
+    check(local?.kind == .local, "#129 grid: popover next to the click is local (got \(String(describing: local?.kind)))")
+    if let r = local?.changedRect {
         check(abs(r.x - 19.0 / 64) < 1e-9 && abs(r.y - 14.0 / 36) < 1e-9 && abs(r.width - 11.0 / 64) < 1e-9 && abs(r.height - 10.0 / 36) < 1e-9,
               "#129 grid: local changed rect is the painted box (got \(r))")
     }
-    check(local.settleTime == action.up, "#129 grid: a change already final at the first frame settles at release (got \(local.settleTime))")
+    check(local?.settleTime == action.up, "#129 grid: a change already final at the first frame settles at release")
     let remote = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, painted(base, cols: 50..<62, rows: 28..<34))])
-    check(remote.kind == .remote, "#129 grid: change far from the click is remote (got \(remote.kind))")
+    check(remote?.kind == .remote, "#129 grid: change far from the click is remote (got \(String(describing: remote?.kind)))")
     let full = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, painted(base, cols: 0..<64, rows: 0..<36, value: 0.05))])
-    check(full.kind == .fullScreen, "#129 grid: whole-frame change is full screen (got \(full.kind))")
+    check(full?.kind == .fullScreen, "#129 grid: whole-frame change is full screen (got \(String(describing: full?.kind)))")
     let half = painted(base, cols: 19..<25, rows: 14..<24)
     let animated = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, half), (2.48, popover), (2.88, popover), (3.48, popover)])
-    check(animated.kind == .local && abs(animated.settleTime - 2.48) < 1e-9, "#129 grid: settle is the first frame matching the final one (got \(animated.settleTime))")
+    check(animated?.kind == .local && abs((animated?.settleTime ?? 0) - 2.48) < 1e-9, "#129 grid: settle is the first frame matching the final one")
+    // Review M1: a switch or small button changes part of one cell below the coarse threshold: local, not "no change".
+    let toggleCell = 14 * gw + 19
+    var toggled = base
+    toggled[toggleCell] += 0.04
+    let toggle = ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, toggled), (2.48, toggled)])
+    check(toggle?.kind == .local && toggle?.changedCells == 0, "#129 M1: a faint change under the click is local (got \(String(describing: toggle)))")
+    // Review M1: frames cut short by the next press (only +0.15 s) cannot prove "no change".
+    check(ZoomActionOutcome.classify(action: action, before: base, after: [(2.23, base)]) == nil,
+          "#129 M1: no change seen only 0.15 s after release is unknown, not no change")
+    // Nice-to-have: continuous motion (still changing at the last frame) earns no extra hold.
+    let moving = ZoomActionOutcome.classify(action: action, before: base, after: [
+        (2.23, painted(base, cols: 50..<52, rows: 28..<34)), (2.48, painted(base, cols: 52..<54, rows: 28..<34)),
+        (2.88, painted(base, cols: 54..<56, rows: 28..<34)), (3.48, painted(base, cols: 56..<58, rows: 28..<34)),
+    ])
+    check(moving?.settleTime == action.up, "#129 grid: a change that never settles adds no hold (got \(String(describing: moving?.settleTime)))")
 
     // 2. Sampling stays inside the frame budget and never looks past the next press.
     var manyEvents: [RecordingEventLog.InputEvent] = []
@@ -18655,11 +18671,70 @@ private func testOutcomeAwareZoomIssue129() async throws {
         events: click(2.0, 600, 400)
     )
     let parked = makeTestLog(duration: 8.0, cursorSamples: parkedCursorSamples([(0.0, 600, 400)], duration: 8.0), events: click(2.0, 600, 400))
-    let noChange = [ZoomActionOutcome(time: 2.0, kind: .noChange, changedRect: nil, settleTime: 2.08)]
+    let noChange = [ZoomActionOutcome(time: 2.0, kind: .noChange, changedRect: nil, settleTime: 2.08, changedCells: 0)]
     for (name, cfg) in styles {
         check(!ZoomPlanner.plan(log: departing, config: cfg).isEmpty, "#129 \(name): without outcomes the departing click still zooms")
         check(ZoomPlanner.plan(log: departing, config: cfg, outcomes: noChange).isEmpty, "#129 \(name): no-change click left at once opens no zoom")
         check(!ZoomPlanner.plan(log: parked, config: cfg, outcomes: noChange).isEmpty, "#129 \(name): no-change click the cursor stays on still zooms")
+        // Review M1: only a click with no changed cell at all is dropped, and departure is measured in points.
+        let faint = [ZoomActionOutcome(time: 2.0, kind: .noChange, changedRect: nil, settleTime: 2.08, changedCells: 3)]
+        check(!ZoomPlanner.plan(log: departing, config: cfg, outcomes: faint).isEmpty, "#129 M1 \(name): a click with a few changed cells still zooms")
+        let nudged = makeTestLog(
+            duration: 8.0,
+            cursorSamples: parkedCursorSamples([(0.0, 600, 400), (2.3, 700, 400)], duration: 8.0),
+            events: click(2.0, 600, 400)
+        )
+        check(!ZoomPlanner.plan(log: nudged, config: cfg, outcomes: noChange).isEmpty, "#129 M1 \(name): a 50 pt nudge is not a departure")
+    }
+    // Review M1: a no-change click still keeps an open session going exactly like on main (gap rule, not overlap).
+    for (name, cfg, gap) in [("follow", follow, 1.9), ("clicks", clicks, clicks.sessionGapSeconds - 0.05)] {
+        let laterTime = 1.08 + gap
+        let keepAlive = makeTestLog(
+            duration: 12.0,
+            cursorSamples: parkedCursorSamples([(0.0, 600, 400), (laterTime + 0.2, 1500, 900)], duration: 12.0),
+            events: click(1.0, 600, 400) + click(laterTime, 620, 410)
+        )
+        let plain = ZoomPlanner.plan(log: keepAlive, config: cfg)
+        let withOutcome = ZoomPlanner.plan(
+            log: keepAlive,
+            config: cfg,
+            outcomes: [ZoomActionOutcome(time: laterTime, kind: .noChange, changedRect: nil, settleTime: laterTime + 0.08, changedCells: 0)]
+        )
+        check(plain == withOutcome, "#129 M1 \(name): a no-change click within the session gap extends it as on main")
+    }
+
+    // Review M2: a local change on a double-click inside a busy session keeps the session as on main.
+    let busy = makeTestLog(
+        duration: 14.0,
+        cursorSamples: parkedCursorSamples([(0.0, 700, 400), (2.9, 760, 430), (4.9, 820, 460), (6.9, 900, 480)], duration: 14.0),
+        events: click(1.0, 700, 400) + click(3.0, 760, 430) + [
+            .mouseDown(t: 5.0, x: 820, y: 460, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 5.08, x: 820, y: 460, button: .left, inside: true),
+            .mouseDown(t: 5.18, x: 820, y: 460, button: .left, clickCount: 2, inside: true),
+            .mouseUp(t: 5.26, x: 820, y: 460, button: .left, inside: true),
+        ] + click(7.0, 900, 480)
+    )
+    let renameBox = CameraRect(x: 0.4, y: 0.4, width: 0.12, height: 0.05)
+    let doubleLocal = [ZoomActionOutcome(time: 5.18, kind: .local, changedRect: renameBox, settleTime: 5.26, changedCells: 12)]
+    for (name, cfg) in styles {
+        let plain = ZoomPlanner.plan(log: busy, config: cfg)
+        let framed = ZoomPlanner.plan(log: busy, config: cfg, outcomes: doubleLocal)
+        check(framed.count == plain.count && abs((framed.last?.endTime ?? 0) - (plain.last?.endTime ?? 0)) < 1e-6,
+              "#129 M2 \(name): local change on a double-click keeps the session (\(plain.map { ($0.startTime, $0.endTime) }) -> \(framed.map { ($0.startTime, $0.endTime) }))")
+    }
+
+    // Review M3: a small local change next to a click never lowers the zoom (Follow spread).
+    let nearClick = makeTestLog(
+        duration: 10.0,
+        cursorSamples: parkedCursorSamples([(0.0, 900, 500)], duration: 10.0),
+        events: click(2.0, 900, 500) + click(4.0, 940, 520)
+    )
+    let sideBox = [ZoomActionOutcome(time: 2.0, kind: .local, changedRect: CameraRect(x: 0.47, y: 0.47, width: 0.19, height: 0.06), settleTime: 2.08, changedCells: 40)]
+    for (name, cfg) in styles {
+        let plain = ZoomPlanner.plan(log: nearClick, config: cfg)
+        let framed = ZoomPlanner.plan(log: nearClick, config: cfg, outcomes: sideBox)
+        check(framed.map(\.zoomLevel) == plain.map(\.zoomLevel) && framed.count == plain.count,
+              "#129 M3 \(name): a small local change keeps the zoom level (\(plain.map(\.zoomLevel)) -> \(framed.map(\.zoomLevel)))")
     }
 
     // Full-screen change: zoom out once it settles, well inside the usual hold, also mid-session.
@@ -18668,7 +18743,7 @@ private func testOutcomeAwareZoomIssue129() async throws {
         cursorSamples: parkedCursorSamples([(0.0, 600, 400), (1.9, 650, 420)], duration: 10.0),
         events: click(1.0, 600, 400) + click(2.0, 650, 420)
     )
-    let fullOutcome = [ZoomActionOutcome(time: 2.0, kind: .fullScreen, changedRect: .fullFrame, settleTime: 2.3)]
+    let fullOutcome = [ZoomActionOutcome(time: 2.0, kind: .fullScreen, changedRect: .fullFrame, settleTime: 2.3, changedCells: 2304)]
     for (name, cfg) in styles {
         let before = ZoomPlanner.plan(log: twoClicks, config: cfg)
         let after = ZoomPlanner.plan(log: twoClicks, config: cfg, outcomes: fullOutcome)
@@ -18678,7 +18753,7 @@ private func testOutcomeAwareZoomIssue129() async throws {
     }
 
     // Slow local change: hold until it settles plus the usual beat.
-    let slow = [ZoomActionOutcome(time: 2.0, kind: .local, changedRect: CameraRect(x: 0.3, y: 0.35, width: 0.08, height: 0.1), settleTime: 3.48)]
+    let slow = [ZoomActionOutcome(time: 2.0, kind: .local, changedRect: CameraRect(x: 0.3, y: 0.35, width: 0.08, height: 0.1), settleTime: 3.48, changedCells: 30)]
     for (name, cfg) in styles {
         let end = ZoomPlanner.plan(log: parked, config: cfg, outcomes: slow).last?.endTime ?? 0
         let plainEnd = ZoomPlanner.plan(log: parked, config: cfg).last?.endTime ?? 0

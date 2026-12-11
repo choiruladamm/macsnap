@@ -75,11 +75,10 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         duration: Double,
         eventLog: RecordingEventLog?,
         defaultConfig: RecordingExportConfig = .default,
-        outcomes: [ZoomActionOutcome] = [],
         updatedAt: Date = .now
     ) -> RecordingEditProject {
         let plannedSegments: [ZoomSegment] = if let eventLog {
-            ZoomPlanner.plan(log: eventLog, config: defaultConfig.plannerConfig, outcomes: outcomes)
+            ZoomPlanner.plan(log: eventLog, config: defaultConfig.plannerConfig)
         } else {
             []
         }

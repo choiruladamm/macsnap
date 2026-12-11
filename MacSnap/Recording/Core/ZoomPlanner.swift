@@ -127,6 +127,8 @@ nonisolated enum ZoomPlanner {
         /// Outcome-aware (#129): a full-screen change caps the hold and the next action starts a new session.
         var tailHoldCap: Double? = nil
         var endsSession = false
+        /// #129: a no-change click the cursor left at once may merge into a session but never opens one.
+        var opensSession = true
 
         var focus: ZoomFocusPoint {
             waypoints.first?.focus ?? .center
@@ -175,6 +177,7 @@ nonisolated enum ZoomPlanner {
         let clickTimes: [Double]
         var tailHoldCap: Double? = nil
         var endsSession = false
+        var opensSession = true
     }
 
     private struct FollowSpan {
@@ -226,7 +229,7 @@ nonisolated enum ZoomPlanner {
     private static let cursorLeftMinHoldSeconds = 0.9
     /// #129: a no-change click whose cursor moves this far (normalized) this soon after release opens no zoom.
     private static let noChangeDepartureSeconds = 0.6
-    private static let noChangeDepartureDistance = 0.05
+    private static let noChangeDeparturePoints = 120.0
     /// #129: hold after a full-screen change settles before zooming out to show the new screen.
     private static let fullScreenChangeHoldSeconds = 0.3
 
@@ -344,7 +347,8 @@ nonisolated enum ZoomPlanner {
             duration: duration,
             config: config,
             includeDwells: true,
-            outcomes: outcomes
+            outcomes: outcomes,
+            scaleFactor: log.video.scaleFactor
         )
         guard !triggers.isEmpty else { return [] }
 
@@ -361,7 +365,8 @@ nonisolated enum ZoomPlanner {
                 duration: duration
             ),
             duration: duration,
-            config: config
+            config: config,
+            localChanges: localChanges(outcomes)
         )
     }
 
@@ -410,8 +415,11 @@ nonisolated enum ZoomPlanner {
         duration: Double,
         config: ZoomPlannerConfig,
         includeDwells: Bool,
-        outcomes: [ZoomActionOutcome]
+        outcomes: [ZoomActionOutcome],
+        scaleFactor: Double
     ) -> [AttentionTrigger] {
+        let pointsWide = videoWidth / max(1.0, scaleFactor)
+        let pointsHigh = videoHeight / max(1.0, scaleFactor)
         let outcomeByTime = Dictionary(outcomes.map { ($0.time, $0) }, uniquingKeysWith: { first, _ in first })
         let validEvents = events
             .enumerated()
@@ -519,30 +527,17 @@ nonisolated enum ZoomPlanner {
                 FocusWaypoint(time: downTime, focus: startFocus, source: .click, isDoubleClick: pair.down.clickCount >= 2),
             ]
             let outcome = outcomeByTime[downTime]
-            if outcome?.kind == .local, let rect = outcome?.changedRect,
-               fitPoints(
-                   [startFocus, ZoomFocusPoint(x: rect.x, y: rect.y), ZoomFocusPoint(x: rect.x + rect.width, y: rect.y + rect.height)],
-                   zoom: config.zoomLevel,
-                   margin: shotSafeMargin
-               ).fits {
-                // #129: frame what the click opened (popover, menu) instead of guessing; 2–3 ms later like the
-                // right-click point so Follow's path keeps them as their own points.
-                clickWaypoints.append(FocusWaypoint(time: downTime + 0.002, focus: ZoomFocusPoint(x: rect.x, y: rect.y), source: .click))
-                clickWaypoints.append(FocusWaypoint(
-                    time: downTime + 0.003,
-                    focus: ZoomFocusPoint(x: rect.x + rect.width, y: rect.y + rect.height),
-                    source: .click
-                ))
-            } else if pair.down.button == .right {
+            if pair.down.button == .right {
                 // A context menu opens down-right of the cursor: frame that area too, not just the click.
                 // 2 ms later so Follow's path keeps it as its own point instead of folding it into the click.
                 clickWaypoints.append(FocusWaypoint(time: downTime + 0.002, focus: contextMenuFocus(for: startFocus), source: .click))
             }
             let upTime = pair.upTime ?? downTime
-            // #129: a click that changed nothing and that the cursor left right away does not open a zoom.
-            let departedAtOnce = outcome?.kind == .noChange && normalizedSamples.contains {
+            // #129: a click that changed nothing at all and that the cursor left right away opens no zoom
+            // (it may still keep one going, like any click). Distance in points, so it holds on small recordings.
+            let departedAtOnce = outcome?.kind == .noChange && outcome?.changedCells == 0 && normalizedSamples.contains {
                 $0.inside && $0.t > upTime && $0.t <= upTime + noChangeDepartureSeconds
-                    && $0.focus.distance(to: startFocus) > noChangeDepartureDistance
+                    && hypot(($0.focus.x - startFocus.x) * pointsWide, ($0.focus.y - startFocus.y) * pointsHigh) > noChangeDeparturePoints
             }
             triggers.append(
                 applyOutcome(
@@ -553,7 +548,8 @@ nonisolated enum ZoomPlanner {
                         endTime: max(clickWaypoints.last?.time ?? downTime, upTime),
                         waypoints: clickWaypoints,
                         source: .click,
-                        canStartSession: !departedAtOnce
+                        canStartSession: true,
+                        opensSession: !departedAtOnce
                     )
                 )
             )
@@ -637,7 +633,8 @@ nonisolated enum ZoomPlanner {
                 endTime: max(trigger.endTime, outcome.settleTime),
                 waypoints: trigger.waypoints,
                 source: trigger.source,
-                canStartSession: trigger.canStartSession
+                canStartSession: trigger.canStartSession,
+                opensSession: trigger.opensSession
             )
         case .fullScreen:
             var capped = trigger
@@ -645,6 +642,48 @@ nonisolated enum ZoomPlanner {
             capped.endsSession = true
             return capped
         }
+    }
+
+    /// #129: local changes (popover, menu) a click opened, at the click's press time.
+    private static func localChanges(_ outcomes: [ZoomActionOutcome]) -> [(time: Double, rect: CameraRect)] {
+        outcomes.compactMap { outcome in
+            guard outcome.kind == .local, let rect = outcome.changedRect else { return nil }
+            return (outcome.time, rect)
+        }
+    }
+
+    private static func framingLocalChanges(_ shots: [ClickShot], _ changes: [(time: Double, rect: CameraRect)]) -> [ClickShot] {
+        guard !changes.isEmpty else { return shots }
+        return shots.map { shot in
+            var framed = shot
+            framed.center = framedCenter(shot.points, shot.center, shot.zoom, shot.actionStartTime...shot.actionEndTime, changes)
+            return framed
+        }
+    }
+
+    /// #129: re-centres a shot at its own zoom so it also holds the local change one of its clicks opened,
+    /// when the shot's points plus the change still fit the safe area. Zoom and click grouping stay as
+    /// planned, so a change never widens a shot or splits a gesture.
+    private static func framedCenter(
+        _ points: [ZoomFocusPoint],
+        _ center: ZoomFocusPoint,
+        _ zoom: Double,
+        _ actions: ClosedRange<Double>,
+        _ changes: [(time: Double, rect: CameraRect)]
+    ) -> ZoomFocusPoint {
+        var framed = points
+        var result = center
+        for change in changes where change.time >= actions.lowerBound - 0.01 && change.time <= actions.upperBound + 0.01 {
+            let candidate = framed + [
+                ZoomFocusPoint(x: change.rect.x, y: change.rect.y),
+                ZoomFocusPoint(x: change.rect.x + change.rect.width, y: change.rect.y + change.rect.height),
+            ]
+            let fit = fitPoints(candidate, zoom: zoom, margin: shotSafeMargin)
+            guard fit.fits else { continue }
+            framed = candidate
+            result = fit.center
+        }
+        return result
     }
 
     /// Far corner of the context menu a right-click opens down-right of `click`.
@@ -1044,6 +1083,7 @@ nonisolated enum ZoomPlanner {
                 }
             }
 
+            guard trigger.opensSession else { continue }
             sessions.append(
                 MutableSession(
                     startTime: candidateStart,
@@ -1264,7 +1304,8 @@ nonisolated enum ZoomPlanner {
         from sessions: [MutableSession],
         samples: [NormalizedSample],
         duration: Double,
-        config: ZoomPlannerConfig
+        config: ZoomPlannerConfig,
+        localChanges: [(time: Double, rect: CameraRect)]
     ) -> [ZoomSegment] {
         var segments: [ZoomSegment] = []
         segments.reserveCapacity(sessions.count)
@@ -1310,6 +1351,7 @@ nonisolated enum ZoomPlanner {
                 config: config
             )
             guard !shots.isEmpty else { continue }
+            shots = framingLocalChanges(shots, localChanges)
 
             // Predictively time Shot 0 so the transition finishes `config.leadInSeconds` (~0.15–0.18 s)
             // before the first action in the session.
@@ -1955,7 +1997,8 @@ nonisolated enum ZoomPlanner {
             duration: duration,
             config: config,
             includeDwells: false,
-            outcomes: outcomes
+            outcomes: outcomes,
+            scaleFactor: log.video.scaleFactor
         )
         let motionIntervals = extractPurposefulMotionIntervals(samples: normalizedSamples)
 
@@ -1970,11 +2013,11 @@ nonisolated enum ZoomPlanner {
                     endTime: trigger.endTime,
                     focus: trigger.focus,
                     source: trigger.source,
-                    // A click that changed nothing (#129) may only extend a span, like cursor motion.
-                    isDiscrete: trigger.canStartSession,
+                    isDiscrete: true,
                     clickTimes: clickTimes,
                     tailHoldCap: trigger.tailHoldCap,
-                    endsSession: trigger.endsSession
+                    endsSession: trigger.endsSession,
+                    opensSession: trigger.opensSession
                 )
             )
         }
@@ -2009,7 +2052,8 @@ nonisolated enum ZoomPlanner {
             spans: spans,
             samples: normalizedSamples,
             duration: duration,
-            config: config
+            config: config,
+            localChanges: localChanges(outcomes)
         )
     }
 
@@ -2158,7 +2202,7 @@ nonisolated enum ZoomPlanner {
                 last.primarySource = preferredSource(last.primarySource, activity.source)
                 last.clickTimes.append(contentsOf: activity.clickTimes)
                 spans[spans.count - 1] = last
-            } else {
+            } else if activity.opensSession {
                 var span = FollowSpan(
                     startTime: initialStart,
                     pathStartTime: pathStart,
@@ -2210,7 +2254,8 @@ nonisolated enum ZoomPlanner {
         spans: [FollowSpan],
         samples: [NormalizedSample],
         duration: Double,
-        config: ZoomPlannerConfig
+        config: ZoomPlannerConfig,
+        localChanges: [(time: Double, rect: CameraRect)]
     ) -> [ZoomSegment] {
         let palette = ZoomPalette(config: config)
         let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
@@ -2237,12 +2282,12 @@ nonisolated enum ZoomPlanner {
 
             let plannedShots: [(time: Double, focus: ZoomFocusPoint, zoom: Double)]
             if insideSamples.isEmpty {
-                let clickShots = planClicksShots(
+                let clickShots = framingLocalChanges(planClicksShots(
                     waypoints: span.discreteWaypoints,
                     palette: palette,
                     previousSessionZoom: nil,
                     config: config
-                )
+                ), localChanges)
                 if let firstShot = clickShots.first {
                     let entryDur = ZoomCameraTimeline.transitionDuration(
                         fromCenter: .center,
@@ -2287,7 +2332,7 @@ nonisolated enum ZoomPlanner {
                     discreteWaypoints: span.discreteWaypoints,
                     fallbackFocus: span.initialFocus
                 )
-                let shots = planFollowShots(
+                var shots = planFollowShots(
                     path: path,
                     spanStart: spanStart,
                     spanEnd: spanEnd,
@@ -2295,6 +2340,10 @@ nonisolated enum ZoomPlanner {
                     palette: palette,
                     settleLead: settleLead
                 )
+                for idx in shots.indices {
+                    guard let first = shots[idx].firstClickTime, let last = shots[idx].lastClickTime else { continue }
+                    shots[idx].center = framedCenter(shots[idx].points, shots[idx].center, shots[idx].zoom, first...last, localChanges)
+                }
                 if let first = shots.first {
                     spanStart = first.cutTime
                     plannedShots = shots.map { ($0.cutTime, $0.center, $0.zoom) }
