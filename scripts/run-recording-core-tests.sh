@@ -262,6 +262,8 @@ swiftc \
   "$ROOT_DIR/MacSnap/Library/LibrarySortOrder.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryFilter.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryScanner.swift" \
+  "$ROOT_DIR/MacSnap/Library/ReloadCoalescer.swift" \
+  "$ROOT_DIR/MacSnap/Library/LibraryFolderWatcher.swift" \
   "$ROOT_DIR/MacSnap/Library/ThumbnailCache.swift" \
   "$ROOT_DIR/MacSnap/Library/LibraryFileError.swift" \
   "$ROOT_DIR/MacSnap/Library/TrashedCapture.swift" \

@@ -464,6 +464,132 @@ private func makeToneSampleBuffer(
     return status == noErr ? sampleBuffer : nil
 }
 
+// MARK: - Issue #119: Library live refresh
+
+private final class LibraryRefreshProbe {
+    var scans: [[String]] = []
+    var isFirstScanHeld = false
+    var events = 0
+    var gate: CheckedContinuation<Void, Never>?
+}
+
+/// Polls `condition` on the main actor until it holds or `timeout` passes.
+private func waitUntil(timeout: Duration = .seconds(3), _ condition: () -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while !condition() {
+        if ContinuousClock.now >= deadline { return false }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return true
+}
+
+private func testLibraryReloadCoalescerIssue119() async throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appending(path: "macsnap-library-refresh-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    try writeTinyPNG(at: folder.appending(path: "Quarterly report.png"))
+
+    let coalescer = ReloadCoalescer()
+    let probe = LibraryRefreshProbe()
+    let scan: @MainActor () async -> Void = {
+        let names = await LibraryScanner.scan(folder: folder).map(\.url.lastPathComponent).sorted()
+        if probe.scans.isEmpty {
+            // Hold the first scan open after it listed the folder, so later requests land mid-scan.
+            await withCheckedContinuation { continuation in
+                probe.gate = continuation
+                probe.isFirstScanHeld = true
+            }
+        }
+        probe.scans.append(names)
+    }
+
+    let first = Task { await coalescer.run(followUpIfBusy: false, scan) }
+    check(await waitUntil { probe.isFirstScanHeld }, "#119: first scan should reach its hold point")
+
+    // A new file lands after the first scan listed the folder; three forced requests and one plain one arrive mid-scan.
+    try writeTinyPNG(at: folder.appending(path: "Site visit notes.png"))
+    let busyRequests = (0..<3).map { _ in Task { await coalescer.run(followUpIfBusy: true, scan) } }
+    let plainRequest = Task { await coalescer.run(followUpIfBusy: false, scan) }
+    try? await Task.sleep(for: .milliseconds(50))
+    probe.gate?.resume()
+    probe.gate = nil
+
+    await first.value
+    for request in busyRequests { await request.value }
+    await plainRequest.value
+
+    check(probe.scans.count == 2, "#119: requests during one scan coalesce into exactly one follow-up scan (got \(probe.scans.count) scans)")
+    check(probe.scans.first == ["Quarterly report.png"], "#119: first scan predates the new file (got \(probe.scans.first ?? []))")
+    check(probe.scans.last == ["Quarterly report.png", "Site visit notes.png"], "#119: follow-up scan sees the file created mid-scan (got \(probe.scans.last ?? []))")
+
+    // An idle coalescer runs a single scan per request, with no leftover follow-up.
+    await coalescer.run(followUpIfBusy: true, scan)
+    check(probe.scans.count == 3, "#119: idle request runs exactly one scan (got \(probe.scans.count))")
+
+    // Requests that don't ask for a follow-up just join the running scan.
+    probe.scans = []
+    let slow: @MainActor () async -> Void = {
+        try? await Task.sleep(for: .milliseconds(100))
+        probe.scans.append([])
+    }
+    let joinA = Task { await coalescer.run(followUpIfBusy: false, slow) }
+    try? await Task.sleep(for: .milliseconds(20))
+    let joinB = Task { await coalescer.run(followUpIfBusy: false, slow) }
+    await joinA.value
+    await joinB.value
+    check(probe.scans.count == 1, "#119: plain requests during a scan don't add a scan (got \(probe.scans.count))")
+}
+
+private func testLibraryFolderWatcherIssue119() async throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appending(path: "macsnap-library-watch-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+
+    let probe = LibraryRefreshProbe()
+    let watcher = Task {
+        for await _ in LibraryFolderWatcher.changes(in: folder, debounce: .milliseconds(150)) {
+            probe.events += 1
+        }
+    }
+    try? await Task.sleep(for: .milliseconds(50))
+
+    try writeTinyPNG(at: folder.appending(path: "Quarterly report.png"))
+    check(await waitUntil { probe.events >= 1 }, "#119: a file written into the watched folder triggers a change")
+
+    // A burst of writes (export temp file, rename, sidecar) collapses into one change.
+    try? await Task.sleep(for: .milliseconds(300))
+    let before = probe.events
+    try Data("draft".utf8).write(to: folder.appending(path: "Site walkthrough.mp4.tmp"))
+    try fm.moveItem(at: folder.appending(path: "Site walkthrough.mp4.tmp"), to: folder.appending(path: "Site walkthrough.mp4"))
+    try Data("{}".utf8).write(to: folder.appending(path: "Site walkthrough.events.json"), options: .atomic)
+    try writeTinyPNG(at: folder.appending(path: "Floor plan.png"))
+    try? await Task.sleep(for: .milliseconds(600))
+    check(probe.events - before == 1, "#119: a burst of folder writes debounces to one change (got \(probe.events - before))")
+
+    // Growing an existing file doesn't change the folder's entries, so it doesn't fire.
+    let growing = try FileHandle(forWritingTo: folder.appending(path: "Site walkthrough.mp4"))
+    try growing.seekToEnd()
+    try growing.write(contentsOf: Data(repeating: 0, count: 4096))
+    try growing.close()
+    try? await Task.sleep(for: .milliseconds(400))
+    check(probe.events - before == 1, "#119: appending to an existing file doesn't trigger a rescan (got \(probe.events - before))")
+
+    // Ending iteration stops the watch: later writes produce nothing.
+    watcher.cancel()
+    await watcher.value
+    let afterCancel = probe.events
+    try writeTinyPNG(at: folder.appending(path: "Budget summary.png"))
+    try? await Task.sleep(for: .milliseconds(400))
+    check(probe.events == afterCancel, "#119: no changes are delivered after the watcher is cancelled")
+
+    // A folder that can't be opened ends the stream right away instead of hanging.
+    var missingEvents = 0
+    for await _ in LibraryFolderWatcher.changes(in: folder.appending(path: "Missing")) { missingEvents += 1 }
+    check(missingEvents == 0, "#119: watching a missing folder finishes immediately")
+}
+
 private func writeTinyPNG(at url: URL) throws {
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(
@@ -17526,6 +17652,8 @@ struct RecordingCoreTestRunner {
             }
             if args.contains("--scroll-only") {
                 testScrollStitcherIssue95()
+            try await testLibraryReloadCoalescerIssue119()
+            try await testLibraryFolderWatcherIssue119()
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
