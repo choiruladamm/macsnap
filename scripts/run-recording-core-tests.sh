@@ -142,6 +142,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPhase.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPendingAction.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopPanel.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopEdits.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopModel.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopHoverTracker.swift" \
   "$ROOT_DIR/MacSnap/Recording/Export/RecordingPostStopNotice.swift" \

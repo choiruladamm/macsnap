@@ -3929,7 +3929,7 @@ private func testPostStopPanelDetachesRunningExport() async throws {
     let firstContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
     let notifications = Mutex<[(String, String)]>([])
 
-    let runnerA: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+    let runnerA: RecordingPostStopModel.ExportRunner = { _, _, _, _, _, onProgress in
         onProgress(0.25)
         firstEntered.withLock { $0 = true }
         await withTaskCancellationHandler {
@@ -4020,7 +4020,7 @@ private func testPostStopStaleExportTaskCannotResetState() async throws {
     let firstContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
     let secondContinuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
 
-    let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+    let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _, onProgress in
         let invocation = callCounter.withLock { count -> Int in
             count += 1
             return count
@@ -11236,7 +11236,7 @@ private func testPostStopCardIssue79(screenshotDir: URL?) async throws {
         let continuation = Mutex<CheckedContinuation<Void, Never>?>(nil)
         let notifications = Mutex<[(String, String)]>([])
 
-        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, onProgress in
+        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _, onProgress in
             onProgress(0.42)
             entered.withLock { $0 = true }
             await withTaskCancellationHandler {
@@ -11331,7 +11331,7 @@ private func testPostStopCardIssue79(screenshotDir: URL?) async throws {
         var openedEditorURL: URL?
         var trashedURLs: [URL] = []
 
-        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _ in
+        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _, _ in
             entered.withLock { $0 = true }
             await withTaskCancellationHandler {
                 await withCheckedContinuation { cont in
@@ -11398,7 +11398,7 @@ private func testPostStopCardIssue79(screenshotDir: URL?) async throws {
         var trashedURLs: [URL] = []
         var dismissedCount = 0
 
-        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _ in
+        let runner: RecordingPostStopModel.ExportRunner = { _, _, _, _, _, _ in
             entered.withLock { $0 = true }
             await withTaskCancellationHandler {
                 await withCheckedContinuation { cont in
@@ -16964,6 +16964,291 @@ private func testExportSpeedBenchmarkIssue106() async throws {
     }
 }
 
+// MARK: - Issue #123: post-stop card exports with the recording's saved edits
+
+/// Records the config and edits the post-stop card hands its export runner.
+private nonisolated final class PostStopExportCapture: Sendable {
+    typealias Value = (config: RecordingExportConfig, edits: RecordingPostStopEdits?)
+    private let value = Mutex<Value?>(nil)
+
+    func withLock<R>(_ body: (inout Value?) -> R) -> R {
+        value.withLock { body(&$0) }
+    }
+}
+
+/// Polls `condition` on the main actor until it holds or `timeout` passes.
+private func waitUntil(timeout: Double, _ condition: () -> Bool) async throws -> Bool {
+    let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(timeout * 1000)))
+    while !condition() {
+        if ContinuousClock.now > deadline { return false }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    return true
+}
+
+private func testPostStopExportUsesSavedEditsIssue123(screenshotDir: URL?) async throws {
+    print("Running testPostStopExportUsesSavedEditsIssue123...")
+
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-123-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 4 s 640x360 recording with cursor movement and a click, like a short real capture.
+    let masterURL = tempDir.appending(path: "Quarterly report.mp4")
+    try await generateSyntheticMP4(at: masterURL, width: 640, height: 360, fps: 30, frameCount: 120, renderWorkspacePattern: true)
+    let log = makeTestLog(
+        width: 640,
+        height: 360,
+        duration: 4.0,
+        fps: 30,
+        cursorSamples: [
+            .init(t: 0.0, x: 80, y: 60, inside: true),
+            .init(t: 1.2, x: 220, y: 120, inside: true),
+            .init(t: 3.0, x: 120, y: 140, inside: true),
+        ],
+        events: [
+            .mouseDown(t: 1.2, x: 220, y: 120, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 1.3, x: 220, y: 120, button: .left, inside: true),
+        ]
+    )
+    try RecordingEventLogWriter.write(log, to: RecordingFileNaming.eventsSidecarURL(for: masterURL))
+
+    func capturingModel(for url: URL, into captured: PostStopExportCapture) -> RecordingPostStopModel {
+        RecordingPostStopModel(
+            masterVideoURL: url,
+            eventLog: nil,
+            defaultConfig: .default,
+            exportRunner: { master, _, config, edits, _, _ in
+                captured.withLock { $0 = (config, edits) }
+                return RecordingExportResult(outputURL: master, outputSize: .zero, duration: 0, segmentCount: 0)
+            },
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            onDismiss: {}
+        )
+    }
+
+    // 1. No edit file: the card exports exactly as before (Settings defaults, planner zoom, no trim).
+    do {
+        let captured = PostStopExportCapture()
+        let model = capturingModel(for: masterURL, into: captured)
+        check(!model.hasSavedEdits, "#123: no edit file -> card reports no saved edits")
+        check(model.exportSummaryText == "MP4 · H.264 · Source", "#123: no edit file -> summary unchanged (got '\(model.exportSummaryText)')")
+        check(model.exportOptionsFootnote == "Defaults come from Settings → Recording.", "#123: no edit file -> footnote unchanged")
+        model.prepareMetadata()
+        await model.waitForPreparation()
+        let planned = ZoomPlanner.plan(log: log, config: RecordingExportConfig.default.plannerConfig).count
+        check(model.detectedSegmentCount == planned, "#123: no edit file -> zoom count from planner (\(planned))")
+        model.startExport()
+        _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
+        check(captured.withLock { $0?.config } == .default, "#123: no edit file -> export config is the Settings default")
+        check(captured.withLock { $0 != nil && $0?.edits == nil }, "#123: no edit file -> no segment or trim overrides")
+    }
+
+    // Saved edits: custom gradient frame, trim, and two hand-placed zooms.
+    let customFrame = RecordingFrameStyle(
+        isEnabled: true,
+        background: .gradient(
+            topLeading: .init(red: 0.90, green: 0.40, blue: 0.20),
+            bottomTrailing: .init(red: 0.95, green: 0.55, blue: 0.25)
+        ),
+        paddingFraction: 0.10,
+        cornerRadius: 30.0,
+        shadowRadius: 20.0,
+        shadowOpacity: 0.5
+    )
+    let zoomA = ZoomSegment(startTime: 1.0, endTime: 2.2, zoomLevel: 1.8, focus: .center, source: .manual, isUserEdited: true)
+    let zoomB = ZoomSegment(startTime: 2.6, endTime: 3.4, zoomLevel: 1.5, focus: ZoomFocusPoint(x: 0.3, y: 0.4), source: .manual, isUserEdited: true)
+    let project = RecordingEditProject(
+        autoZoomEnabled: true,
+        segments: [zoomA, zoomB],
+        trimRange: RecordingTrimRange(startTime: 0.5, endTime: 3.5),
+        frameStyle: customFrame,
+        exportCodec: .h264,
+        exportResolution: .source
+    )
+    let projectURL = RecordingFileNaming.editProjectSidecarURL(for: masterURL)
+    try project.saveAtomically(to: projectURL)
+    let projectBytes = try Data(contentsOf: projectURL)
+
+    // 2. Summary row and options reflect the edits; card overrides apply to one export and never rewrite the file.
+    do {
+        let captured = PostStopExportCapture()
+        let model = capturingModel(for: masterURL, into: captured)
+        check(model.hasSavedEdits, "#123: edit file -> card reports saved edits")
+        check(model.frameStyleEnabled, "#123: edit file with custom frame -> frame toggle starts on")
+        check(model.exportSummaryText == "MP4 · H.264 · Source · Framed", "#123: summary shows Framed (got '\(model.exportSummaryText)')")
+        check(model.exportOptionsFootnote.hasPrefix("Starts from this recording’s edits."), "#123: footnote says the card starts from the edits")
+        model.prepareMetadata()
+        await model.waitForPreparation()
+        check(model.zoomSummaryText == "2 zooms", "#123: zoom count is the edited segment count (got '\(model.zoomSummaryText)')")
+        check(model.formattedDuration == "0:03", "#123: duration shows the trimmed length (got '\(model.formattedDuration)')")
+
+        model.startExport()
+        _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
+        let saved = captured.withLock { $0 }
+        check(saved?.config.frameStyle == customFrame, "#123: export uses the project's custom frame")
+        check(saved?.edits?.segments == [zoomA, zoomB], "#123: export uses the edited zoom segments")
+        check(saved?.edits?.trimRange == project.trimRange, "#123: export uses the saved trim")
+
+        model.codec = RecordingExportCodec.hevc
+        model.resolution = RecordingExportResolution.p1080
+        model.frameStyleEnabled = false
+        model.startExport()
+        _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
+        let overridden = captured.withLock { $0 }
+        check(overridden?.config.codec == .hevc && overridden?.config.resolution == .p1080, "#123: card codec/resolution apply to this export")
+        check(overridden?.config.frameStyle == RecordingFrameStyle.none, "#123: frame toggle off -> no frame")
+
+        model.frameStyleEnabled = true
+        model.startExport()
+        _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
+        check(captured.withLock { $0?.config.frameStyle } == customFrame, "#123: frame toggle back on -> project's frame, not framedDefault")
+
+        model.zoomStyle = model.zoomStyle == ZoomStyle.clicks ? ZoomStyle.follow : ZoomStyle.clicks
+        model.startExport()
+        _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
+        check(captured.withLock { $0 != nil && $0?.edits?.segments == nil }, "#123: different zoom style in card -> zoom replanned for this export")
+        check(captured.withLock { $0?.edits?.trimRange } == project.trimRange, "#123: trim still applies after zoom style change")
+
+        check((try? Data(contentsOf: projectURL)) == projectBytes, "#123: card option changes never rewrite the edit file")
+    }
+
+    // 3. Frames: the card export matches the editor export of the same project.
+    do {
+        let editor = RecordingEditorModel(masterVideoURL: masterURL, defaultConfig: .default, persistsToDisk: false)
+        await editor.load()
+        check(editor.isLoaded, "#123: editor loaded the edited recording")
+        editor.startExport()
+        let editorDone = try await waitUntil(timeout: 120) { !editor.exportPhase.isExporting }
+        guard editorDone, case let .completed(editorResult, _) = editor.exportPhase else {
+            check(false, "#123: editor export did not complete (\(editor.exportPhase))")
+            return
+        }
+        editor.tearDown()
+
+        let card = RecordingPostStopModel(
+            masterVideoURL: masterURL,
+            eventLog: nil,
+            defaultConfig: .default,
+            notify: { _, _ in },
+            shouldShowCompletionNotification: { false },
+            onDismiss: {}
+        )
+        card.startExport()
+        let cardDone = try await waitUntil(timeout: 120) { !card.phase.isExporting }
+        guard cardDone, case let .completed(cardResult) = card.phase else {
+            check(false, "#123: card export did not complete (\(card.phase))")
+            return
+        }
+        check(cardResult.outputURL != editorResult.outputURL, "#123: card and editor wrote separate files")
+        check(cardResult.outputSize == editorResult.outputSize, "#123: card output size \(cardResult.outputSize) matches editor \(editorResult.outputSize)")
+        let cardDuration = try await AVURLAsset(url: cardResult.outputURL).load(.duration).seconds
+        let editorDuration = try await AVURLAsset(url: editorResult.outputURL).load(.duration).seconds
+        checkApprox(cardDuration, 3.0, tolerance: 0.1, "#123: card export is trimmed to 3 s (got \(cardDuration))")
+        checkApprox(cardDuration, editorDuration, tolerance: 0.05, "#123: card and editor durations match")
+
+        let cardGen = AVAssetImageGenerator(asset: AVURLAsset(url: cardResult.outputURL))
+        let editorGen = AVAssetImageGenerator(asset: AVURLAsset(url: editorResult.outputURL))
+        for gen in [cardGen, editorGen] {
+            gen.requestedTimeToleranceBefore = .zero
+            gen.requestedTimeToleranceAfter = .zero
+        }
+        var worst = 0.0
+        for t in [0.2, 0.9, 1.3, 2.3, 2.8] {
+            let time = CMTime(seconds: t, preferredTimescale: 600)
+            let cardFrame = try await cardGen.image(at: time).image
+            let editorFrame = try await editorGen.image(at: time).image
+            guard let diff = meanAbsoluteDifference(cardFrame, editorFrame) else {
+                check(false, "#123: could not compare frames at \(t)s")
+                continue
+            }
+            worst = max(worst, diff)
+            if t == 0.2 {
+                // Top-left corner sits in the frame padding: it must be the custom orange, not slate or video.
+                let corner = cardFrame.cropping(to: CGRect(x: 2, y: 2, width: 1, height: 1))
+                let rgb = corner.flatMap { image -> [UInt8]? in
+                    var px = [UInt8](repeating: 0, count: 4)
+                    let ok = px.withUnsafeMutableBytes { raw -> Bool in
+                        guard let ctx = CGContext(
+                            data: raw.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                        ) else { return false }
+                        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                        return true
+                    }
+                    return ok ? px : nil
+                }
+                check(rgb.map { Int($0[0]) > 180 && Int($0[2]) < 110 } ?? false,
+                      "#123: card export padding shows the custom orange frame (got \(rgb ?? []))")
+            }
+        }
+        check(worst <= 0.5, "#123: card frames match editor frames (worst mean diff \(String(format: "%.3f", worst))/255 ≤ 0.5)")
+        print("  #123 card vs editor worst mean frame diff: \(String(format: "%.3f", worst))/255")
+        check((try? Data(contentsOf: projectURL)) == projectBytes, "#123: exporting from the card leaves the edit file untouched")
+    }
+
+    // 4. Corrupt edit file: falls back to today's behavior, no crash, file left as it was.
+    do {
+        let corruptMaster = tempDir.appending(path: "Team sync.mp4")
+        let corruptURL = RecordingFileNaming.editProjectSidecarURL(for: corruptMaster)
+        let corruptBytes = Data(#"{"schemaVersion": 1, "segments": "#.utf8)
+        try corruptBytes.write(to: corruptURL)
+        let captured = PostStopExportCapture()
+        let model = capturingModel(for: corruptMaster, into: captured)
+        check(!model.hasSavedEdits, "#123: corrupt edit file -> treated as no saved edits")
+        check(model.exportSummaryText == "MP4 · H.264 · Source", "#123: corrupt edit file -> default summary")
+        model.startExport()
+        _ = try await waitUntil(timeout: 10) { !model.phase.isExporting }
+        check(captured.withLock { $0?.config } == .default, "#123: corrupt edit file -> default export config")
+        check(captured.withLock { $0 != nil && $0?.edits == nil }, "#123: corrupt edit file -> no overrides")
+        check((try? Data(contentsOf: corruptURL)) == corruptBytes, "#123: corrupt edit file left untouched")
+    }
+
+    // 5. Screenshots: card and export options for a recording with saved edits.
+    if let dir = screenshotDir {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let sampleURL = tempDir.appending(path: "MacSnap Recording 2026-12-06 at 19.25.22.mp4")
+        var sampleProject = project
+        sampleProject.trimRange = RecordingTrimRange(startTime: 2.0, endTime: 26.0)
+        try sampleProject.saveAtomically(to: RecordingFileNaming.editProjectSidecarURL(for: sampleURL))
+        let appearances: [(suffix: String, appearance: NSAppearance.Name, backdrop: Color)] = [
+            ("light", .aqua, Color(nsColor: NSColor(calibratedWhite: 0.90, alpha: 1.0))),
+            ("dark", .darkAqua, Color(nsColor: NSColor(calibratedWhite: 0.12, alpha: 1.0))),
+        ]
+        for entry in appearances {
+            let model = RecordingPostStopModel(
+                masterVideoURL: sampleURL,
+                eventLog: nil,
+                defaultConfig: .default,
+                notify: { _, _ in },
+                shouldShowCompletionNotification: { false },
+                onDismiss: {}
+            )
+            model.configureForPreview(phase: .ready, durationSeconds: 29, detectedSegmentCount: 2, thumbnail: makePostStopPreviewThumbnail())
+            let cardView = RecordingPostStopView(model: model, tracksPointer: false, isHovering: true, loadsMediaOnAppear: false)
+                .environment(\.recordingSurfaceUsesMaterial, true)
+            let cardHeight = Double(NSHostingView(rootView: cardView).fittingSize.height).rounded(.up)
+            try renderOffscreenView(
+                ZStack { entry.backdrop; cardView },
+                size: CGSize(width: RecordingPostStopView.cardWidth + 32, height: cardHeight + 32),
+                appearance: entry.appearance,
+                to: dir.appending(path: "card-with-edits-\(entry.suffix).png")
+            )
+            let options = RecordingPostStopExportOptions(model: model)
+            let optionsSize = NSHostingView(rootView: options).fittingSize
+            try renderOffscreenView(
+                ZStack { entry.backdrop; options },
+                size: CGSize(width: Double(optionsSize.width).rounded(.up) + 32, height: Double(optionsSize.height).rounded(.up) + 32),
+                appearance: entry.appearance,
+                to: dir.appending(path: "export-options-with-edits-\(entry.suffix).png")
+            )
+        }
+        print("  Saved #123 screenshots to \(dir.path(percentEncoded: false))")
+    }
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -17025,6 +17310,10 @@ struct RecordingCoreTestRunner {
         if let flagIndex = args.firstIndex(of: "--save-editor-layout-screenshots"), flagIndex + 1 < args.count {
             editorLayoutScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
+        var postStopEditsScreenshotDir: URL?
+        if let flagIndex = args.firstIndex(of: "--save-post-stop-edits-screenshots"), flagIndex + 1 < args.count {
+            postStopEditsScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
 
         do {
             #if MACSNAP_RENDER_METRICS
@@ -17062,6 +17351,11 @@ struct RecordingCoreTestRunner {
             }
             if args.contains("--inspector-back-only") {
                 try testInspectorBackIssue117(screenshotDir: inspectorBackScreenshotDir)
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
+            if args.contains("--post-stop-edits-only") {
+                try await testPostStopExportUsesSavedEditsIssue123(screenshotDir: postStopEditsScreenshotDir)
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
@@ -17104,6 +17398,7 @@ struct RecordingCoreTestRunner {
             try await testPostStopPanelDetachesRunningExport()
             try await testPostStopStaleExportTaskCannotResetState()
             try await testPostStopCardIssue79(screenshotDir: postStopScreenshotDir)
+            try await testPostStopExportUsesSavedEditsIssue123(screenshotDir: postStopEditsScreenshotDir)
             try await testExporterMoveFailureCleanupAndRetry()
             try await testExporterEventLogErrorsAndWarnings()
             try await testEndToEndAutoZoomExport(screenshotDir: screenshotDir)
