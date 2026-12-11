@@ -212,6 +212,10 @@ nonisolated enum ZoomPlanner {
     /// Clicks only: cursor outside the zoomed frame this long inside a session makes the camera widen or re-frame.
     private static let cursorLostReframeSeconds = 1.0
     /// Clicks only: the shortest hold after the last action when the cursor leaves the shot early.
+    /// Clicks only (#127): how long the cursor stays out of the held shot before the early zoom-out.
+    private static let cursorLeftConfirmSeconds = 0.25
+    /// A double-click's first press comes at most this long before the one with `clickCount >= 2`.
+    private static let doubleClickGestureWindowSeconds = 0.6
     private static let cursorLeftMinHoldSeconds = 0.9
 
     // Follow-cursor constants
@@ -499,7 +503,8 @@ nonisolated enum ZoomPlanner {
             triggers.append(
                 AttentionTrigger(
                     startTime: downTime,
-                    endTime: clickWaypoints.last?.time ?? downTime,
+                    // Press-and-hold: the hold counts from the release, not the press.
+                    endTime: max(clickWaypoints.last?.time ?? downTime, pair.upTime ?? downTime),
                     waypoints: clickWaypoints,
                     source: .click,
                     canStartSession: true
@@ -1376,6 +1381,7 @@ nonisolated enum ZoomPlanner {
                 samples: samples,
                 segmentEnd: end,
                 firstShotSettle: scheduled[0].cutTime + entryDuration,
+                sessionLastActivity: session.lastActivityTime,
                 palette: palette
             )
             let earlyEnd = zoomOutWhenCursorLeaves(
@@ -1462,12 +1468,19 @@ nonisolated enum ZoomPlanner {
         )
         guard earliestEnd < segmentEnd else { return segmentEnd }
         let rect = CameraRect.clamped(centerX: last.center.x, centerY: last.center.y, zoom: last.zoom)
-        // Scan from the hold floor: a brief graze outside before it does not end the shot.
-        let firstIndex = samples.firstIndex { $0.t >= earliestEnd } ?? samples.count
+        // The cursor must stay out for `cursorLeftConfirmSeconds` in a row: a brief graze does not end the shot.
+        var outsideSince: Double?
+        let firstIndex = samples.firstIndex { $0.t >= settle } ?? samples.count
         for sample in samples[firstIndex...] {
             if sample.t >= segmentEnd { break }
-            if sample.inside && !isPoint(sample.focus, insideRect: rect, margin: 0.0) {
-                return min(segmentEnd, max(earliestEnd, sample.t))
+            guard sample.inside, !isPoint(sample.focus, insideRect: rect, margin: 0.0) else {
+                outsideSince = nil
+                continue
+            }
+            let since = outsideSince ?? sample.t
+            outsideSince = since
+            if sample.t >= earliestEnd && sample.t - since >= cursorLeftConfirmSeconds {
+                return min(segmentEnd, sample.t)
             }
         }
         return segmentEnd
@@ -1475,13 +1488,15 @@ nonisolated enum ZoomPlanner {
 
     /// Clicks only (#127): when the cursor stays outside the held shot for `cursorLostReframeSeconds`,
     /// cut to a wider (wide palette level) shot that still holds the shot's actions plus the cursor,
-    /// or re-frame on the cursor once the shot's actions are done. A cut is only added when it keeps
-    /// ≥ 1 s stillness to its neighbours and settles before the segment ends.
+    /// or re-frame on the cursor once the session's actions (typing included) are done. While the user
+    /// is still acting, the camera only widens when the shot and the cursor both fit. A cut is only
+    /// added when it keeps ≥ 1 s stillness to its neighbours and settles before the segment ends.
     private static func keepCursorInFrame(
         _ shots: [ClickShot],
         samples: [NormalizedSample],
         segmentEnd: Double,
         firstShotSettle: Double,
+        sessionLastActivity: Double,
         palette: ZoomPalette
     ) -> [ClickShot] {
         guard let firstShot = shots.first, !samples.isEmpty else { return shots }
@@ -1525,7 +1540,8 @@ nonisolated enum ZoomPlanner {
             if let next, abs(next.zoom - zoom) > 1e-6, abs(next.zoom - zoom) < minIntraSessionZoomDelta - 1e-6 {
                 zoom = shot.zoom
             }
-            let actionsDone = sample.t > shot.actionEndTime
+            // Keys are not waypoints: typing after the shot's last click still counts as activity.
+            let actionsDone = sample.t > max(shot.actionEndTime, sessionLastActivity)
             let withCursor = shot.points + [sample.focus]
             let wideFit = fitPoints(withCursor, zoom: zoom, margin: shotSafeMargin)
             let points: [ZoomFocusPoint]
@@ -1731,7 +1747,27 @@ nonisolated enum ZoomPlanner {
             merged = compacted
         }
 
-        return tightenDoubleClickShots(merged, waypoints: sorted, palette: palette, settleLead: max(0.0, config.leadInSeconds))
+        return tightenDoubleClickShots(merged, waypoints: sorted, palette: palette)
+    }
+
+    /// Start of a double-click gesture: the single click right before it at the same spot (the first
+    /// press of the pair), or the double-click itself.
+    private static func doubleClickGestureStart(
+        at time: Double,
+        focus: ZoomFocusPoint,
+        clicks: [(t: Double, focus: ZoomFocusPoint)]
+    ) -> Double {
+        clicks
+            .filter { $0.t < time - 1e-9 && $0.t >= time - doubleClickGestureWindowSeconds && $0.focus.distance(to: focus) <= 0.03 }
+            .map(\.t)
+            .min() ?? time
+    }
+
+    /// The camera can only change shot for a double-click when, after ~1 s of stillness on the
+    /// previous shot (landed about `settleLead` before `previousActionTime`), the move still settles
+    /// `settleLead` before the gesture's first click.
+    private static func canSettleBefore(_ gestureStart: Double, previousActionTime: Double, move: Double) -> Bool {
+        previousActionTime + minShotStillnessSeconds + move <= gestureStart + 1e-6
     }
 
     /// A double-click gets a tighter shot than a single click (#127): a shot holding one is framed one
@@ -1740,8 +1776,7 @@ nonisolated enum ZoomPlanner {
     private static func tightenDoubleClickShots(
         _ shots: [ClickShot],
         waypoints: [FocusWaypoint],
-        palette: ZoomPalette,
-        settleLead: Double
+        palette: ZoomPalette
     ) -> [ClickShot] {
         func makeShot(_ wps: [FocusWaypoint], zoom: Double) -> ClickShot {
             let points = wps.map(\.focus.clampedUnit)
@@ -1756,6 +1791,7 @@ nonisolated enum ZoomPlanner {
             )
         }
 
+        let clicks = waypoints.filter { $0.source == .click }.map { (t: $0.time, focus: $0.focus.clampedUnit) }
         var result: [ClickShot] = []
         for shot in shots {
             let inShot = waypoints.filter {
@@ -1767,8 +1803,22 @@ nonisolated enum ZoomPlanner {
                 result.append(shot)
                 continue
             }
+            let gestureStart = doubleClickGestureStart(at: doubleClick.time, focus: doubleClick.focus.clampedUnit, clicks: clicks)
             let wholeFit = fitPoints(shot.points, zoom: tighter, margin: shotSafeMargin)
             if wholeFit.fits {
+                // Tightening changes the move into this shot: it must still settle before the shot's
+                // first action (a rapid-jump wide backoff stays wide).
+                if let prevShot = result.last,
+                   !canSettleBefore(
+                       min(shot.actionStartTime, gestureStart),
+                       previousActionTime: prevShot.actionStartTime,
+                       move: ZoomCameraTimeline.transitionDuration(
+                           fromCenter: prevShot.center, fromZoom: prevShot.zoom, toCenter: wholeFit.center, toZoom: tighter
+                       )
+                   ) {
+                    result.append(shot)
+                    continue
+                }
                 var tightened = shot
                 tightened.zoom = tighter
                 tightened.center = wholeFit.center
@@ -1783,21 +1833,18 @@ nonisolated enum ZoomPlanner {
             }
             let after = inShot.filter { $0.time >= doubleClick.time }.dropFirst(run.count)
             let runShot = makeShot(run, zoom: tighter)
-            // Split only when the tighter shot can settle `settleLead` before the double-click, given the
-            // ~1 s stillness after the previous shot lands (about `settleLead` before its first action);
-            // otherwise the camera would still be moving when the double-click lands.
-            if let prevShot = before.isEmpty ? result.last : makeShot(before, zoom: shot.zoom) {
-                let move = ZoomCameraTimeline.transitionDuration(
-                    fromCenter: prevShot.center,
-                    fromZoom: prevShot.zoom,
-                    toCenter: runShot.center,
-                    toZoom: runShot.zoom
-                )
-                let earliestLanding = prevShot.actionStartTime - settleLead + minShotStillnessSeconds + move
-                if earliestLanding > doubleClick.time - settleLead + 1e-6 {
-                    result.append(shot)
-                    continue
-                }
+            // Split only when the tighter shot can settle before the gesture's first click; otherwise the
+            // camera would still be moving during the double-click.
+            if let prevShot = before.isEmpty ? result.last : makeShot(before, zoom: shot.zoom),
+               !canSettleBefore(
+                   gestureStart,
+                   previousActionTime: prevShot.actionStartTime,
+                   move: ZoomCameraTimeline.transitionDuration(
+                       fromCenter: prevShot.center, fromZoom: prevShot.zoom, toCenter: runShot.center, toZoom: runShot.zoom
+                   )
+               ) {
+                result.append(shot)
+                continue
             }
             if !before.isEmpty { result.append(makeShot(before, zoom: shot.zoom)) }
             result.append(runShot)
@@ -2017,6 +2064,11 @@ nonisolated enum ZoomPlanner {
                (activity.startTime - last.lastActivityTime) < followBridgeGapSeconds {
                 last.lastActivityTime = max(last.lastActivityTime, activity.endTime)
                 last.endTime = max(last.endTime, candidateEnd)
+                if let motion = pendingMotion, motion.endTime >= activity.startTime {
+                    last.lastActivityTime = max(last.lastActivityTime, motion.endTime)
+                    last.endTime = max(last.endTime, min(duration, motion.endTime + followMotionHoldSeconds))
+                }
+                pendingMotion = nil
                 last.primarySource = preferredSource(last.primarySource, activity.source)
                 last.clickTimes.append(contentsOf: activity.clickTimes)
                 spans[spans.count - 1] = last
@@ -2511,13 +2563,31 @@ nonisolated enum ZoomPlanner {
             // A double-click gets one allowed palette step tighter than the chosen shot (capped at the
             // user's zoom, #127): take the tighter reach when it still covers the double-click, else end
             // this shot right before it so the next shot opens on the double-click.
+            // Either change must settle before the gesture's first click, or the camera would move
+            // during the double-click.
             if chosen.zoom < palette.userZoom - 1e-6,
                let doubleIdx = (landingIdx...chosen.endIndex).first(where: { path[$0].isDoubleClick }),
                let tighter = allowed.filter({ $0 > chosen.zoom + 1e-6 }).min(),
                let tighterReach = reaches.first(where: { abs($0.zoom - tighter) < 1e-6 }) {
+                let gestureStart = doubleClickGestureStart(
+                    at: path[doubleIdx].t,
+                    focus: path[doubleIdx].focus,
+                    clicks: path[max(0, landingIdx - 1)..<doubleIdx].filter(\.isClick).map { (t: $0.t, focus: $0.focus) }
+                )
+                let previousAction = rawShots.last.map { $0.firstClickTime ?? path[$0.landingIndex].t }
+                let tighterSettles = previousAction.map { prevT in
+                    canSettleBefore(gestureStart, previousActionTime: prevT, move: ZoomCameraTimeline.transitionDuration(
+                        fromCenter: rawShots[rawShots.count - 1].center,
+                        fromZoom: rawShots[rawShots.count - 1].zoom,
+                        toCenter: tighterReach.center,
+                        toZoom: tighterReach.zoom
+                    ))
+                } ?? true
+                let thisAction = path[landingIdx..<doubleIdx].first(where: \.isClick)?.t ?? path[landingIdx].t
+                let splitSettles = canSettleBefore(gestureStart, previousActionTime: thisAction, move: ZoomCameraTimeline.maxTransitionDuration)
                 if tighterReach.endIndex >= doubleIdx {
-                    chosen = tighterReach
-                } else if doubleIdx > landingIdx {
+                    if tighterSettles { chosen = tighterReach }
+                } else if doubleIdx > landingIdx && splitSettles {
                     chosen = ReachInfo(
                         zoom: chosen.zoom,
                         endIndex: doubleIdx - 1,
@@ -2597,6 +2667,7 @@ nonisolated enum ZoomPlanner {
             }
         }
         guard !filtered.isEmpty else { return [] }
+        filtered = widenRapidOpeningPair(filtered, palette: palette)
 
         // Predictively time each shot cut and enforce >= 1.0 s stillness between moves.
         let entryDuration = ZoomCameraTimeline.transitionDuration(
@@ -2682,6 +2753,53 @@ nonisolated enum ZoomPlanner {
         }
 
         return refineFollowCutTimes(scheduled, path: path, spanEnd: spanEnd, settleLead: settleLead)
+    }
+
+    /// Follow (#127): Clicks only's short-gap rule for the first two shots. A second click that comes
+    /// too soon after the opening click for the camera to pan with ~1 s stillness gets one shot that
+    /// holds both (tightest palette level that fits), or both shots step out to the wide level.
+    private static func widenRapidOpeningPair(_ shots: [FollowShot], palette: ZoomPalette) -> [FollowShot] {
+        guard shots.count >= 2,
+              let firstClick = shots[0].firstClickTime,
+              let lastClick = shots[0].lastClickTime,
+              let nextClick = shots[1].firstClickTime else { return shots }
+        let first = shots[0]
+        let second = shots[1]
+        let move = ZoomCameraTimeline.transitionDuration(
+            fromCenter: first.center, fromZoom: first.zoom, toCenter: second.center, toZoom: second.zoom
+        )
+        let tooShort = nextClick - firstClick < minShotStillnessSeconds + move
+        guard tooShort || nextClick - lastClick <= rapidWideJumpGapSeconds else { return shots }
+        // Keep the >= 0.3x hysteresis against the shot after the pair.
+        func keepsHysteresis(_ zoom: Double) -> Bool {
+            guard shots.count >= 3 else { return true }
+            let dz = abs(shots[2].zoom - zoom)
+            return dz < 1e-6 || dz >= minIntraSessionZoomDelta - 1e-6
+        }
+        var result = shots
+        let combined = first.points + second.points
+        if tooShort,
+           let level = palette.allLevelsDescending.first(where: { fitPoints(combined, zoom: $0, margin: shotSafeMargin).fits }),
+           level <= min(first.zoom, second.zoom) + 1e-6,
+           keepsHysteresis(level) {
+            var merged = first
+            merged.endIndex = second.endIndex
+            merged.points = combined
+            merged.lastClickTime = second.lastClickTime ?? first.lastClickTime
+            merged.zoom = level
+            merged.center = fitPoints(combined, zoom: level, margin: shotSafeMargin).center
+            result.replaceSubrange(0...1, with: [merged])
+            return result
+        }
+        let wide = palette.wideZoom
+        guard !fitPoints(combined, zoom: wide, margin: shotSafeMargin).fits,
+              first.zoom > wide + 1e-6 || second.zoom > wide + 1e-6,
+              keepsHysteresis(wide) else { return shots }
+        for i in 0...1 {
+            result[i].zoom = wide
+            result[i].center = fitPoints(result[i].points, zoom: wide, margin: shotSafeMargin).center
+        }
+        return result
     }
 
     private static func toleratedMergeCenter(

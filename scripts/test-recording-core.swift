@@ -2096,8 +2096,8 @@ private func testPlannerLogicIssue127() {
         check(rectContains(right, x: cx + 0.10, y: cy + 0.20), "#127 \(name): right-click shot shows the menu area")
     }
 
-    // 6. Clicks only keeps the cursor: it walks away while the session is still on (typing after the
-    //    click) and stays out > 1 s, so the camera re-frames on it.
+    // 6. Clicks only: the pointer is parked far away while the user types into the clicked field.
+    //    Typing focus wins: the camera keeps the field instead of re-framing on the parked pointer.
     let walkAway = makeTestLog(
         duration: 12.0,
         cursorSamples: parkedCursorSamples([(0.0, 400, 300), (1.4, 1700, 900)], duration: 12.0),
@@ -2107,21 +2107,16 @@ private func testPlannerLogicIssue127() {
     let walkSegs = ZoomPlanner.plan(log: walkAway, config: clicks)
     let walkCamera = ZoomCameraTimeline(duration: 12.0, videoSize: size, segments: walkSegs, cursorSamples: [])
     check(rectContains(walkCamera.cameraRect(at: 1.0), x: 400.0 / 1920.0, y: 300.0 / 1080.0), "#127 Clicks: click in frame when it happens")
-    var zoomedTicks = 0
-    var cursorOutTicks = 0
-    for t in stride(from: 1.4, through: 12.0, by: 1.0 / 60.0) {
+    var fieldOutTicks = 0
+    for t in stride(from: 1.5, through: 4.0, by: 1.0 / 60.0) {
         let rect = walkCamera.cameraRect(at: t)
-        guard rect.width < 0.999 else { continue }
-        zoomedTicks += 1
-        if !rectContains(rect, x: 1700.0 / 1920.0, y: 900.0 / 1080.0) { cursorOutTicks += 1 }
+        if rect.width > 0.999 || !rectContains(rect, x: 400.0 / 1920.0, y: 300.0 / 1080.0) { fieldOutTicks += 1 }
     }
-    check(zoomedTicks > 120, "#127 Clicks: session stays zoomed while typing (zoomed ticks \(zoomedTicks))")
-    check(rectContains(walkCamera.cameraRect(at: 3.5), x: 1700.0 / 1920.0, y: 900.0 / 1080.0), "#127 Clicks: camera re-framed on the cursor after > 1 s out")
-    check(Double(cursorOutTicks) <= 1.6 * 60.0, "#127 Clicks: cursor out of frame only until the re-frame (\(cursorOutTicks) ticks)")
+    check(fieldOutTicks == 0, "#127 Clicks: typed-into field stays zoomed and in frame while typing (\(fieldOutTicks) ticks out)")
 
-    //    After the last action, the camera zooms out as soon as the cursor leaves the held shot, but
-    //    never sooner than ~0.9 s after that action.
-    for (leaveAt, expectedEnd) in [(1.3, 1.9), (2.0, 2.0)] {
+    //    After the last action, the camera zooms out once the cursor has left the held shot for 0.25 s,
+    //    never sooner than ~0.9 s after that action (the smoothed cursor leaves a little before 2.0).
+    for (leaveAt, expectedEnd) in [(1.3, 1.9), (2.0, 2.2)] {
         let leaveAfterClick = makeTestLog(
             duration: 10.0,
             cursorSamples: parkedCursorSamples([(0.0, 400, 300), (leaveAt, 1700, 900)], duration: 10.0),
@@ -2201,21 +2196,98 @@ private func testPlannerLogicIssue127() {
         check(rect.zoomLevel >= 1.2 && rectContains(rect, x: 1700.0 / 1920.0, y: 900.0 / 1080.0), "#127 Clicks gap \(gap): next click zoomed and in frame")
     }
 
-    // 11. Double-click shortly after another click: no camera move during the double-click.
-    let dblAfterClick = makeTestLog(
-        duration: 8.0,
+    // 11. Real double-click (press with clickCount 1, then 2) shortly after another click: the
+    //     tighter double-click shot is skipped when it can't settle, so the camera does not move
+    //     between the two presses.
+    for (x, y) in [(1100.0, 700.0), (1750.0, 950.0)] {
+        let dblAfterClick = makeTestLog(
+            duration: 8.0,
+            events: [
+                .mouseDown(t: 1.0, x: 150, y: 150, button: .left, clickCount: 1, inside: true),
+                .mouseDown(t: 2.0, x: x, y: y, button: .left, clickCount: 1, inside: true),
+                .mouseDown(t: 2.2, x: x, y: y, button: .left, clickCount: 2, inside: true),
+            ]
+        )
+        for (name, cfg) in [("follow", follow), ("clicks", clicks)] {
+            let camera = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: ZoomPlanner.plan(log: dblAfterClick, config: cfg), cursorSamples: [])
+            let first = camera.cameraRect(at: 2.0)
+            let second = camera.cameraRect(at: 2.2)
+            let still = abs(first.width - second.width) < 0.002
+            check(still && rectContains(second, x: x / 1920.0, y: y / 1080.0),
+                  "#127 \(name): no zoom change between the presses of a double-click at (\(x), \(y)) 1 s after a click (\(first) → \(second))")
+        }
+    }
+
+    // 12. Clicks: one stray cursor sample after typing does not end the hold.
+    let strayLog = makeTestLog(
+        duration: 12.0,
+        cursorSamples: parkedCursorSamples([(0.0, 960, 540), (6.5, 1850, 1000), (6.6, 960, 540)], duration: 12.0),
+        events: [.mouseDown(t: 1.0, x: 960, y: 540, button: .left, clickCount: 1, inside: true)]
+            + stride(from: 1.2, through: 5.0, by: 0.2).map { RecordingEventLog.InputEvent.keyDown(t: $0) }
+    )
+    let straySegs = ZoomPlanner.plan(log: strayLog, config: clicks)
+    check(straySegs.count == 1 && (straySegs.first?.endTime ?? 0) >= 8.0,
+          "#127 Clicks: 0.1 s graze after typing keeps the typing hold (segments \(straySegs.map { ($0.startTime, $0.endTime) }))")
+
+    // 13. Follow: motion already going on when a bridging click lands keeps the span open to its end.
+    let bridgeMotion = makeTestLog(
+        duration: 10.0,
+        cursorSamples: stride(from: 0.0, through: 10.0, by: 1.0 / 60.0).map { t in
+            .init(t: t, x: 400 + 900 * min(max((t - 2.6) / 1.8, 0.0), 1.0), y: 500, inside: true)
+        },
         events: [
-            .mouseDown(t: 1.0, x: 150, y: 150, button: .left, clickCount: 1, inside: true),
-            .mouseDown(t: 2.0, x: 1100, y: 700, button: .left, clickCount: 2, inside: true),
+            .mouseDown(t: 1.0, x: 400, y: 500, button: .left, clickCount: 1, inside: true),
+            .mouseDown(t: 2.9, x: 400 + 900 * (0.3 / 1.8), y: 500, button: .left, clickCount: 1, inside: true),
+        ]
+    )
+    let bridgeSegs = ZoomPlanner.plan(log: bridgeMotion, config: follow)
+    check(bridgeSegs.count == 1 && (bridgeSegs.last?.endTime ?? 0) >= 4.4 + 0.8 - 0.05,
+          "#127 Follow: motion overlapping a bridging click extends the span (segments \(bridgeSegs.map { ($0.startTime, $0.endTime) }))")
+
+    // 14. Follow: a far second click <= 1 s after the opening click is framed (one wider shot or
+    //     both at the wide level), like Clicks only's short-gap rule.
+    for zoomLevel in [1.8, 2.5] {
+        let cfg = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: zoomLevel, style: .follow)
+        var offFrame = 0
+        let pairs: [(Double, Double, Double, Double, Double)] = [
+            (300, 250, 1500, 800, 0.5), (1600, 200, 400, 850, 0.8), (250, 900, 1450, 300, 1.0),
+            (1700, 900, 600, 200, 0.4), (900, 150, 1000, 950, 0.7), (200, 540, 1700, 540, 0.9),
+        ]
+        for (x1, y1, x2, y2, gap) in pairs {
+            let t1 = 2.0, t2 = 2.0 + gap
+            let log = makeTestLog(
+                duration: 9.0,
+                cursorSamples: stride(from: 0.0, through: 9.0, by: 1.0 / 60.0).map { t in
+                    let u = min(max((t - (t2 - 0.25)) / 0.2, 0.0), 1.0)
+                    return .init(t: t, x: x1 + (x2 - x1) * u, y: y1 + (y2 - y1) * u, inside: true)
+                },
+                events: [
+                    .mouseDown(t: t1, x: x1, y: y1, button: .left, clickCount: 1, inside: true),
+                    .mouseDown(t: t2, x: x2, y: y2, button: .left, clickCount: 1, inside: true),
+                ]
+            )
+            let camera = ZoomCameraTimeline(duration: 9.0, videoSize: size, segments: ZoomPlanner.plan(log: log, config: cfg), cursorSamples: [])
+            for (t, x, y) in [(t1, x1, y1), (t2, x2, y2)] {
+                let rect = camera.cameraRect(at: t)
+                if rect.width < 0.999 && !rectContains(rect, x: x / 1920.0, y: y / 1080.0) { offFrame += 1 }
+            }
+        }
+        // main and the planner before this rule: 5 of these 6 second clicks off frame.
+        check(offFrame <= 2, "#127 Follow \(zoomLevel)x: far second click right after the opening click stays in frame (\(offFrame)/\(pairs.count * 2) off)")
+    }
+
+    // 15. Press-and-hold: the hold after a click counts from the release.
+    let pressHold = makeTestLog(
+        duration: 10.0,
+        cursorSamples: parkedCursorSamples([(0.0, 600, 400)], duration: 10.0),
+        events: [
+            .mouseDown(t: 1.0, x: 600, y: 400, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 3.0, x: 600, y: 400, button: .left, inside: true),
         ]
     )
     for (name, cfg) in [("follow", follow), ("clicks", clicks)] {
-        let camera = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: ZoomPlanner.plan(log: dblAfterClick, config: cfg), cursorSamples: [])
-        let settled = camera.cameraRect(at: 2.0 - 0.18)
-        let atClick = camera.cameraRect(at: 2.0)
-        let still = abs(settled.x - atClick.x) < 0.002 && abs(settled.y - atClick.y) < 0.002 && abs(settled.width - atClick.width) < 0.002
-        check(still && rectContains(atClick, x: 1100.0 / 1920.0, y: 700.0 / 1080.0),
-              "#127 \(name): camera settled and in frame at a double-click 1 s after a click (\(settled) → \(atClick))")
+        let end = ZoomPlanner.plan(log: pressHold, config: cfg).last?.endTime ?? 0
+        check(end >= 3.0 + 1.0, "#127 \(name): press held 2 s stays zoomed after the release (ends \(end))")
     }
 }
 
@@ -3984,8 +4056,6 @@ private func testShotCameraIssue43() throws {
         /// #41 wants topbar Clicks only at full frame inside 10.5–12.0 between two sessions (trigger gap
         /// 8.49 -> 12.41 = 3.9 s), which the baked 3 s pump window counts as one; every other case is 0.
         var clicksBakedPumps = 0
-        /// Follow cursor-in-view floor (share of zoomed time).
-        var followCursorInViewMin = 95.0
     }
     let expectations: [Expectation] = [
         Expectation(fixture: "topbar-hover-nav-26s", maxMoves: 13, followZoomIns: 1, clicksZoomIns: 2, clicksBakedPumps: 1),
@@ -4028,7 +4098,7 @@ private func testShotCameraIssue43() throws {
                   "\(label): camera still at >= 90% of clicks (\(m.clicksStill)/\(m.totalInsideClicks))")
             check(m.clicksInFrame == m.totalInsideClicks, "\(label): every click in frame with 5% margin (\(m.clicksInFrame)/\(m.totalInsideClicks))")
             if style == .follow {
-                check(baked.cursorInViewPercent >= exp.followCursorInViewMin, "\(label): cursor in view >= \(exp.followCursorInViewMin)% of zoomed time (got \(baked.cursorInViewPercent)%)")
+                check(baked.cursorInViewPercent >= 95.0, "\(label): cursor in view >= 95% of zoomed time (got \(baked.cursorInViewPercent)%)")
             }
             if let maxMoves = exp.maxMoves {
                 check(m.moves.count <= maxMoves, "\(label): moves <= \(maxMoves) (got \(m.moves.count))")
