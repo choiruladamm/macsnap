@@ -68,7 +68,8 @@ private func generateSyntheticMP4(
     fps: Int,
     frameCount: Int,
     includeAudioTone: Bool = false,
-    renderWorkspacePattern: Bool = false
+    renderWorkspacePattern: Bool = false,
+    renderMovingBand: Bool = false
 ) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
     let videoSettings: [String: Any] = [
@@ -208,13 +209,19 @@ private func generateSyntheticMP4(
                                 }
                             } else {
                                 let shade = UInt8((nextVideoFrame * 7) % 255)
+                                // Optional bright band that jumps three tenths across per frame, so adjacent
+                                // frames look clearly different in a zoomed filmstrip (a one-tenth step roughly
+                                // matches the tile step and reads as a static stripe pattern).
+                                let bandWidth = max(1, width / 10)
+                                let bandMinX = ((nextVideoFrame * 3) % 10) * bandWidth
                                 for y in 0..<height {
                                     let rowStart = y * dstBytesPerRow
                                     for x in 0..<width {
                                         let offset = rowStart + x * 4
-                                        dst[offset + 0] = shade
-                                        dst[offset + 1] = 120
-                                        dst[offset + 2] = 200
+                                        let inBand = renderMovingBand && x >= bandMinX && x < bandMinX + bandWidth
+                                        dst[offset + 0] = inBand ? 70 : shade
+                                        dst[offset + 1] = inBand ? 200 : 120
+                                        dst[offset + 2] = inBand ? 250 : 200
                                         dst[offset + 3] = 255
                                     }
                                 }
@@ -12839,6 +12846,525 @@ private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
     print("  Saved #78 editor layout screenshots to \(screenshotDir.path(percentEncoded: false))")
 }
 
+// MARK: - Issue #105: timeline zoom + separable trim handles
+
+/// Which tenth of the frame width holds the bright moving band drawn by `renderMovingBand` clips.
+private func brightBandDecile(_ image: CGImage) -> Int {
+    let width = 100
+    let height = 10
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+    let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+        guard let context = CGContext(
+            data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+    guard drawn else { return -1 }
+    // Band is yellow (high G, low B); the background is purple (low G, high B).
+    var best = (decile: -1, score: Int.min)
+    for decile in 0..<10 {
+        var score = 0
+        for x in (decile * 10 + 2)..<(decile * 10 + 8) {
+            for y in 0..<height {
+                let offset = (y * width + x) * 4
+                score += Int(pixels[offset + 1]) - Int(pixels[offset + 2])
+            }
+        }
+        if score > best.score { best = (decile, score) }
+    }
+    return best.decile
+}
+
+private func testTimelineZoomAndTrimHandlesIssue105(screenshotDir: URL?) async throws {
+    print("Running testTimelineZoomAndTrimHandlesIssue105...")
+    typealias Geo = RecordingTimelineZoomGeometry
+
+    // 1. Repro: the pre-#105 layout put both handles inside the range (start at startX, end at endX − 12),
+    //    so any range narrower than two handles overlapped and the end handle covered the start handle.
+    do {
+        let trackWidth = 780.0
+        let duration = 600.0
+        let startX = Geo.x(forTime: 240.0, totalDuration: duration, contentWidth: trackWidth)
+        let endX = Geo.x(forTime: 240.0 + RecordingTrimRange.minDurationSeconds, totalDuration: duration, contentWidth: trackWidth)
+        let legacyStartMinX = min(max(0, startX), max(0, trackWidth - 24))
+        let legacyEndMinX = min(max(12, endX - 12), max(12, trackWidth - 12))
+        check(legacyStartMinX + 12 > legacyEndMinX, "#105 repro: legacy handles overlap on a 0.25 s trim of a 10 min clip")
+
+        let layout = Geo.trimHandleLayout(startX: startX, endX: endX, trackWidth: trackWidth)
+        check(layout.startMaxX <= layout.endMinX + 1e-9, "#105: handles no longer overlap on a tiny trim (\(layout))")
+        check(layout.startMaxX <= startX + 1e-9 && layout.endMinX >= endX - 1e-9, "#105: handles sit outside the trimmed range")
+    }
+
+    // 2. Sweep: handles never overlap, stay inside the track, keep full width when the track allows.
+    do {
+        var violations = 0
+        for trackWidth in [24.0, 30.0, 100.0, 400.0, 780.0, 2400.0] {
+            let steps = 40
+            for i in 0...steps {
+                for j in i...steps {
+                    let startX = Double(i) / Double(steps) * trackWidth
+                    let endX = Double(j) / Double(steps) * trackWidth
+                    let layout = Geo.trimHandleLayout(startX: startX, endX: endX, trackWidth: trackWidth)
+                    if layout.startMinX < -1e-9 || layout.endMaxX > trackWidth + 1e-9
+                        || layout.startMaxX > layout.endMinX + 1e-9 || layout.width != Geo.trimHandleWidth {
+                        violations += 1
+                    }
+                }
+            }
+        }
+        check(violations == 0, "#105: trim handle layout sweep has no overlap/out-of-track cases (got \(violations))")
+        let full = Geo.trimHandleLayout(startX: 0, endX: 780, trackWidth: 780)
+        check(full.startMinX == 0 && full.endMinX == 768, "#105: untrimmed clip keeps handles at the track edges")
+        let tiny = Geo.trimHandleLayout(startX: 10, endX: 12, trackWidth: 20)
+        check(tiny.startMaxX <= tiny.endMinX && tiny.endMaxX <= 20, "#105: track narrower than two handles splits the width")
+    }
+
+    // 3. Short 1.5 s clip through the model: min trim holds, both handles separate and grabbable at Fit and zoomed.
+    do {
+        let masterURL = FileManager.default.temporaryDirectory.appending(path: "Site walkthrough-\(UUID().uuidString).mp4")
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { model.tearDown(undoManager: undoManager) }
+        model.configureForTesting(duration: 1.5)
+        model.beginInteractiveEdit()
+        model.previewTrimStart(0.7)
+        model.previewTrimEnd(0.71)
+        model.commitInteractiveEdit(actionName: "Trim", undoManager: undoManager)
+        checkApprox(model.trimRange.duration, RecordingTrimRange.minDurationSeconds, tolerance: 1e-6, "#105: minimum trim length still holds on a 1.5 s clip")
+        check(model.maxTimelineZoom == 1.5, "#105: 1.5 s clip zooms to at most 1 s visible (max \(model.maxTimelineZoom))")
+        for (viewport, zoom) in [(120.0, 1.0), (780.0, 1.0), (780.0, 1.5)] {
+            let content = Geo.contentWidth(viewportWidth: viewport, zoom: zoom)
+            let startX = Geo.x(forTime: model.trimRange.startTime, totalDuration: model.totalDuration, contentWidth: content)
+            let endX = Geo.x(forTime: model.trimRange.endTime, totalDuration: model.totalDuration, contentWidth: content)
+            let layout = Geo.trimHandleLayout(startX: startX, endX: endX, trackWidth: content)
+            check(layout.startMaxX <= layout.endMinX + 1e-9, "#105: 1.5 s clip handles separate at viewport \(viewport) zoom \(zoom)")
+            // Each handle's centre resolves to itself (the end handle no longer covers the start handle).
+            let startCentre = layout.startMinX + layout.width * 0.5
+            check(!(startCentre >= layout.endMinX && startCentre <= layout.endMaxX), "#105: start handle centre is not under the end handle")
+        }
+    }
+
+    // 4. time → x → time round trips at several zoom levels; tracks share one content width so they align.
+    do {
+        var maxError = 0.0
+        var monotonic = true
+        for duration in [1.5, 30.0, 600.0, 3600.0] {
+            let zooms = [1.0, 2.0, 8.0, 37.5, Geo.maxZoom(totalDuration: duration)]
+            for zoom in zooms {
+                let clampedZoom = Geo.clampedZoom(zoom, totalDuration: duration)
+                let content = Geo.contentWidth(viewportWidth: 780, zoom: clampedZoom)
+                var previousX = -1.0
+                for k in 0...200 {
+                    let t = duration * Double(k) / 200.0
+                    let x = Geo.x(forTime: t, totalDuration: duration, contentWidth: content)
+                    let back = Geo.time(forX: x, totalDuration: duration, contentWidth: content)
+                    maxError = max(maxError, abs(back - t))
+                    if x <= previousX { monotonic = false }
+                    previousX = x
+                }
+                checkApprox(Geo.x(forTime: duration, totalDuration: duration, contentWidth: content), content, "#105: clip end maps to content end (d \(duration), zoom \(clampedZoom))")
+                // One visible viewport spans duration / zoom seconds.
+                let visible = Geo.time(forX: 780, totalDuration: duration, contentWidth: content)
+                checkApprox(visible, duration / clampedZoom, tolerance: 1e-9, "#105: viewport shows duration/zoom seconds (d \(duration), zoom \(clampedZoom))")
+            }
+        }
+        check(maxError < 1e-9, "#105: time→x→time round trip error < 1e-9 s at all zooms (got \(maxError))")
+        check(monotonic, "#105: x is strictly increasing in time at all zooms")
+        checkApprox(Geo.time(forX: -50, totalDuration: 10, contentWidth: 500), 0, "#105: x before content clamps to 0 s")
+        checkApprox(Geo.time(forX: 900, totalDuration: 10, contentWidth: 500), 10, "#105: x past content clamps to the end")
+    }
+
+    // 5. Zoom limits and model actions (⌘+ / ⌘− / Fit).
+    do {
+        check(Geo.maxZoom(totalDuration: 600) == 600, "#105: 10 min clip zooms down to 1 s visible")
+        check(Geo.maxZoom(totalDuration: 0.8) == 1, "#105: sub-second clip cannot zoom")
+        check(Geo.clampedZoom(0.25, totalDuration: 600) == 1, "#105: zoom never below Fit")
+        check(Geo.clampedZoom(.nan, totalDuration: 600) == 1, "#105: NaN zoom resets to Fit")
+        let model = RecordingEditorModel(
+            masterVideoURL: FileManager.default.temporaryDirectory.appending(path: "Quarterly report-\(UUID().uuidString).mp4"),
+            persistsToDisk: false
+        )
+        defer { model.tearDown() }
+        model.configureForTesting(duration: 600)
+        check(model.timelineZoom == 1 && !model.canZoomTimelineOut && model.canZoomTimelineIn, "#105: new editor starts at Fit")
+        model.zoomTimelineIn()
+        model.zoomTimelineIn()
+        check(model.timelineZoom == 4, "#105: two ⌘+ steps zoom to 4× (got \(model.timelineZoom))")
+        model.zoomTimelineOut()
+        check(model.timelineZoom == 2, "#105: ⌘− halves the zoom")
+        for _ in 0..<20 { model.zoomTimelineIn() }
+        check(model.timelineZoom == 600 && !model.canZoomTimelineIn, "#105: ⌘+ stops at max zoom")
+        model.fitTimeline()
+        check(model.timelineZoom == 1, "#105: Fit resets to the whole clip")
+        model.setTimelineZoom(300)
+        model.configureForTesting(duration: 30)
+        check(model.timelineZoom == 30, "#105: shorter clip re-clamps zoom (got \(model.timelineZoom))")
+    }
+
+    // 6. Playhead follow pages once per viewport, anchoring keeps a time under the same x, ruler ticks adapt.
+    do {
+        check(Geo.followOffset(playheadX: 400, offset: 0, viewportWidth: 780, contentWidth: 6240) == nil, "#105: visible playhead does not scroll")
+        check(Geo.followOffset(playheadX: 400, offset: 0, viewportWidth: 780, contentWidth: 780) == nil, "#105: Fit never scrolls")
+        if let paged = Geo.followOffset(playheadX: 770, offset: 0, viewportWidth: 780, contentWidth: 6240) {
+            checkApprox(paged, 770 - 78, "#105: playhead near the trailing edge pages it to 10% from the leading edge")
+        } else {
+            check(false, "#105: playhead near the trailing edge pages")
+        }
+        checkApprox(Geo.followOffset(playheadX: 6239, offset: 0, viewportWidth: 780, contentWidth: 6240) ?? -1, 6240 - 780, "#105: paging clamps to the content end")
+        checkApprox(Geo.followOffset(playheadX: 100, offset: 3000, viewportWidth: 780, contentWidth: 6240) ?? -1, 22, "#105: playhead behind the viewport pages back")
+
+        for (duration, zoom) in [(600.0, 1.0), (600.0, 16.0), (600.0, 600.0), (30.0, 4.0)] {
+            let content = Geo.contentWidth(viewportWidth: 780, zoom: zoom)
+            let anchorTime = duration * 0.37
+            let offset = Geo.offset(keeping: anchorTime, atViewportX: 300, totalDuration: duration, contentWidth: content, viewportWidth: 780)
+            if zoom > 1 {
+                checkApprox(Geo.time(forX: offset + 300, totalDuration: duration, contentWidth: content), anchorTime, tolerance: 1e-9, "#105: zoom anchor keeps time under the same x (zoom \(zoom))")
+            } else {
+                check(offset == 0, "#105: Fit anchor offset is 0")
+            }
+            let interval = Geo.rulerTickInterval(totalDuration: duration, contentWidth: content)
+            let spacing = interval / duration * content
+            check(spacing >= Geo.minRulerTickSpacing - 1e-9, "#105: ruler ticks ≥ 95 pt apart (d \(duration), zoom \(zoom), \(interval) s)")
+        }
+        check(Geo.rulerTickInterval(totalDuration: 600, contentWidth: 780) == 120, "#105: 10 min at Fit labels every 2 min")
+        check(Geo.rulerTickInterval(totalDuration: 600, contentWidth: 780 * 600) == 0.2, "#105: max zoom labels every 0.2 s")
+
+        for content in [1.0, 511.0, 780.0, 6240.0, 468_000.0] {
+            let tiles = Geo.tiles(contentWidth: content, maxTileWidth: 512)
+            checkApprox(Double(tiles.count) * tiles.width, content, tolerance: 1e-6, "#105: tiles cover content width \(content) exactly")
+            check(tiles.width <= 512 + 1e-9, "#105: tiles never exceed max width")
+        }
+        check(Geo.visibleTileRange(tileCount: 100, tileWidth: 500, windowMinX: 10_240, windowMaxX: 11_776) == 20..<24, "#105: only tiles under the visible window are built")
+        check(Geo.visibleTileRange(tileCount: 3, tileWidth: 500, windowMinX: 0, windowMaxX: 0) == 0..<3, "#105: before scroll geometry the leading tiles draw")
+        check(Geo.visibleTileRange(tileCount: 10, tileWidth: 500, windowMinX: 9_000, windowMaxX: 99_000) == 10..<10, "#105: window past content builds no tiles")
+        let window = RecordingTimelineVisibleWindow()
+        window.update(offset: 10_000, viewportWidth: 780)
+        check(window.minX <= 10_000 - 390 && window.maxX >= 10_000 + 780 + 390, "#105: visible window covers the viewport plus overscan")
+        let before = (window.minX, window.maxX)
+        window.update(offset: 10_004, viewportWidth: 780)
+        check(window.minX == before.0 && window.maxX == before.1, "#105: small scrolls inside a quantum keep the same window")
+        check(RecordingTimelineAudioWaveformView.resampledAmplitude([0, 1], at: 0.5) == 0.5, "#105: waveform resample interpolates between buckets")
+        checkApprox(RecordingTimelineAudioWaveformView.resampledAmplitude([0.2, 1], at: 0.0), Double(Float(0.2)), "#105: waveform resample clamps at clip start")
+        check(RecordingTimelineAudioWaveformView.resampledAmplitude([0.2, 1], at: 1.0) == 1.0, "#105: waveform resample clamps at clip end")
+    }
+
+    // 6b. Fix round: playhead follow respects manual scrolls; Fit filmstrip never repeats; zoom readout.
+    do {
+        // 8× on a 60 s clip at a 780 pt viewport: content 6240 pt, 7.5 s visible.
+        let content = 6240.0
+        var follow = RecordingTimelinePlayheadFollow()
+        func tick(_ t: Double, playing: Bool = true, offset: Double) -> Double? {
+            follow.offset(forPlayheadTime: t, isPlaying: playing, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content)
+        }
+        _ = tick(10.0, offset: 1040)
+        follow.userScrollBegan()
+        follow.userScrollEnded()
+        // User scrolled to the end (offset 5460); playback ticks at ~10 s must not yank the view back.
+        var yanked = false
+        for k in 1...60 where tick(10.0 + Double(k) / 30.0, offset: 5460) != nil { yanked = true }
+        check(!yanked && follow.isSuspended, "#105 S1: playback ticks don't undo a manual scroll")
+        // Playhead reaches the viewport (offset 5460 = 52.5 s) after the scroll ended: follow resumes.
+        _ = tick(53.0, offset: 5460)
+        check(!follow.isSuspended, "#105 S1: follow resumes once the playhead is back in view")
+
+        // M1: a gradual scroll (40 pt per 30 Hz tick, the reviewer's harness) that starts with the playhead
+        // visible and then pushes it off screen must never be yanked back, in either direction.
+        for direction in [1.0, -1.0] {
+            var gradual = RecordingTimelinePlayheadFollow()
+            var offset = 2600.0 // playhead at 30 s = x 3120, visible
+            var playhead = 30.0
+            _ = gradual.offset(forPlayheadTime: playhead, isPlaying: true, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content)
+            gradual.userScrollBegan()
+            var yanks = 0
+            for _ in 0..<30 {
+                offset = min(max(0, offset + 40 * direction), content - 780)
+                playhead += 1.0 / 30.0
+                if gradual.offset(forPlayheadTime: playhead, isPlaying: true, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content) != nil {
+                    yanks += 1
+                }
+            }
+            check(yanks == 0 && gradual.isSuspended, "#105 M1: gradual scroll \(direction > 0 ? "forward" : "back") past the playhead is not undone (yanks \(yanks))")
+            // Momentum ends with the playhead off screen: still no yank.
+            gradual.userScrollEnded()
+            playhead += 1.0 / 30.0
+            check(gradual.offset(forPlayheadTime: playhead, isPlaying: true, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content) == nil,
+                  "#105 M1: scroll ending off the playhead keeps the user's position (\(direction > 0 ? "forward" : "back"))")
+        }
+        // While still scrolling, the playhead being visible does not resume following.
+        var scrolling = RecordingTimelinePlayheadFollow()
+        scrolling.userScrollBegan()
+        _ = scrolling.offset(forPlayheadTime: 30, isPlaying: true, totalDuration: 60, offset: 2600, viewportWidth: 780, contentWidth: content)
+        check(scrolling.isSuspended, "#105 M1: a visible playhead mid-scroll doesn't resume follow")
+
+        follow.userScrollBegan()
+        check(tick(30.0, offset: 0) != nil && !follow.isSuspended, "#105 S1: a seek jump while playing resumes follow and pages")
+        follow.userScrollBegan()
+        check(tick(30.05, playing: false, offset: 5460) != nil, "#105 S1: a step while paused resumes follow")
+        follow.userScrollBegan()
+        follow.playbackDidStart()
+        check(!follow.isSuspended, "#105 S1: starting playback resumes follow")
+
+        for viewport in [560.0, 780.0, 1430.0, 2000.0] {
+            let maxTile = Geo.filmstripMaxTileWidth(trackHeight: 48, viewportWidth: viewport, thumbnailCount: 14)
+            let tiles = Geo.tiles(contentWidth: viewport, maxTileWidth: maxTile)
+            check(tiles.count <= 14, "#105 N3: Fit at \(viewport) pt builds ≤ 14 tiles for 14 thumbnails (got \(tiles.count))")
+            check(!Geo.needsDenseFilmstripFrames(tileCount: tiles.count, thumbnailCount: 14), "#105 N3: Fit needs no extra frames at \(viewport) pt")
+            let indices = (0..<tiles.count).map { index in
+                Int(Geo.filmstripFrameTime(tileIndex: index, tileCount: tiles.count, totalDuration: 600) / 600 * 14)
+            }
+            check(Set(indices).count == indices.count, "#105 N3: Fit tiles at \(viewport) pt never repeat a thumbnail")
+        }
+        let zoomedTiles = Geo.tiles(contentWidth: 1430 * 64, maxTileWidth: Geo.filmstripMaxTileWidth(trackHeight: 48, viewportWidth: 1430, thumbnailCount: 14))
+        check(Geo.needsDenseFilmstripFrames(tileCount: zoomedTiles.count, thumbnailCount: 14), "#105 S2: 64× zoom needs per-tile frames")
+
+        check(RecordingTimelineZoomControlsView.zoomLabel(1) == "1×", "#105: zoom readout 1×")
+        check(RecordingTimelineZoomControlsView.zoomLabel(2.5) == "2.5×", "#105: zoom readout 2.5×")
+        check(RecordingTimelineZoomControlsView.zoomLabel(64) == "64×", "#105: zoom readout 64×")
+        check(RecordingTimelineZoomControlsView.zoomLabel(600) == "600×", "#105: zoom readout 600×")
+        check(RecordingTimelineZoomControlsView.zoomLabel(.nan) == "1×", "#105: zoom readout NaN")
+    }
+
+    // 7. Zoomed playback on a real 60 s fixture: only the playhead re-renders per frame; the timeline pages a
+    //    few times; zoom steps reuse the generated thumbnails and waveform.
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appending(path: "macsnap-issue105-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+    #if MACSNAP_RENDER_METRICS
+    do {
+        let (masterURL, _, previewImage) = try await make60s1080pEditorFixture(in: tempDir)
+        let model = RecordingEditorModel(masterVideoURL: masterURL, persistsToDisk: false)
+        defer { model.tearDown() }
+        await model.load()
+        for _ in 0..<200 where model.isLoadingMedia {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        check(model.waveformStatus == .loaded && !model.thumbnails.isEmpty, "#105: fixture media loaded")
+        let thumbnailsBefore = model.thumbnails
+        let waveformBefore = model.waveformSamples
+
+        let size = CGSize(width: 1200, height: 760)
+        let hostingView = NSHostingView(rootView: RecordingEditorWorkspaceView(
+            model: model,
+            previewSnapshotImage: previewImage,
+            isInspectorVisible: true
+        ).frame(width: size.width, height: size.height))
+        hostingView.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hostingView
+        defer { window.contentView = nil; window.close() }
+        func pumpFrame() {
+            hostingView.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date.now.addingTimeInterval(0.0005))
+            hostingView.layoutSubtreeIfNeeded()
+        }
+        for _ in 0..<5 { pumpFrame() }
+
+        model.seek(to: 1.5, exact: true)
+        pumpFrame()
+        for _ in 0..<3 {
+            model.zoomTimelineIn()
+            pumpFrame()
+        }
+        check(model.timelineZoom == 8, "#105: zoomed to 8× for playback")
+        check(
+            model.thumbnails.count == thumbnailsBefore.count && zip(model.thumbnails, thumbnailsBefore).allSatisfy { $0 === $1 },
+            "#105: zoom steps reuse the generated thumbnails (no regeneration)"
+        )
+        check(model.waveformSamples == waveformBefore, "#105: zoom steps reuse the waveform envelope")
+        check(!model.isLoadingMedia, "#105: zoom steps start no media generation")
+
+        model.handlePeriodicTimeUpdate(seconds: 1.5, rate: 1.0)
+        pumpFrame()
+        RecordingEditorRenderMetrics.reset()
+        for tick in 1...300 {
+            model.handlePeriodicTimeUpdate(seconds: 1.5 + Double(tick) / 30.0, rate: 1.0)
+            pumpFrame()
+        }
+        let pages = RecordingEditorRenderMetrics.timelineBody
+        check(RecordingEditorRenderMetrics.timelinePlayheadBody <= 300 + pages, "#105: zoomed playback updates the playhead once per frame plus once per page turn (got \(RecordingEditorRenderMetrics.timelinePlayheadBody), pages \(pages))")
+        check(pages >= 1 && pages <= 4, "#105: 10 s zoomed playback (7.5 s visible) pages the timeline a few times, not per frame (got \(pages))")
+        check(RecordingEditorRenderMetrics.timelineRulerBody <= pages, "#105: ruler re-renders only on page turns (got \(RecordingEditorRenderMetrics.timelineRulerBody))")
+        check(RecordingEditorRenderMetrics.timelineVideoStripBody <= pages, "#105: filmstrip re-renders only on page turns (got \(RecordingEditorRenderMetrics.timelineVideoStripBody))")
+        check(RecordingEditorRenderMetrics.transportBarBody == 0, "#105: zoomed playback does not re-render the transport bar")
+        check(RecordingEditorRenderMetrics.workspaceBody == 0, "#105: zoomed playback does not re-render the workspace")
+    }
+    #endif
+
+    // 7b. S2: a zoomed viewport on a 10 min clip with changing content gets its own frame per visible tile.
+    let changingURL = tempDir.appending(path: "Quarterly report walkthrough.mp4")
+    try await generateSyntheticMP4(at: changingURL, width: 640, height: 360, fps: 1, frameCount: 600, includeAudioTone: true, renderMovingBand: true)
+    do {
+        let viewport = 1430.0
+        let content = viewport * 64
+        let maxTile = Geo.filmstripMaxTileWidth(trackHeight: 48, viewportWidth: viewport, thumbnailCount: 14)
+        let tiles = Geo.tiles(contentWidth: content, maxTileWidth: maxTile)
+        let offset = Geo.offset(keeping: 312, atViewportX: viewport / 2, totalDuration: 600, contentWidth: content, viewportWidth: viewport)
+        let window = RecordingTimelineVisibleWindow()
+        window.update(offset: offset, viewportWidth: viewport)
+        let visible = Geo.visibleTileRange(tileCount: tiles.count, tileWidth: tiles.width, windowMinX: window.minX, windowMaxX: window.maxX)
+        let times = visible.map { Geo.filmstripFrameTime(tileIndex: $0, tileCount: tiles.count, totalDuration: 600) }
+        check(Set(times.map { Int(($0 * 1000).rounded()) }).count == times.count, "#105 S2: each visible tile asks for a distinct frame time")
+        check(times.count >= 16 && times.count <= RecordingTimelineFrameCache.countLimit, "#105 S2: only visible tiles (+overscan) are requested (got \(times.count))")
+        let frameCache = RecordingTimelineFrameCache()
+        let request = RecordingTimelineFrameCache.Request(
+            url: changingURL,
+            times: times,
+            tolerance: 600.0 / Double(tiles.count) * 0.5,
+            maxPixelSize: CGSize(width: tiles.width * 2, height: 96)
+        )
+        // A fling: the visible window moves every few ms (20 superseded requests for tiles that scrolled out),
+        // then settles. The debounce + serialized batches decode only the settled tiles.
+        let flingTimes: [[Double]] = (0..<20).map { step in (0..<5).map { Double(step * 5 + $0) + 1.0 } }
+        for flingRequest in flingTimes {
+            frameCache.request(RecordingTimelineFrameCache.Request(url: changingURL, times: flingRequest, tolerance: 0.1, maxPixelSize: CGSize(width: 170, height: 96)))
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        frameCache.request(request)
+        await frameCache.waitForPendingFrames()
+        check(flingTimes.joined().allSatisfy { frameCache.image(at: $0) == nil }, "#105 N-d: superseded fling requests were cancelled before decoding")
+        check(frameCache.decodeCount == times.count, "#105 S-a: a fling decodes only the settled visible tiles (\(frameCache.decodeCount) decodes for \(times.count) tiles)")
+        let images = times.compactMap { frameCache.image(at: $0) }
+        check(images.count == times.count, "#105 S2: every visible tile got a decoded frame (\(images.count)/\(times.count))")
+        check(images.allSatisfy { $0.width <= Int(tiles.width * 2) + 1 }, "#105 S2: decoded frames are tile-sized")
+        // The clip draws a bright band that steps three tenths across per frame: tiles must show the band at
+        // different positions (different frames), not one frame with a different tint.
+        let bandPositions = images.map(brightBandDecile)
+        check(Set(bandPositions).count >= 8, "#105 S2: tiles show distinct frames, band at \(Set(bandPositions).count) positions (\(bandPositions))")
+        for (time, position) in zip(times, bandPositions) {
+            let frame = Int(time.rounded(.down))
+            if position != (frame * 3) % 10, position != ((frame + 1) * 3) % 10 {
+                check(false, "#105 S2: tile at \(time) s shows its own frame (band decile \(position), frame \(frame))")
+                break
+            }
+        }
+        frameCache.cancelAll()
+        check(frameCache.image(at: times[0]) == nil, "#105 S2: closing the editor drops cached frames")
+    }
+
+    // 8. Offscreen screenshots (light + dark): short clip handles, long clip at Fit and zoomed in, min window.
+    guard let screenshotDir else { return }
+    try fm.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+
+    let shortURL = tempDir.appending(path: "Site walkthrough.mp4")
+    try await generateSyntheticMP4(at: shortURL, width: 1280, height: 720, fps: 30, frameCount: 45, includeAudioTone: true, renderWorkspacePattern: true)
+    let longURL = tempDir.appending(path: "Quarterly report review.mp4")
+    try await generateSyntheticMP4(at: longURL, width: 1280, height: 720, fps: 1, frameCount: 600, includeAudioTone: true, renderWorkspacePattern: true)
+
+    func loadedModel(_ url: URL) async throws -> RecordingEditorModel {
+        let model = RecordingEditorModel(masterVideoURL: url, persistsToDisk: false)
+        await model.load()
+        for _ in 0..<400 where model.isLoadingMedia {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return model
+    }
+
+    let previewURL = URL(filePath: #filePath).deletingLastPathComponent()
+        .appending(path: "../docs/screenshots/recording-f8b/01-idle-full-frame.png")
+    let previewImage = CGImageSourceCreateWithURL(previewURL as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+
+    let undoManager = UndoManager()
+    undoManager.groupsByEvent = false
+    let shortModel = try await loadedModel(shortURL)
+    let longModel = try await loadedModel(longURL)
+    let changingModel = try await loadedModel(changingURL)
+    defer {
+        changingModel.tearDown(undoManager: undoManager)
+        shortModel.tearDown(undoManager: undoManager)
+        longModel.tearDown(undoManager: undoManager)
+    }
+    shortModel.beginInteractiveEdit()
+    shortModel.previewTrimStart(0.6)
+    shortModel.previewTrimEnd(0.6)
+    shortModel.commitInteractiveEdit(actionName: "Trim", undoManager: undoManager)
+    shortModel.seek(to: 0.7, exact: true)
+    shortModel.selectTrim()
+
+    let minSize = CGSize(width: RecordingEditorWindow.minWindowWidth, height: RecordingEditorWindow.minWindowHeight)
+    let defaultSize = CGSize(width: RecordingEditorWindow.defaultWindowWidth, height: RecordingEditorWindow.defaultWindowHeight)
+
+    struct Shot {
+        let name: String
+        let model: RecordingEditorModel
+        let size: CGSize
+        let inspector: Bool
+        let playhead: Double
+        let zoom: Double
+        let trim: (Double, Double)?
+    }
+    let shots = [
+        Shot(name: "01-short-clip-handles-min-window", model: shortModel, size: minSize, inspector: true, playhead: 0.7, zoom: 1, trim: nil),
+        Shot(name: "02-long-clip-fit", model: longModel, size: defaultSize, inspector: true, playhead: 312, zoom: 1, trim: (45, 540)),
+        Shot(name: "03-long-clip-zoomed-in", model: longModel, size: defaultSize, inspector: true, playhead: 312, zoom: 64, trim: (45, 540)),
+        Shot(name: "04-long-clip-zoomed-min-window", model: longModel, size: minSize, inspector: false, playhead: 312, zoom: 16, trim: (45, 540)),
+        Shot(name: "05-long-clip-fit-tiny-trim", model: longModel, size: defaultSize, inspector: false, playhead: 240.1, zoom: 1, trim: (240, 240.25)),
+        Shot(name: "06-changing-clip-zoomed-frames", model: changingModel, size: defaultSize, inspector: false, playhead: 312, zoom: 64, trim: nil),
+    ]
+
+    for shot in shots {
+        if let trim = shot.trim {
+            shot.model.beginInteractiveEdit()
+            shot.model.previewTrimStart(0)
+            shot.model.previewTrimEnd(trim.1)
+            shot.model.previewTrimStart(trim.0)
+            shot.model.commitInteractiveEdit(actionName: "Trim", undoManager: undoManager)
+            shot.model.selectTrim()
+        }
+        for (suffix, appearanceName) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            shot.model.fitTimeline()
+            shot.model.seek(to: shot.playhead, exact: true)
+            let appearance = NSAppearance(named: appearanceName)
+            let hostingView = NSHostingView(rootView: RecordingEditorWorkspaceView(
+                model: shot.model,
+                previewSnapshotImage: previewImage,
+                isInspectorVisible: shot.inspector
+            )
+            .frame(width: shot.size.width, height: shot.size.height)
+            .environment(\.colorScheme, appearanceName == .darkAqua ? .dark : .light))
+            hostingView.frame = CGRect(origin: .zero, size: shot.size)
+            hostingView.appearance = appearance
+            let window = NSWindow(contentRect: hostingView.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = appearance
+            window.contentView = hostingView
+            func pump() {
+                hostingView.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date.now.addingTimeInterval(0.05))
+                hostingView.layoutSubtreeIfNeeded()
+            }
+            pump()
+            // Zoom after first layout so the timeline anchors on the playhead like ⌘+ does.
+            shot.model.setTimelineZoom(shot.zoom)
+            pump()
+            pump()
+            // Zoomed shots: suspend (not just spin the run loop) so the lazily decoded per-tile filmstrip
+            // frames can hop back to the main actor and land.
+            for _ in 0..<(shot.zoom > 1 ? 30 : 0) {
+                try await Task.sleep(for: .milliseconds(50))
+                pump()
+            }
+            guard let rep = hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds) else {
+                throw NSError(domain: "OffscreenRender", code: 1)
+            }
+            appearance?.performAsCurrentDrawingAppearance {
+                hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+            }
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                throw NSError(domain: "OffscreenRender", code: 2)
+            }
+            try png.write(to: screenshotDir.appending(path: "\(shot.name)-\(suffix).png"), options: .atomic)
+            window.contentView = nil
+            window.close()
+        }
+    }
+    print("  Saved #105 timeline zoom screenshots to \(screenshotDir.path(percentEncoded: false))")
+}
+
 #if MACSNAP_RENDER_METRICS
 @MainActor
 enum RecordingEditorRenderMetrics {
@@ -15894,6 +16420,10 @@ struct RecordingCoreTestRunner {
         if let flagIndex = args.firstIndex(of: "--save-recording-chrome-screenshots"), flagIndex + 1 < args.count {
             recordingChromeScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
+        var timelineZoomScreenshotDir: URL?
+        if let flagIndex = args.firstIndex(of: "--save-timeline-zoom-screenshots"), flagIndex + 1 < args.count {
+            timelineZoomScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
+        }
         if let flagIndex = args.firstIndex(of: "--save-polish-screenshots"), flagIndex + 1 < args.count {
             polishScreenshotDir = URL(filePath: args[flagIndex + 1], directoryHint: .isDirectory)
         }
@@ -15941,6 +16471,11 @@ struct RecordingCoreTestRunner {
             }
             if args.contains("--scroll-only") {
                 testScrollStitcherIssue95()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
+            if args.contains("--timeline-zoom-only") {
+                try await testTimelineZoomAndTrimHandlesIssue105(screenshotDir: timelineZoomScreenshotDir)
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
@@ -16002,6 +16537,7 @@ struct RecordingCoreTestRunner {
             try testZoomSegmentEditingIssue77()
             try testEditorLayoutAndPolishIssue78(screenshotDir: editorLayoutScreenshotDir)
             try await testEditorPerformanceAndWaveformIssue83()
+            try await testTimelineZoomAndTrimHandlesIssue105(screenshotDir: timelineZoomScreenshotDir)
             try await testVFRStaticScreen60FPSExportAndPreview()
             try await testRetinaSourceResolution60FPSAndTrimmedAudioExport()
             try await testRecordingPolishPermissionsHotkeyTempCleanupAndAccessibility()

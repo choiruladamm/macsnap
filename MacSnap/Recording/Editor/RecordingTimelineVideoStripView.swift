@@ -6,6 +6,8 @@ import SwiftUI
 struct RecordingTimelineVideoStripView: View {
     let model: RecordingEditorModel
     let tracksWidth: Double
+    let visibleWindow: RecordingTimelineVisibleWindow
+    let frameCache: RecordingTimelineFrameCache
     let height: Double
     let onFocusWorkspace: () -> Void
     let onUpdateSnapGuide: (Double?) -> Void
@@ -22,11 +24,66 @@ struct RecordingTimelineVideoStripView: View {
     }
 
     private var trimStartX: Double {
-        (model.trimRange.startTime / totalDuration) * tracksWidth
+        RecordingTimelineZoomGeometry.x(forTime: model.trimRange.startTime, totalDuration: totalDuration, contentWidth: tracksWidth)
     }
 
     private var trimEndX: Double {
-        (model.trimRange.endTime / totalDuration) * tracksWidth
+        RecordingTimelineZoomGeometry.x(forTime: model.trimRange.endTime, totalDuration: totalDuration, contentWidth: tracksWidth)
+    }
+
+    /// Fixed-width thumbnail tiles across the (possibly zoomed) content width, built only near the visible
+    /// window. At Fit each tile shows a base thumbnail (never repeated). Zoomed in past the base thumbnail
+    /// spacing, each visible tile gets its own frame decoded lazily by `frameCache`; the nearest base
+    /// thumbnail stays as an instant placeholder until it lands.
+    private var filmstripTiles: some View {
+        let thumbnails = model.thumbnails
+        let duration = totalDuration
+        let viewportWidth = tracksWidth / max(1.0, model.timelineZoom)
+        let url = model.masterVideoURL
+        let trackHeight = height
+        return RecordingTimelineTiledTrack(
+            window: visibleWindow,
+            contentWidth: tracksWidth,
+            maxTileWidth: RecordingTimelineZoomGeometry.filmstripMaxTileWidth(
+                trackHeight: height,
+                viewportWidth: viewportWidth,
+                thumbnailCount: thumbnails.count
+            ),
+            height: height,
+            onVisibleTilesChange: { visible, tileCount in
+                guard RecordingTimelineZoomGeometry.needsDenseFilmstripFrames(
+                    tileCount: tileCount,
+                    thumbnailCount: thumbnails.count
+                ) else {
+                    // Back to base thumbnails (e.g. Fit): stop any decode still running.
+                    frameCache.cancelPending()
+                    return
+                }
+                let tileDuration = duration / Double(tileCount)
+                let tileWidth = tracksWidth / Double(tileCount)
+                frameCache.request(RecordingTimelineFrameCache.Request(
+                    url: url,
+                    times: visible.map {
+                        RecordingTimelineZoomGeometry.filmstripFrameTime(tileIndex: $0, tileCount: tileCount, totalDuration: duration)
+                    },
+                    tolerance: tileDuration * 0.5,
+                    maxPixelSize: CGSize(width: tileWidth * 2, height: trackHeight * 2)
+                ))
+            }
+        ) { index, _, _, tileCount in
+            let frameTime = RecordingTimelineZoomGeometry.filmstripFrameTime(tileIndex: index, tileCount: tileCount, totalDuration: duration)
+            let thumbnailIndex = min(thumbnails.count - 1, max(0, Int(frameTime / duration * Double(thumbnails.count))))
+            RecordingTimelineFilmstripTileView(
+                frameCache: frameCache,
+                frameTime: frameTime,
+                usesDecodedFrame: RecordingTimelineZoomGeometry.needsDenseFilmstripFrames(
+                    tileCount: tileCount,
+                    thumbnailCount: thumbnails.count
+                ),
+                placeholder: thumbnails[thumbnailIndex]
+            )
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     private var snapThresholdSeconds: Double {
@@ -51,15 +108,7 @@ struct RecordingTimelineVideoStripView: View {
                         }
                     }
             } else {
-                ForEach(Array(model.thumbnails.enumerated()), id: \.offset) { _, image in
-                    Color.clear
-                        .overlay {
-                            Image(decorative: image, scale: 1.0)
-                                .resizable()
-                                .scaledToFill()
-                        }
-                        .clipped()
-                }
+                filmstripTiles
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: height, maxHeight: height)
@@ -86,28 +135,32 @@ struct RecordingTimelineVideoStripView: View {
                             .allowsHitTesting(false)
                     }
 
-                    // Active trim window frame
-                    let frameWidth = min(tracksWidth, max(24, trimEndX - trimStartX))
-                    let frameMinX = min(max(0, trimStartX), max(0, tracksWidth - frameWidth))
+                    // Handles sit just outside the trimmed range and never overlap (shared geometry), so both
+                    // stay grabbable on short clips or tiny trims; the yellow frame spans handle to handle.
+                    let handles = RecordingTimelineZoomGeometry.trimHandleLayout(
+                        startX: trimStartX,
+                        endX: trimEndX,
+                        trackWidth: tracksWidth
+                    )
                     RoundedRectangle(cornerRadius: 6)
                         .strokeBorder(.yellow, lineWidth: 3)
-                        .frame(width: frameWidth, height: height)
-                        .padding(.leading, frameMinX)
+                        .frame(width: max(0, handles.endMaxX - handles.startMinX), height: height)
+                        .padding(.leading, handles.startMinX)
                         .allowsHitTesting(false)
 
                     // Leading trim handle (positioned via leading padding so hit area stays aligned)
-                    trimHandle(isStart: true)
-                        .padding(.leading, min(max(0, trimStartX), max(0, tracksWidth - 24)))
+                    trimHandle(isStart: true, width: handles.width)
+                        .padding(.leading, handles.startMinX)
 
                     // Trailing trim handle
-                    trimHandle(isStart: false)
-                        .padding(.leading, min(max(12, trimEndX - 12), max(12, tracksWidth - 12)))
+                    trimHandle(isStart: false, width: handles.width)
+                        .padding(.leading, handles.endMinX)
                 }
             }
         }
     }
 
-    private func trimHandle(isStart: Bool) -> some View {
+    private func trimHandle(isStart: Bool, width: Double) -> some View {
         let isHovered = hoveredTrimHandle == isStart
         let isActive = model.isTrimSelected || (isStart ? trimStartDragOrigin != nil : trimEndDragOrigin != nil)
         return UnevenRoundedRectangle(
@@ -117,7 +170,7 @@ struct RecordingTimelineVideoStripView: View {
             topTrailingRadius: isStart ? 0 : 6
         )
         .fill(isHovered || isActive ? Color.yellow.mix(with: .orange, by: 0.25) : Color.yellow)
-        .frame(width: 12, height: height)
+        .frame(width: width, height: height)
         .overlay {
             Image(systemName: isStart ? "chevron.compact.left" : "chevron.compact.right")
                 .font(.system(size: 13, weight: .bold))
@@ -211,7 +264,9 @@ struct RecordingTimelineVideoStripView: View {
 
     private func seekToX(_ x: Double, exact: Bool = false) {
         guard tracksWidth > 1 else { return }
-        let fraction = min(max(x / tracksWidth, 0.0), 1.0)
-        model.seek(to: fraction * totalDuration, exact: exact)
+        model.seek(
+            to: RecordingTimelineZoomGeometry.time(forX: x, totalDuration: totalDuration, contentWidth: tracksWidth),
+            exact: exact
+        )
     }
 }

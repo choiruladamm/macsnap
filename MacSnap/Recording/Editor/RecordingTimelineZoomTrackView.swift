@@ -29,16 +29,7 @@ struct RecordingTimelineZoomTrackView: View {
             .contentShape(.rect)
             .gesture(zoomTrackScrubGesture)
             .overlay(alignment: .leading) {
-                if model.project.segments.isEmpty {
-                    Text("No zoom segments yet — press Add Zoom or \(RecordingEditorModel.autoDetectTitle)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 8)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .allowsHitTesting(false)
-                } else {
+                if !model.project.segments.isEmpty {
                     ZStack(alignment: .leading) {
                         ForEach(model.project.segments) { segment in
                             RecordingZoomSegmentBlockView(
@@ -131,7 +122,9 @@ struct RecordingTimelineZoomTrackView: View {
 
     private func seekToX(_ x: Double, exact: Bool = false) {
         guard tracksWidth > 1 else { return }
-        let fraction = min(max(x / tracksWidth, 0.0), 1.0)
-        model.seek(to: fraction * totalDuration, exact: exact)
+        model.seek(
+            to: RecordingTimelineZoomGeometry.time(forX: x, totalDuration: totalDuration, contentWidth: tracksWidth),
+            exact: exact
+        )
     }
 }

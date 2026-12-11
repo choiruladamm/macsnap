@@ -1,18 +1,20 @@
 import SwiftUI
 
 /// Isolated playhead knob and hairline so 30 Hz `currentTime` updates re-evaluate only this overlay,
-/// leaving the ruler, filmstrip, waveform canvas, and zoom track untouched.
+/// leaving the ruler, filmstrip, waveform canvas, and zoom track untouched. Also reports each playhead
+/// move so a zoomed timeline can page to keep it in view without subscribing to `currentTime` itself.
 struct RecordingTimelinePlayheadView: View {
     let model: RecordingEditorModel
     let tracksWidth: Double
     let totalHeight: Double
-
-    private var totalDuration: Double {
-        max(0.001, model.totalDuration)
-    }
+    var onTimeChange: (Double) -> Void = { _ in }
 
     private var playheadX: Double {
-        min(max((model.currentTime / totalDuration) * tracksWidth, 0.0), tracksWidth)
+        RecordingTimelineZoomGeometry.x(
+            forTime: model.currentTime,
+            totalDuration: max(0.001, model.totalDuration),
+            contentWidth: tracksWidth
+        )
     }
 
     var body: some View {
@@ -29,5 +31,8 @@ struct RecordingTimelinePlayheadView: View {
         }
         .offset(x: playheadX - 5)
         .allowsHitTesting(false)
+        .onChange(of: model.currentTime) { _, time in
+            onTimeChange(time)
+        }
     }
 }
