@@ -13462,6 +13462,302 @@ private func testEditorPerformanceAndWaveformIssue83() async throws {
     }
 }
 
+// MARK: - Issue #94: Smart Pacing Engine (idle detection + retime plan)
+
+private func pacingSyntheticLog(
+    duration: Double,
+    movingSpans: [ClosedRange<Double>],
+    events: [RecordingEventLog.InputEvent] = [],
+    keyTimingEnabled: Bool = true,
+    jitter: Double = 0.0
+) -> RecordingEventLog {
+    var samples: [RecordingEventLog.CursorSample] = []
+    var x = 400.0
+    var t = 0.0
+    var index = 0
+    while t <= duration {
+        if movingSpans.contains(where: { $0.contains(t) }) {
+            x += 6.0
+        }
+        let wobble = jitter == 0 ? 0.0 : (index % 2 == 0 ? jitter : -jitter)
+        samples.append(.init(t: t, x: x + wobble, y: 300.0 - wobble, inside: true))
+        index += 1
+        t = Double(index) / 60.0
+    }
+    let base = makeTestLog(duration: duration, cursorSamples: samples, events: events)
+    return RecordingEventLog(
+        createdAt: base.createdAt,
+        videoFileName: "Quarterly report.mp4",
+        source: base.source,
+        video: base.video,
+        audio: base.audio,
+        keyTimingEnabled: keyTimingEnabled,
+        cursorSamples: samples,
+        events: events,
+        geometryUpdates: base.geometryUpdates
+    )
+}
+
+private func pacingRangesAvoidEvents(
+    _ ranges: [RecordingIdleRange],
+    log: RecordingEventLog,
+    margin: Double
+) -> Bool {
+    let times = log.events.map(\.timestamp) + (log.shortcutEvents ?? []).map(\.t)
+    return ranges.allSatisfy { range in
+        times.allSatisfy { $0 <= range.start - margin + 1e-9 || $0 >= range.end + margin - 1e-9 }
+    }
+}
+
+private func testPacingIdleDetectionFixturesIssue94() throws {
+    print("Running testPacingIdleDetectionFixturesIssue94...")
+    let detector = RecordingIdleDetector()
+    let urls = try FileManager.default
+        .contentsOfDirectory(at: recordingFixturesDirectory(), includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasSuffix(".events.json") }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    check(urls.count >= 7, "pacing: expected all recorded fixtures, found \(urls.count)")
+    // Pinned output with default settings (key timing is off in every recorded sidecar).
+    let expected: [String: [RecordingIdleRange]] = [
+        "cross-screen-wide-33s": [RecordingIdleRange(start: 0.0, end: 2.70)],
+        "finder-scroll-read-31s": [RecordingIdleRange(start: 27.02, end: 31.16)],
+        "finder-tutorial-clicks-25s": [],
+        "panel-hover-clicks-29s": [],
+        "textedit-typing-27s": [],
+        "topbar-hover-nav-26s": [],
+        "window-mode-clicks-16s": [],
+    ]
+
+    for url in urls {
+        let name = url.lastPathComponent.replacingOccurrences(of: ".events.json", with: "")
+        let log = try RecordingEventLog.decodeJSON(Data(contentsOf: url))
+        let clock = ContinuousClock()
+        var ranges: [RecordingIdleRange] = []
+        let elapsed = clock.measure { ranges = detector.detect(in: log) }
+        let again = detector.detect(in: log)
+        check(ranges == again, "\(name): detection is deterministic")
+        if let pinned = expected[name] {
+            check(
+                ranges.count == pinned.count && zip(ranges, pinned).allSatisfy { abs($0.start - $1.start) < 0.01 && abs($0.end - $1.end) < 0.01 },
+                "\(name): ranges match pinned expectation (got \(ranges))"
+            )
+        }
+        check(ranges.allSatisfy { $0.duration >= RecordingIdleDetector.defaultMinIdleDuration - 1e-9 }, "\(name): every range ≥ 2 s")
+        check(ranges.allSatisfy { $0.start >= 0 && $0.end <= log.video.duration }, "\(name): ranges inside video")
+        check(zip(ranges, ranges.dropFirst()).allSatisfy { $0.end < $1.start }, "\(name): ranges sorted, disjoint")
+        check(pacingRangesAvoidEvents(ranges, log: log, margin: RecordingIdleDetector.defaultSafetyMargin), "\(name): no range contains or touches a click/key (0.3 s margin)")
+        let ms = Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1000
+        let summary = ranges.map { String(format: "%.2f–%.2f", $0.start, $0.end) }.joined(separator: ", ")
+        print(String(format: "  pacing %@ (%.1fs): %d idle range(s) in %.2f ms [%@]", name, log.video.duration, ranges.count, ms, summary))
+
+        if name == "textedit-typing-27s" {
+            // Click into TextEdit at 4.32 s, typing until the pointer moves again at ~20.5 s.
+            // Key timing is off in this sidecar, so typing must be inferred from the click.
+            let typingBurst = RecordingIdleRange(start: 4.32, end: 20.5)
+            check(!ranges.contains { $0.overlaps(typingBurst) }, "\(name): no idle range inside the typing burst (got \(summary))")
+            let blind = RecordingIdleDetector(assumesTypingAfterClickWithoutKeyTiming: false).detect(in: log)
+            check(blind.contains { $0.overlaps(typingBurst) }, "\(name): without the fallback the typing burst would look idle (guard is load-bearing)")
+        }
+    }
+}
+
+private func testPacingIdleDetectionRulesIssue94() {
+    print("Running testPacingIdleDetectionRulesIssue94...")
+    let detector = RecordingIdleDetector()
+
+    // Jitter below threshold still counts as idle.
+    let jittery = pacingSyntheticLog(duration: 10, movingSpans: [0...2, 7...10], jitter: 1.0)
+    let jitterRanges = detector.detect(in: jittery)
+    check(jitterRanges.count == 1, "jitter: one idle range (got \(jitterRanges))")
+    if let range = jitterRanges.first {
+        checkApprox(range.start, 2.0, tolerance: 0.05, "jitter: idle starts when motion stops")
+        checkApprox(range.end, 7.0, tolerance: 0.05, "jitter: idle ends when motion resumes")
+    }
+
+    // Short stillness (< 2 s) is not idle.
+    let short = pacingSyntheticLog(duration: 6, movingSpans: [0...2, 3.5...6])
+    check(detector.detect(in: short).isEmpty, "short stillness below 2 s is not idle")
+
+    // Key events split idle and keep the 0.3 s margin.
+    let keyed = pacingSyntheticLog(duration: 12, movingSpans: [0...1, 11...12], events: [.keyDown(t: 6.0)])
+    let keyRanges = detector.detect(in: keyed)
+    check(keyRanges.count == 2, "key splits idle into two ranges (got \(keyRanges))")
+    if keyRanges.count == 2 {
+        checkApprox(keyRanges[0].end, 5.7, tolerance: 1e-9, "margin before key")
+        checkApprox(keyRanges[1].start, 6.3, tolerance: 1e-9, "margin after key")
+    }
+
+    // Click margin, and with key timing on there is no post-click typing assumption.
+    let clicked = pacingSyntheticLog(
+        duration: 12,
+        movingSpans: [0...1, 11...12],
+        events: [
+            .mouseDown(t: 4.0, x: 400, y: 300, button: .left, clickCount: 1, inside: true),
+            .mouseUp(t: 4.1, x: 400, y: 300, button: .left, inside: true),
+        ]
+    )
+    let clickRanges = detector.detect(in: clicked)
+    check(clickRanges.count == 2, "click splits idle with key timing on (got \(clickRanges))")
+    check(pacingRangesAvoidEvents(clickRanges, log: clicked, margin: 0.3), "click margin kept")
+
+    // Same log without key timing: stillness after the click is assumed typing.
+    let clickedNoKeys = pacingSyntheticLog(
+        duration: 12,
+        movingSpans: [0...1, 11...12],
+        events: clicked.events,
+        keyTimingEnabled: false
+    )
+    let noKeyRanges = detector.detect(in: clickedNoKeys)
+    check(noKeyRanges.count == 1 && (noKeyRanges.first?.end ?? 99) <= 3.7 + 1e-9, "post-click stillness kept when key timing is off (got \(noKeyRanges))")
+
+    // Mic activity overlapping a range drops it whole; non-overlapping speech keeps it.
+    let quiet = pacingSyntheticLog(duration: 12, movingSpans: [0...1, 5...6, 11...12])
+    check(detector.detect(in: quiet).count == 2, "two idle gaps without speech")
+    let spoken = detector.detect(in: quiet, micActivity: [RecordingIdleRange(start: 2.5, end: 3.0)])
+    check(spoken.count == 1 && (spoken.first?.start ?? 0) > 5.0, "speech drops the overlapping idle range (got \(spoken))")
+    let speechInBusy = detector.detect(in: quiet, micActivity: [RecordingIdleRange(start: 5.2, end: 5.8)])
+    check(speechInBusy.count == 2, "speech in a busy stretch drops nothing")
+
+    // Empty / degenerate logs.
+    check(detector.detect(in: makeTestLog(duration: 0)).isEmpty, "zero-duration log has no idle")
+    check(detector.detect(in: makeTestLog(duration: 5)) == [RecordingIdleRange(start: 0, end: 5)], "log without input is one idle range")
+}
+
+private func testPacingPlanMappingIssue94() throws {
+    print("Running testPacingPlanMappingIssue94...")
+    // Synthetic log: activity 0–3, 8–12, 16–20; known idle gaps 3–8 and 12–16 (9 s total).
+    let log = pacingSyntheticLog(duration: 20, movingSpans: [0...3, 8...12, 16...20])
+    let detected = RecordingIdleDetector().detect(in: log)
+    check(detected.count == 2, "synthetic: two idle gaps detected (got \(detected))")
+    let known = [RecordingIdleRange(start: 3, end: 8), RecordingIdleRange(start: 12, end: 16)]
+    for (lhs, rhs) in zip(detected, known) {
+        checkApprox(lhs.start, rhs.start, tolerance: 0.05, "synthetic gap start")
+        checkApprox(lhs.end, rhs.end, tolerance: 0.05, "synthetic gap end")
+    }
+
+    let off = RecordingPacingPlan(mode: .off, ranges: known, sourceDuration: 20)
+    let speed = RecordingPacingPlan(mode: .speedUp(factor: RecordingPacingMode.defaultSpeedUpFactor), ranges: known, sourceDuration: 20)
+    let cut = RecordingPacingPlan(mode: .cut, ranges: known, sourceDuration: 20)
+    checkApprox(off.outputDuration, 20, "off keeps duration")
+    checkApprox(speed.outputDuration, 20 - 9 * 0.75, "4× speed-up output duration")
+    checkApprox(cut.outputDuration, 11, "cut output duration")
+    checkApprox(
+        RecordingPacingPlan(mode: .cut, ranges: detected, sourceDuration: 20).outputDuration,
+        11, tolerance: 0.1, "cut duration from detected ranges"
+    )
+    checkApprox(speed.outputTime(forSourceTime: 8), 3 + 5.0 / 4.0, "speed-up maps range end")
+    checkApprox(cut.outputTime(forSourceTime: 10), 5, "cut shifts later time")
+    checkApprox(cut.outputTime(forSourceTime: 5), 3, "time inside cut collapses to cut point")
+    checkApprox(cut.sourceTime(forOutputTime: 3), 3, "cut point maps back to cut start")
+
+    for plan in [off, speed, cut] {
+        var maxError = 0.0
+        var monotonic = true
+        var previousOutput = -1.0
+        var previousSource = -1.0
+        var t = 0.0
+        while t <= 20.0 + 1e-9 {
+            let output = plan.outputTime(forSourceTime: t)
+            monotonic = monotonic && output >= previousOutput - 1e-12
+            previousOutput = output
+            if !plan.isCut(sourceTime: t) {
+                maxError = max(maxError, abs(plan.sourceTime(forOutputTime: output) - t))
+            }
+            t += 0.001
+        }
+        var o = 0.0
+        while o <= plan.outputDuration + 1e-9 {
+            let source = plan.sourceTime(forOutputTime: o)
+            monotonic = monotonic && source >= previousSource - 1e-12
+            previousSource = source
+            o += 0.001
+        }
+        check(maxError < 0.001, "\(plan.mode): source→output→source within 1 ms (max \(maxError))")
+        check(monotonic, "\(plan.mode): mappings are monotonic")
+        checkApprox(plan.sourceTime(forOutputTime: plan.outputDuration), 20, "\(plan.mode): output end maps to source end")
+    }
+
+    // Sanitizing and Codable.
+    check(RecordingPacingMode.speedUp(factor: 0.5).sanitized == .speedUp(factor: 1), "factor < 1 clamps to 1")
+    check(RecordingPacingMode.speedUp(factor: .nan).sanitized == .speedUp(factor: 4), "non-finite factor falls back to 4")
+    let messy = RecordingPacingPlan(
+        mode: .cut,
+        ranges: [RecordingIdleRange(start: 15, end: 25), RecordingIdleRange(start: -2, end: 1), RecordingIdleRange(start: 0.5, end: 2)],
+        sourceDuration: 20
+    )
+    check(messy.ranges == [RecordingIdleRange(start: 0, end: 2), RecordingIdleRange(start: 15, end: 20)], "ranges are clamped, sorted, merged")
+    for plan in [off, speed, cut, messy] {
+        let data = try JSONEncoder().encode(plan)
+        check(try JSONDecoder().decode(RecordingPacingPlan.self, from: data) == plan, "\(plan.mode): plan Codable round-trip")
+    }
+    let tampered = Data(#"{"mode":{"speedUp":{"factor":-3}},"sourceDuration":10,"ranges":[{"start":6,"end":2}]}"#.utf8)
+    let decoded = try JSONDecoder().decode(RecordingPacingPlan.self, from: tampered)
+    check(decoded.mode == .speedUp(factor: 1) && decoded.ranges.isEmpty, "decoding sanitizes factor and inverted ranges")
+}
+
+private func testPacingRemapZoomAndShortcutsIssue94() {
+    print("Running testPacingRemapZoomAndShortcutsIssue94...")
+    let known = [RecordingIdleRange(start: 3, end: 8), RecordingIdleRange(start: 12, end: 16)]
+    let cut = RecordingPacingPlan(mode: .cut, ranges: known, sourceDuration: 20)
+    let speed = RecordingPacingPlan(mode: .speedUp(factor: 4), ranges: known, sourceDuration: 20)
+    let focus = ZoomFocusPoint(x: 0.5, y: 0.5)
+
+    let inside = ZoomSegment(startTime: 4, endTime: 7, zoomLevel: 2, focus: focus)
+    let spanning = ZoomSegment(
+        startTime: 2,
+        endTime: 10,
+        zoomLevel: 2,
+        focus: focus,
+        focusKeyframes: [
+            ZoomFocusKeyframe(time: 2, focus: focus),
+            ZoomFocusKeyframe(time: 5, focus: ZoomFocusPoint(x: 0.3, y: 0.3)),
+            ZoomFocusKeyframe(time: 9, focus: ZoomFocusPoint(x: 0.7, y: 0.7)),
+        ]
+    )
+    let after = ZoomSegment(startTime: 17, endTime: 19, zoomLevel: 1.5, focus: focus)
+
+    let cutSegments = cut.remapped([inside, spanning, after])
+    check(cutSegments.count == 2, "cut: segment fully inside a cut is dropped")
+    check(cutSegments.allSatisfy { $0.startTime <= $0.endTime }, "cut: no inverted segment")
+    if cutSegments.count == 2 {
+        check(cutSegments[0].id == spanning.id, "cut: ids preserved")
+        checkApprox(cutSegments[0].startTime, 2, "cut: spanning start")
+        checkApprox(cutSegments[0].endTime, 5, "cut: spanning end shifts by cut length")
+        check(cutSegments[0].focusKeyframes.map(\.time) == [2, 3, 4], "cut: keyframe in cut collapses to cut point, order kept")
+        checkApprox(cutSegments[1].startTime, 8, "cut: later segment shifted by both cuts")
+        checkApprox(cutSegments[1].endTime, 10, "cut: later segment keeps its length")
+    }
+
+    let speedSegments = speed.remapped([inside, spanning, after])
+    check(speedSegments.count == 3, "speed-up keeps every segment")
+    if speedSegments.count == 3 {
+        checkApprox(speedSegments[0].endTime - speedSegments[0].startTime, 0.75, "speed-up shortens a segment inside a range")
+        check(speedSegments.allSatisfy { $0.startTime < $0.endTime }, "speed-up: no inverted segment")
+    }
+
+    let shortcuts = [
+        RecordingEventLog.ShortcutEvent(t: 1.0, display: "⌘S"),
+        RecordingEventLog.ShortcutEvent(t: 5.0, display: "⌘C"),
+        RecordingEventLog.ShortcutEvent(t: 10.0, display: "⌘V"),
+    ]
+    let cutShortcuts = cut.remapped(shortcuts)
+    check(cutShortcuts.map(\.display) == ["⌘S", "⌘V"], "cut: shortcut inside a cut is dropped")
+    check(cutShortcuts.map(\.t) == [1.0, 5.0], "cut: shortcut times remapped")
+    let overlay = ShortcutOverlayTimeline(events: cutShortcuts)
+    check(overlay.cues.map(\.startTime) == [1.0, 5.0], "overlay timeline built from remapped events uses output time")
+    let speedShortcuts = speed.remapped(shortcuts)
+    check(speedShortcuts.count == 3, "speed-up keeps shortcuts")
+    checkApprox(speedShortcuts.last?.t ?? 0, 10 - 5 * 0.75, "speed-up shortcut time")
+    check(RecordingPacingPlan(mode: .off, ranges: known, sourceDuration: 20).remapped(shortcuts) == shortcuts, "off leaves shortcuts untouched")
+}
+
+private func testPacingEngineIssue94() throws {
+    try testPacingIdleDetectionFixturesIssue94()
+    testPacingIdleDetectionRulesIssue94()
+    try testPacingPlanMappingIssue94()
+    testPacingRemapZoomAndShortcutsIssue94()
+}
+
 @main
 struct RecordingCoreTestRunner {
     static func main() async {
@@ -13520,6 +13816,11 @@ struct RecordingCoreTestRunner {
                 exit(failedCount > 0 ? 1 : 0)
             }
             #endif
+            if args.contains("--pacing-only") {
+                try testPacingEngineIssue94()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
             try testEventLogSchemaAndPrivacy()
             try testEventLogSchemaVersionValidation()
             testCoordinateMapping()
@@ -13527,6 +13828,7 @@ struct RecordingCoreTestRunner {
             testPauseTimeShiftingIssue47()
             testFileNaming()
             try testZoomPlanner()
+            try testPacingEngineIssue94()
             testCameraSpringAndDeadZone()
             try testSmartZoom2EvaluationAndInvariants()
             try testFollowCursorAndClicksOnlyIssue41()

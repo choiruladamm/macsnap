@@ -85,6 +85,10 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingEditProject.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingTimelineEditor.swift" \
   "$ROOT_DIR/MacSnap/Recording/Core/RecordingZoomTrackGeometry.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingIdleRange.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingIdleDetector.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingPacingMode.swift" \
+  "$ROOT_DIR/MacSnap/Recording/Core/RecordingPacingPlan.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/CursorVectorRenderer.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/ShortcutOverlayRenderer.swift" \
   "$ROOT_DIR/MacSnap/Recording/Render/RecordingRenderPlan.swift" \
