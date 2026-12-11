@@ -110,6 +110,12 @@ struct LibraryView: View {
         .task {
             await observeFinishedRecordings()
         }
+        .task {
+            await observeScreenshots()
+        }
+        .task(id: store.folderURL) {
+            await observeFolderChanges(in: store.folderURL)
+        }
         .onChange(of: sortOrder, initial: true) { _, newOrder in
             store.sortOrder = newOrder
         }
@@ -175,6 +181,22 @@ struct LibraryView: View {
 
     private func observeFinishedRecordings() async {
         for await _ in NotificationCenter.default.notifications(named: RecordingCoordinator.didFinishRecordingNotification) {
+            await store.reload(force: true)
+        }
+    }
+
+    /// Screenshots land in the save folder too, but the capture notification arrives once the PNG is
+    /// complete, so it refreshes without waiting on the folder watcher's debounce.
+    private func observeScreenshots() async {
+        for await _ in NotificationCenter.default.notifications(named: Screenshot.didCaptureNotification) {
+            await store.reload(force: true)
+        }
+    }
+
+    /// Picks up files other paths write into the folder (editor and post-stop exports, scroll captures).
+    /// Runs only while this view is on screen and restarts when the save folder changes.
+    private func observeFolderChanges(in folder: URL) async {
+        await LibraryFolderWatcher.watch(folder) {
             await store.reload(force: true)
         }
     }
