@@ -13,10 +13,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
     var zoomLevel: Double
     /// Minimum zoom level allowed when adaptive per-keyframe framing backs off for spread-out actions.
     var minAdaptiveZoomLevel: Double
-    /// Per-side normalized viewport margin kept around local action bounding boxes.
-    var adaptiveZoomMargin: Double
-    /// Half-width (seconds) of the sliding window (`±adaptiveZoomWindowSeconds`) used for per-keyframe adaptive zoom.
-    var adaptiveZoomWindowSeconds: Double
     var sensitivity: ZoomSensitivity
     /// Slight anticipation lead-in before a trigger event so the spring eases into the action.
     var leadInSeconds: Double
@@ -30,10 +26,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
     var antiPumpMinGapSeconds: Double
     /// Soft duration cap (seconds) on a single zoom session unless explicit clicks/typing within the viewport keep it alive.
     var maxSessionDurationSeconds: Double
-    /// Normalized jump distance within a session that inserts a subtle ease-out pan waypoint.
-    var bigJumpDistance: Double
-    /// Temporary ease-out zoom multiplier applied during big cross-screen pans.
-    var bigJumpZoomFactor: Double
     /// Minimum normalized shift between triggers to record a distinct focus keyframe.
     var keyframePanThreshold: Double
     /// Minimum segment duration kept to avoid rapid zoom flicker.
@@ -67,12 +59,12 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
     /// Minimum normalized cursor displacement between `mouseDown` and `mouseUp` to emit a drag trigger.
     var dragMinDistance: Double
 
+    /// Old configs may still carry the removed keys `adaptiveZoomMargin`, `adaptiveZoomWindowSeconds`,
+    /// `bigJumpDistance` and `bigJumpZoomFactor`; decoding ignores them.
     private enum CodingKeys: String, CodingKey {
         case style
         case zoomLevel
         case minAdaptiveZoomLevel
-        case adaptiveZoomMargin
-        case adaptiveZoomWindowSeconds
         case sensitivity
         case leadInSeconds
         case idleZoomOutSeconds
@@ -80,8 +72,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
         case sessionGapSeconds
         case antiPumpMinGapSeconds
         case maxSessionDurationSeconds
-        case bigJumpDistance
-        case bigJumpZoomFactor
         case keyframePanThreshold
         case minSegmentDurationSeconds
         case typingBurstMinKeyCount
@@ -104,8 +94,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
         style: ZoomStyle = .follow,
         zoomLevel: Double,
         minAdaptiveZoomLevel: Double,
-        adaptiveZoomMargin: Double,
-        adaptiveZoomWindowSeconds: Double,
         sensitivity: ZoomSensitivity,
         leadInSeconds: Double,
         idleZoomOutSeconds: Double,
@@ -113,8 +101,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
         sessionGapSeconds: Double,
         antiPumpMinGapSeconds: Double,
         maxSessionDurationSeconds: Double,
-        bigJumpDistance: Double,
-        bigJumpZoomFactor: Double,
         keyframePanThreshold: Double,
         minSegmentDurationSeconds: Double,
         typingBurstMinKeyCount: Int,
@@ -135,8 +121,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
         self.style = style
         self.zoomLevel = zoomLevel
         self.minAdaptiveZoomLevel = minAdaptiveZoomLevel
-        self.adaptiveZoomMargin = adaptiveZoomMargin
-        self.adaptiveZoomWindowSeconds = adaptiveZoomWindowSeconds
         self.sensitivity = sensitivity
         self.leadInSeconds = leadInSeconds
         self.idleZoomOutSeconds = idleZoomOutSeconds
@@ -144,8 +128,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
         self.sessionGapSeconds = sessionGapSeconds
         self.antiPumpMinGapSeconds = antiPumpMinGapSeconds
         self.maxSessionDurationSeconds = maxSessionDurationSeconds
-        self.bigJumpDistance = bigJumpDistance
-        self.bigJumpZoomFactor = bigJumpZoomFactor
         self.keyframePanThreshold = keyframePanThreshold
         self.minSegmentDurationSeconds = minSegmentDurationSeconds
         self.typingBurstMinKeyCount = typingBurstMinKeyCount
@@ -169,8 +151,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
         self.style = try container.decodeIfPresent(ZoomStyle.self, forKey: .style) ?? .follow
         self.zoomLevel = try container.decode(Double.self, forKey: .zoomLevel)
         self.minAdaptiveZoomLevel = try container.decode(Double.self, forKey: .minAdaptiveZoomLevel)
-        self.adaptiveZoomMargin = try container.decode(Double.self, forKey: .adaptiveZoomMargin)
-        self.adaptiveZoomWindowSeconds = try container.decode(Double.self, forKey: .adaptiveZoomWindowSeconds)
         self.sensitivity = try container.decode(ZoomSensitivity.self, forKey: .sensitivity)
         self.leadInSeconds = try container.decode(Double.self, forKey: .leadInSeconds)
         self.idleZoomOutSeconds = try container.decode(Double.self, forKey: .idleZoomOutSeconds)
@@ -178,8 +158,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
         self.sessionGapSeconds = try container.decode(Double.self, forKey: .sessionGapSeconds)
         self.antiPumpMinGapSeconds = try container.decode(Double.self, forKey: .antiPumpMinGapSeconds)
         self.maxSessionDurationSeconds = try container.decode(Double.self, forKey: .maxSessionDurationSeconds)
-        self.bigJumpDistance = try container.decode(Double.self, forKey: .bigJumpDistance)
-        self.bigJumpZoomFactor = try container.decode(Double.self, forKey: .bigJumpZoomFactor)
         self.keyframePanThreshold = try container.decode(Double.self, forKey: .keyframePanThreshold)
         self.minSegmentDurationSeconds = try container.decode(Double.self, forKey: .minSegmentDurationSeconds)
         self.typingBurstMinKeyCount = try container.decode(Int.self, forKey: .typingBurstMinKeyCount)
@@ -214,8 +192,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 style: style,
                 zoomLevel: clampedZoom,
                 minAdaptiveZoomLevel: adaptiveFloor,
-                adaptiveZoomMargin: 0.15,
-                adaptiveZoomWindowSeconds: 2.0,
                 sensitivity: .low,
                 leadInSeconds: 0.18,
                 idleZoomOutSeconds: 2.1,
@@ -223,8 +199,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 sessionGapSeconds: 3.1,
                 antiPumpMinGapSeconds: 1.9,
                 maxSessionDurationSeconds: 18.0,
-                bigJumpDistance: 0.45,
-                bigJumpZoomFactor: 0.82,
                 keyframePanThreshold: 0.025,
                 minSegmentDurationSeconds: 1.2,
                 typingBurstMinKeyCount: 5,
@@ -247,8 +221,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 style: style,
                 zoomLevel: clampedZoom,
                 minAdaptiveZoomLevel: adaptiveFloor,
-                adaptiveZoomMargin: 0.14,
-                adaptiveZoomWindowSeconds: 2.0,
                 sensitivity: .medium,
                 leadInSeconds: 0.18,
                 idleZoomOutSeconds: 1.8,
@@ -256,8 +228,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 sessionGapSeconds: 3.0,
                 antiPumpMinGapSeconds: 1.6,
                 maxSessionDurationSeconds: 15.0,
-                bigJumpDistance: 0.40,
-                bigJumpZoomFactor: 0.82,
                 keyframePanThreshold: 0.020,
                 minSegmentDurationSeconds: 0.9,
                 typingBurstMinKeyCount: 3,
@@ -280,8 +250,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 style: style,
                 zoomLevel: clampedZoom,
                 minAdaptiveZoomLevel: adaptiveFloor,
-                adaptiveZoomMargin: 0.12,
-                adaptiveZoomWindowSeconds: 2.0,
                 sensitivity: .high,
                 leadInSeconds: 0.16,
                 idleZoomOutSeconds: 1.5,
@@ -289,8 +257,6 @@ nonisolated struct ZoomPlannerConfig: Codable, Equatable, Sendable {
                 sessionGapSeconds: 3.0,
                 antiPumpMinGapSeconds: 1.3,
                 maxSessionDurationSeconds: 12.0,
-                bigJumpDistance: 0.38,
-                bigJumpZoomFactor: 0.85,
                 keyframePanThreshold: 0.016,
                 minSegmentDurationSeconds: 0.65,
                 typingBurstMinKeyCount: 2,
