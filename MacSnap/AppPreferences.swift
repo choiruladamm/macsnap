@@ -38,7 +38,7 @@ enum AppPreferences {
     static let defaultRecordingToolbarMode = RecordingSourceMode.area
     static let defaultRecordingFrameRate = RecordingFrameRate.fps60
     static let defaultRecordingZoomLevel = ZoomPlannerConfig.defaultZoomLevel
-    static let defaultRecordingZoomStyle = ZoomStyle.follow
+    static let defaultRecordingZoomStyle = ZoomStyle.clicks
     static let defaultRecordingZoomSensitivity = ZoomSensitivity.medium
     static let defaultRecordingCursorSize = RecordingCursorSize.large
     static let defaultRecordingClickHighlight = true
