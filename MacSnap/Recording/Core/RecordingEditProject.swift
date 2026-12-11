@@ -182,4 +182,23 @@ nonisolated struct RecordingEditProject: Codable, Equatable, Sendable {
         let data = try Data(contentsOf: url)
         return try decodeJSON(data)
     }
+
+    /// Result of reading a `.macsnap-edit.json` sidecar that may not exist.
+    nonisolated enum SidecarLoadResult: Sendable {
+        case loaded(RecordingEditProject)
+        case missing
+        case unreadable(String)
+    }
+
+    /// Reads the edit project at `url`, telling a missing file apart from an unreadable one.
+    static func loadSidecar(at url: URL) -> SidecarLoadResult {
+        guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) else { return .missing }
+        do {
+            return .loaded(try load(from: url))
+        } catch let error as RecordingEditProjectError {
+            return .unreadable(error.localizedDescription)
+        } catch {
+            return .unreadable("Saved edit project couldn’t be read (\(error.localizedDescription)).")
+        }
+    }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Export options popover from the card's gear button. Starts from Settings → Recording defaults
-/// and only changes this export.
+/// Export options popover from the card's gear button. Starts from the recording's saved edits,
+/// or Settings → Recording defaults when it has none, and only changes this export.
 struct RecordingPostStopExportOptions: View {
     @Bindable var model: RecordingPostStopModel
 
@@ -45,7 +45,7 @@ struct RecordingPostStopExportOptions: View {
             }
             .pickerStyle(.segmented)
 
-            Text("Defaults come from Settings → Recording.")
+            Text(model.exportOptionsFootnote)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
