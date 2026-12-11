@@ -1,10 +1,16 @@
 import AppKit
 import SwiftUI
 
+/// Shows the pre-recording countdown. Returns `true` when it ran out or was skipped, `false` when cancelled.
+protocol RecordingCountdownRunning: AnyObject {
+    func run(seconds: Int, centeredIn targetRectAppKit: CGRect, onTick: @escaping (Int) -> Void) async -> Bool
+    func cancel()
+}
+
 /// Displays a native countdown plate with progress ring centered over the target recording region.
 ///
 /// Clicking the plate or pressing Return starts recording immediately; Esc cancels.
-final class RecordingCountdownController {
+final class RecordingCountdownController: RecordingCountdownRunning {
     private var panel: CountdownPanel?
     private var keyMonitor: Any?
     private var countdownTask: Task<Bool, Never>?
@@ -154,7 +160,7 @@ final class RecordingCountdownController {
         }
         panel.setFrame(panel.frame, display: false)
         panel.orderFrontRegardless()
-        panel.makeKey()
+        panel.makeKeyNowAndAfterMenuTracking()
         self.panel = panel
     }
 

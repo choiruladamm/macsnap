@@ -191,6 +191,7 @@ swiftc \
   "$ROOT_DIR/MacSnap/Recording/RecordingAreaOverlayController.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingWindowPickerController.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingCountdownController.swift" \
+  "$ROOT_DIR/MacSnap/Recording/NSPanel+KeyFocus.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingEventMonitor.swift" \
   "$ROOT_DIR/MacSnap/Recording/ScreenRecordingSession.swift" \
   "$ROOT_DIR/MacSnap/Recording/RecordingCoordinator.swift" \

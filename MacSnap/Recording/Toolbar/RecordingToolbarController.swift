@@ -59,7 +59,7 @@ final class RecordingToolbarController {
             panel.alphaValue = 0
         }
         panel.orderFrontRegardless()
-        panel.makeKey()
+        panel.makeKeyNowAndAfterMenuTracking()
         Self.fade(panel, to: 1)
     }
 

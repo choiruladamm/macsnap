@@ -66,6 +66,7 @@ final class RecordingCoordinator {
         var setSelectedMicrophoneDeviceID: (String?) -> Void = { _ in }
         var isMicrophoneMuted: (String?) -> Bool = { _ in false }
         var startMicrophoneLevelMonitoring: (_ deviceID: String?, _ onLevel: @escaping (Double) -> Void) -> (() -> Void) = { _, _ in {} }
+        var makeCountdown: () -> any RecordingCountdownRunning = { RecordingCountdownController() }
 
         static var live: Dependencies {
             Dependencies(
@@ -211,7 +212,7 @@ final class RecordingCoordinator {
     @ObservationIgnored private var stopRecordingHotkeyHandler: ((Bool) -> Void)?
     @ObservationIgnored private var areaOverlay: RecordingAreaOverlayController?
     @ObservationIgnored private var windowPicker: RecordingWindowPickerController?
-    @ObservationIgnored private var countdownController: RecordingCountdownController?
+    @ObservationIgnored private var countdownController: (any RecordingCountdownRunning)?
     @ObservationIgnored private var activeSession: (any RecordingSession)?
     @ObservationIgnored private var activeContext: ActiveRecordingContext?
     @ObservationIgnored private var elapsedTimerTask: Task<Void, Never>?
@@ -371,7 +372,7 @@ final class RecordingCoordinator {
                 captureSystemAudio: captureSystemAudio,
                 captureMicrophone: captureMicrophone
             )
-            let countdown = RecordingCountdownController()
+            let countdown = dependencies.makeCountdown()
             countdownController = countdown
             let completed = await countdown.run(
                 seconds: countdownSeconds,
@@ -384,17 +385,19 @@ final class RecordingCoordinator {
                 countdownController = nil
             }
             guard completed, isAttemptActive(attemptID) else {
-                await discardPrewarmed(prewarmed)
+                // Back to idle first so the menu, HUD and the next start() see it at once; the warm-up
+                // stops in the background.
                 if isAttemptActive(attemptID) {
                     clearAttemptIfActive(attemptID)
                     state = .idle
                 }
+                discardPrewarmedInBackground(prewarmed)
                 return
             }
         }
 
         guard isAttemptActive(attemptID) else {
-            await discardPrewarmed(prewarmed)
+            discardPrewarmedInBackground(prewarmed)
             return
         }
 
@@ -411,7 +414,6 @@ final class RecordingCoordinator {
     /// A session whose stream was started during the countdown; `beginRecording` attaches its file.
     private struct PrewarmedSession {
         let session: any RecordingSession
-        let videoURL: URL
         let frameRate: RecordingFrameRate
     }
 
@@ -422,6 +424,7 @@ final class RecordingCoordinator {
         captureMicrophone: Bool
     ) -> PrewarmedSession? {
         let folderURL = dependencies.prepareSaveFolder()
+        // Placeholder: nothing is written during the warm-up, and beginRecording renames it to the real start time.
         let videoURL = RecordingFileNaming.uniqueVideoURL(in: folderURL, for: .now)
         let frameRate = dependencies.recordingFrameRate()
         // If this throws, beginRecording makes a fresh session after the countdown and reports the error.
@@ -438,14 +441,14 @@ final class RecordingCoordinator {
             }
         ) else { return nil }
         session.prepare()
-        return PrewarmedSession(session: session, videoURL: videoURL, frameRate: frameRate)
+        return PrewarmedSession(session: session, frameRate: frameRate)
     }
 
     /// Stops a warm-up that never became a take (countdown cancelled, attempt replaced, or no disk space).
-    private func discardPrewarmed(_ prewarmed: PrewarmedSession?) async {
-        guard let prewarmed else { return }
-        await prewarmed.session.discard()
-        try? FileManager.default.removeItem(at: prewarmed.videoURL)
+    /// Runs detached from the coordinator's state, which is already idle; no file was written.
+    private func discardPrewarmedInBackground(_ prewarmed: PrewarmedSession?) {
+        guard let session = prewarmed?.session else { return }
+        Task { await session.discard() }
     }
 
     func stop() async {
@@ -840,7 +843,7 @@ final class RecordingCoordinator {
         prewarmed: PrewarmedSession? = nil
     ) async {
         guard isAttemptActive(attemptID) else {
-            await discardPrewarmed(prewarmed)
+            discardPrewarmedInBackground(prewarmed)
             return
         }
         let startRequestedAt = ContinuousClock.now
@@ -852,7 +855,7 @@ final class RecordingCoordinator {
             availableBytes: dependencies.availableDiskSpaceBytes(folderURL)
         )
         if initialDiskSpace.shouldStopRecording {
-            await discardPrewarmed(prewarmed)
+            discardPrewarmedInBackground(prewarmed)
             clearAttemptIfActive(attemptID)
             elapsedSeconds = 0
             state = .idle
@@ -866,7 +869,9 @@ final class RecordingCoordinator {
         presentControlsIfNeeded()
         presentAreaBorderIfNeeded()
 
-        let videoURL = prewarmed?.videoURL ?? RecordingFileNaming.uniqueVideoURL(in: folderURL, for: .now)
+        // Named for when the take starts (the countdown's end), also for a session warmed up during it.
+        let videoURL = RecordingFileNaming.uniqueVideoURL(in: folderURL, for: .now)
+        prewarmed?.session.setOutputURL(videoURL)
         let frameRate = prewarmed?.frameRate ?? dependencies.recordingFrameRate()
         let audioMetadata = RecordingEventLog.AudioMetadata(
             systemAudioCaptured: captureSystemAudio,
@@ -915,7 +920,8 @@ final class RecordingCoordinator {
             activeStartSessionTask = startTask
             try await startTask.value
             activeStartSessionTask = nil
-            // Timing log for the mic cold-start fix (#104): time from the countdown's end to a live take.
+            // Timing log for the mic cold-start fix (#104): countdown end → the output really started writing
+            // (start() waits for it; the session also logs the output start and first frame times).
             let startDelay = startRequestedAt.duration(to: .now)
             Self.logger.info("Capture live \(startDelay.formatted(.units(allowed: [.milliseconds])), privacy: .public) after start request (prewarmed: \(prewarmed != nil, privacy: .public), mic: \(captureMicrophone, privacy: .public))")
 
