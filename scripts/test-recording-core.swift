@@ -14553,8 +14553,36 @@ private func testSensitiveTextRulesIssue96() {
         ("Serial 1234 5678 9012 3456 7890", []),
         ("Batch 4242 4242 4242 4242 4242 done", []),
         ("Lot 7777 4242 4242 4242 4242 done", []),
-        ("Card 4242 4242 4242 4242 123 done", []),
     ], "digit tables")
+
+    // Cards beside dates, amounts, ids and short numbers are still found, and win over phones.
+    checkRedactRuleTable([
+        ("2026-12-01 4242 4242 4242 4242 $49.00", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("12/01/2026 4242 4242 4242 4242", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("4242 4242 4242 4242 2026-12-01", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("4242 4242 4242 4242 49.00", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("Order 1042 4000 0566 5566 5556", [(.cardNumber, "4000 0566 5566 5556")]),
+        ("#1042 4242424242424242", [(.cardNumber, "4242424242424242")]),
+        ("4242 4242 4242 4242 1", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("Card 4242 4242 4242 4242 123 done", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("Card number 4242 4242 4242 4242 Exp 12/28 CVC 123 ZIP 94107", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("4242 4242 4242 4242 12/28 123", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("Amex 3782 822463 10005 08/29", [(.cardNumber, "3782 822463 10005")]),
+        ("1 4242 4242 4242 4242 2028", [(.cardNumber, "4242 4242 4242 4242")]),
+        ("Dec 01 5555 5555 5555 4444 Coffee 4.50", [(.cardNumber, "5555 5555 5555 4444")]),
+        ("•••• 4242", []),
+        ("Visa ending in 4242", []),
+        ("Visa •••• 4242  Expires 12/28", []),
+        ("Dec 01 Coffee 4.50", []),
+    ], "cards in context")
+    var hexRNG = RedactSeededRNG(seed: 40)
+    let hexDigits = Array("0123456789abcdef")
+    var hexHits = 0
+    for _ in 0..<5000 {
+        let sha = String((0..<40).map { _ in hexDigits.randomElement(using: &hexRNG)! })
+        if !SensitiveTextRules.matches(in: "commit \(sha) landed").isEmpty { hexHits += 1 }
+    }
+    check(hexHits == 0, "#96: random 40-hex commit hashes never match (\(hexHits)/5000)")
     let phoneRow = "Phones 555 0100 555 0101 555 0102 555 0103"
     check(!SensitiveTextRules.matches(in: phoneRow).contains { $0.kind == .cardNumber }, "#96: phone row is not a card")
     var digitTableRNG = RedactSeededRNG(seed: 96)
@@ -14588,6 +14616,9 @@ private func testSensitiveTextRulesIssue96() {
         ("key x9Qm4Lr7Tz2Wb8Kc5Nv3Hd6Jf1Sg0Ypa set", [(.apiKey, "x9Qm4Lr7Tz2Wb8Kc5Nv3Hd6Jf1Sg0Ypa")]),
         ("AWS secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", [(.apiKey, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")]),
         ("secret 8f3kQ2mZr7xT4vNw9pL1sY6hB0cJ5dGa", [(.apiKey, "8f3kQ2mZr7xT4vNw9pL1sY6hB0cJ5dGa")]),
+        ("prodApiToken3f9KxQ7mZpL2vR8sT1wY4bN6c", [(.apiKey, "prodApiToken3f9KxQ7mZpL2vR8sT1wY4bN6c")]),
+        ("STRIPE_SECRET=Xk9mQ2vL7pR4tW8zB3nH6cJ1fD5gS0aY", [(.apiKey, "Xk9mQ2vL7pR4tW8zB3nH6cJ1fD5gS0aY")]),
+        ("x-api-key: live_Mx7Rt2Kp9Wq4Zv8Nb3Hc6Jd1Fg5Ls0Ya", [(.apiKey, "live_Mx7Rt2Kp9Wq4Zv8Nb3Hc6Jd1Fg5Ls0Ya")]),
     ], "api keys")
 
     // Checksum failures, code names, paths and look-alikes are rejected.
@@ -14608,6 +14639,11 @@ private func testSensitiveTextRulesIssue96() {
         ("class NSAccessibilityCustomRotorItemResult2D now", []),
         ("const AUTH_TOKEN_REFRESH_INTERVAL_MS_2024_V2 = 3", []),
         ("Edit Sources/QuarterlyReport/Views/SummaryView2.swift now", []),
+        ("testSensitiveRegionDetectorIssue96WithDarkMode", []),
+        ("kCGImageAlphaPremultipliedLast2DContextRef", []),
+        ("password=CorrectHorseBatteryStaple2024Secure", []),
+        ("commit 9fceb02d0ae598e95dc970b74767f19372d61af8", []),
+        ("UUID 123E4567-E89B-12D3-A456-426614174000", []),
     ], "rejections")
 
     // Recall on random secrets (fixed seed): fully covered as one key.
@@ -14624,6 +14660,18 @@ private func testSensitiveTextRulesIssue96() {
         }
         check(Double(found) / Double(trials) >= 0.95, "#96: random \(name) secrets detected ≥ 95% (\(found)/\(trials))")
         print("#96: random \(name) secret recall \(found)/\(trials)")
+    }
+    // Word prefixes (camelCase or separated) in front of 24 random characters.
+    for prefix in ["prodApiToken", "stagingSecretKey_", "LiveWebhookSigning-", "myCompanyServiceAccountToken"] {
+        var found = 0
+        let trials = 2000
+        for _ in 0..<trials {
+            let secret = prefix + String((0..<24).map { _ in alphanumeric.randomElement(using: &secretRNG)! })
+            let line = "key \(secret) set"
+            if redactMatchedStrings(line).contains(where: { $0.0 == .apiKey && $0.1.count >= 24 }) { found += 1 }
+        }
+        check(Double(found) / Double(trials) >= 0.95, "#96: '\(prefix)' + 24 random detected ≥ 95% (\(found)/\(trials))")
+        print("#96: '\(prefix)' + 24 random recall \(found)/\(trials)")
     }
     check(SensitiveTextRules.isLuhnValid("4242424242424242"), "#96: Luhn accepts test card")
     check(!SensitiveTextRules.isLuhnValid("4242424242424241"), "#96: Luhn rejects off-by-one card")
@@ -14781,6 +14829,13 @@ private func testSensitiveRegionDetectorIssue96() async throws {
     let dense6KRegions = try await SensitiveRegionDetector.regions(in: dense6K)
     print("#96: dense 26 px 6K (6016x3384) detection: \(dense6KRegions.count) regions in \(ContinuousClock.now - clock)")
     checkRedactRegions(dense6KRegions, sampleInk: dense6KInk, context: "dense 6K")
+
+    // Three scans at once share the process-wide tile gate and all complete.
+    async let scanA = SensitiveRegionDetector.regions(in: dense5K)
+    async let scanB = SensitiveRegionDetector.regions(in: dense5K)
+    async let scanC = SensitiveRegionDetector.regions(in: image)
+    let concurrentCounts = try await [scanA.count, scanB.count, scanC.count]
+    check(concurrentCounts == [5, 5, 5], "#96: concurrent scans all complete (got \(concurrentCounts))")
 
     // Cancellation before start and ~20 ms into a 5K run both surface as CancellationError.
     for delay in [Duration.zero, .milliseconds(20)] {

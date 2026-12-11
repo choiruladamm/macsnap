@@ -9,6 +9,19 @@ PLUGIN_PATH="$DEV_DIR/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plu
 # (~30-60 s on first OCR) then stays warm across runs.
 TEST_BIN="$ROOT_DIR/build/recording-core-tests/macsnap-recording-core-tests"
 mkdir -p "$(dirname "$TEST_BIN")"
+# One build+run at a time per checkout, so parallel runs don't overwrite the binary.
+# A lock left by a killed run is reclaimed once its pid is gone.
+LOCK_DIR="$ROOT_DIR/build/recording-core-tests/run.lock"
+until mkdir "$LOCK_DIR" 2>/dev/null; do
+  LOCK_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [[ -n "$LOCK_PID" ]] && ! kill -0 "$LOCK_PID" 2>/dev/null; then
+    rm -rf "$LOCK_DIR"
+    continue
+  fi
+  sleep 1
+done
+echo $$ > "$LOCK_DIR/pid"
+trap 'rm -rf "$LOCK_DIR"' EXIT
 
 swiftc \
   -swift-version 6 \
