@@ -72,7 +72,8 @@ private func generateSyntheticMP4(
     includeAudioTone: Bool = false,
     renderWorkspacePattern: Bool = false,
     renderMovingBand: Bool = false,
-    colorProperties: [String: String]? = nil
+    colorProperties: [String: String]? = nil,
+    renderColorBars: Bool = false
 ) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
     var videoSettings: [String: Any] = [
@@ -137,6 +138,9 @@ private func generateSyntheticMP4(
     var baseImageBytes = [UInt8](repeating: 0, count: baseBytesPerRow * height)
     if renderWorkspacePattern {
         renderMockWorkspaceBackground(into: &baseImageBytes, width: width, height: height, bytesPerRow: baseBytesPerRow)
+        if renderColorBars {
+            renderSaturatedColorBars(into: &baseImageBytes, width: width, height: height, bytesPerRow: baseBytesPerRow)
+        }
     }
 
     // Prepare audio format description if tone requested.
@@ -291,6 +295,39 @@ private func generateSyntheticMP4(
 
 /// Draws a clean macOS-style synthetic workspace canvas with 4 distinctly colored quadrant cards
 /// so both human visual inspection and automated pixel-coverage assertions are unmistakable.
+/// Saturated bars (top 45%) and a red→blue gradient (bottom 20%) over the workspace pattern, so color
+/// handling changes show up on flat saturated areas (#106 review: cyan and yellow-green shifted).
+private func renderSaturatedColorBars(into bytes: inout [UInt8], width: Int, height: Int, bytesPerRow: Int) {
+    let bars: [(r: UInt8, g: UInt8, b: UInt8)] = [
+        (255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255),
+        (255, 0, 255), (255, 255, 0), (160, 230, 44), (255, 140, 0),
+    ]
+    let barsBottom = Int(Double(height) * 0.45)
+    for y in 0..<barsBottom {
+        let row = y * bytesPerRow
+        for x in 0..<width {
+            let bar = bars[min(bars.count - 1, x * bars.count / width)]
+            let off = row + x * 4
+            bytes[off] = bar.b
+            bytes[off + 1] = bar.g
+            bytes[off + 2] = bar.r
+            bytes[off + 3] = 255
+        }
+    }
+    let gradientTop = Int(Double(height) * 0.8)
+    for y in gradientTop..<height {
+        let row = y * bytesPerRow
+        for x in 0..<width {
+            let t = Double(x) / Double(max(1, width - 1))
+            let off = row + x * 4
+            bytes[off] = UInt8((255.0 * t).rounded())
+            bytes[off + 1] = 0
+            bytes[off + 2] = UInt8((255.0 * (1.0 - t)).rounded())
+            bytes[off + 3] = 255
+        }
+    }
+}
+
 private func renderMockWorkspaceBackground(into bytes: inout [UInt8], width: Int, height: Int, bytesPerRow: Int) {
     // Base neutral dark slate canvas + subtle 64px grid lines.
     for y in 0..<height {
@@ -16535,17 +16572,48 @@ private func testExportColorsMatchLegacyPathIssue106() async throws {
     try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tempDir) }
 
+    func frameImages(_ url: URL, composition: AVVideoComposition? = nil, times: [Double]) async throws -> [CGImage] {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        gen.videoComposition = composition
+        var images: [CGImage] = []
+        for t in times {
+            images.append(try await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image)
+        }
+        return images
+    }
+    func gifFrames(_ url: URL, indices: [Int]) -> [CGImage] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return [] }
+        return indices.compactMap { CGImageSourceCreateImageAtIndex(source, $0, nil) }
+    }
+    func worst(_ a: [CGImage], _ b: [CGImage], _ label: String) -> (mean: Double, over8: Double) {
+        check(a.count == b.count && !a.isEmpty, "#106 color [\(label)]: comparable frame sets (\(a.count) vs \(b.count))")
+        var result = (mean: 0.0, over8: 0.0)
+        for (x, y) in zip(a, b) {
+            guard let d = colorDifference(x, y) else {
+                check(false, "#106 color [\(label)]: same-size frames")
+                continue
+            }
+            result = (max(result.mean, d.mean), max(result.over8, d.over8))
+        }
+        return result
+    }
+
     let width = 1280, height = 800, fps = 30, duration = 2.0
-    let cases: [(String, [String: String])] = [
-        ("BT.709", colorTags709),
-        ("Display P3", colorTagsP3),
-        ("sRGB transfer", colorTagsSRGBTransfer),
+    let times = [0.2, 1.0, 1.8]
+    let cases: [(String, [String: String], Bool)] = [
+        ("BT.709", colorTags709, false),
+        ("Display P3", colorTagsP3, false),
+        ("sRGB transfer", colorTagsSRGBTransfer, false),
+        ("Display P3 color bars", colorTagsP3, true),
+        ("BT.709 color bars", colorTags709, true),
     ]
-    for (name, tags) in cases {
+    for (name, tags, bars) in cases {
         let master = tempDir.appending(path: "Design review \(name).mp4")
         try await generateSyntheticMP4(
             at: master, width: width, height: height, fps: fps, frameCount: Int(duration) * fps,
-            renderWorkspacePattern: true, colorProperties: tags
+            renderWorkspacePattern: true, colorProperties: tags, renderColorBars: bars
         )
         var samples: [RecordingEventLog.CursorSample] = []
         for t in stride(from: 0.0, through: duration, by: 0.1) {
@@ -16557,36 +16625,52 @@ private func testExportColorsMatchLegacyPathIssue106() async throws {
         var framed = RecordingExportConfig.default
         framed.frameStyle = .framedDefault
         for (styleName, config) in [("plain", RecordingExportConfig.default), ("framed", framed)] {
-            let legacyURL = tempDir.appending(path: "\(name) \(styleName) legacy.mp4")
-            let newURL = tempDir.appending(path: "\(name) \(styleName) new.mp4")
+            let label = "\(name) \(styleName)"
+
+            // MP4: new 4:2:0-output compositor vs the pre-#106 BGRA path.
+            let legacyURL = tempDir.appending(path: "\(label) legacy.mp4")
+            let newURL = tempDir.appending(path: "\(label) new.mp4")
             _ = try await RecordingExporter.export(
                 masterVideoURL: master, outputURL: legacyURL, config: config,
                 compositor: LegacyBGRAVideoCompositor.self
             )
             _ = try await RecordingExporter.export(masterVideoURL: master, outputURL: newURL, config: config)
+            let mp4 = worst(try await frameImages(legacyURL, times: times), try await frameImages(newURL, times: times), label)
+            print(String(format: "  [%@] MP4 vs legacy BGRA path: mean abs diff %.2f/255, %.2f%% of samples off by >8", label, mp4.mean, mp4.over8 * 100))
+            check(mp4.mean <= 1.8, "#106 color [\(label)]: MP4 mean abs diff vs legacy BGRA path <= 1.8 (got \(mp4.mean))")
+            check(mp4.over8 <= 0.025, "#106 color [\(label)]: MP4 <= 2.5% of samples off by >8 vs legacy BGRA path (got \(mp4.over8))")
 
-            let legacyGen = AVAssetImageGenerator(asset: AVURLAsset(url: legacyURL))
-            let newGen = AVAssetImageGenerator(asset: AVURLAsset(url: newURL))
-            for gen in [legacyGen, newGen] {
-                gen.requestedTimeToleranceBefore = .zero
-                gen.requestedTimeToleranceAfter = .zero
+            // Preview: the editor's composition (base compositor) vs the legacy BGRA compositor.
+            let asset = AVURLAsset(url: master)
+            let info = try await RecordingVideoCompositionBuilder.loadVideoInfo(for: asset)
+            let plan = RecordingRenderPlan.make(
+                eventLog: log, sourceSize: info.naturalSize, duration: info.duration.seconds,
+                frameRate: info.frameRate, config: config
+            )
+            func composition(_ compositor: RecordingVideoCompositor.Type) -> AVVideoComposition {
+                RecordingVideoCompositionBuilder.makeVideoComposition(
+                    videoTrackID: info.track.trackID, duration: info.duration, renderPlan: plan, compositor: compositor
+                )
             }
-            var worstMean = 0.0
-            var worstOver8 = 0.0
-            for t in [0.2, 1.0, 1.8] {
-                let time = CMTime(seconds: t, preferredTimescale: 600)
-                let legacy = try await legacyGen.image(at: time).image
-                let current = try await newGen.image(at: time).image
-                guard let diff = colorDifference(legacy, current) else {
-                    check(false, "#106 color [\(name) \(styleName)]: frames comparable at \(t)s")
-                    continue
-                }
-                worstMean = max(worstMean, diff.mean)
-                worstOver8 = max(worstOver8, diff.over8)
-            }
-            print(String(format: "  [%@ %@] vs legacy BGRA path: mean abs diff %.2f/255, %.2f%% of samples off by >8", name, styleName, worstMean, worstOver8 * 100))
-            check(worstMean <= 2.5, "#106 color [\(name) \(styleName)]: mean abs diff vs legacy BGRA path <= 2.5 (got \(worstMean))")
-            check(worstOver8 <= 0.02, "#106 color [\(name) \(styleName)]: <= 2% of samples off by >8 vs legacy BGRA path (got \(worstOver8))")
+            let preview = worst(
+                try await frameImages(master, composition: composition(LegacyBGRAVideoCompositor.self), times: times),
+                try await frameImages(master, composition: composition(RecordingVideoCompositor.self), times: times),
+                "\(label) preview"
+            )
+            print(String(format: "  [%@] preview vs legacy BGRA path: mean abs diff %.2f/255", label, preview.mean))
+            check(preview.mean <= 0.5, "#106 color [\(label)]: preview mean abs diff vs legacy BGRA path <= 0.5 (got \(preview.mean))")
+
+            // GIF: default compositor vs the legacy BGRA compositor.
+            let legacyGIF = tempDir.appending(path: "\(label) legacy.gif")
+            let newGIF = tempDir.appending(path: "\(label) new.gif")
+            _ = try await RecordingGIFExporter.export(
+                masterVideoURL: master, outputURL: legacyGIF, renderConfig: config,
+                compositor: LegacyBGRAVideoCompositor.self
+            )
+            _ = try await RecordingGIFExporter.export(masterVideoURL: master, outputURL: newGIF, renderConfig: config)
+            let gif = worst(gifFrames(legacyGIF, indices: [0, 5, 10]), gifFrames(newGIF, indices: [0, 5, 10]), "\(label) GIF")
+            print(String(format: "  [%@] GIF vs legacy BGRA path: mean abs diff %.2f/255", label, gif.mean))
+            check(gif.mean <= 0.5, "#106 color [\(label)]: GIF mean abs diff vs legacy BGRA path <= 0.5 (got \(gif.mean))")
         }
     }
 }

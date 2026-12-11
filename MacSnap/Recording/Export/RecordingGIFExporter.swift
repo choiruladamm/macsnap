@@ -50,6 +50,7 @@ nonisolated enum RecordingGIFExporter {
         gifConfig: RecordingGIFExportConfig = .default,
         allowExportWithoutEventLog: Bool = false,
         fileMover: RecordingExporter.FileMover = .live,
+        compositor: RecordingVideoCompositor.Type = RecordingVideoCompositor.self,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> RecordingExportResult {
         try Task.checkCancellation()
@@ -113,7 +114,8 @@ nonisolated enum RecordingGIFExporter {
         let videoComposition = RecordingVideoCompositionBuilder.makeVideoComposition(
             videoTrackID: videoInfo.track.trackID,
             duration: videoInfo.duration,
-            renderPlan: renderPlan
+            renderPlan: renderPlan,
+            compositor: compositor
         )
         // Drive the compositor at target GIF fps so it never renders skipped 60 fps source frames.
         videoComposition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))

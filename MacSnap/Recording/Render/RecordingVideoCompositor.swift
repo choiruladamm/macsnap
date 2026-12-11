@@ -12,10 +12,12 @@ import Synchronization
 /// Works identically for both offline export and F8c live preview (`AVPlayerItem.videoComposition`).
 /// Uses `cacheIntermediates: false` + per-frame `autoreleasepool` to keep RSS flat across long exports.
 ///
-/// Decodes source frames as native 4:2:0 YCbCr (Core Image converts on the GPU) and queues each frame's
-/// GPU render without blocking on it, so CPU frame setup, GPU compositing and the reader/encoder overlap.
-/// This class outputs BGRA (preview, GIF); `RecordingVideoCompositorYUV` outputs encoder-native 4:2:0
-/// for MP4 export so the encoder skips a BGRA→YUV pass (#106).
+/// Decodes source frames as BGRA (the decoder's color handling, kept identical for preview, GIF and MP4)
+/// and queues each frame's GPU render without blocking on it, so CPU frame setup, GPU compositing and the
+/// reader/encoder overlap. This class outputs BGRA (preview, GIF); `RecordingVideoCompositorYUV` outputs
+/// encoder-native 4:2:0 for MP4 export so the encoder skips a BGRA→YUV pass (#106).
+///
+/// Decoding 4:2:0 and letting Core Image convert shifted saturated Display P3 colors, so decode stays BGRA.
 nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     // Safety invariant for `@unchecked Sendable`:
     // - `ciContext`, `colorSpace`, `frameRenderer`, and `renderQueue` are immutable thread-safe components.
@@ -38,7 +40,7 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
     }
 
     /// Pixel format the compositor asks the decoder for.
-    class var sourcePixelFormat: OSType { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }
+    class var sourcePixelFormat: OSType { kCVPixelFormatType_32BGRA }
 
     /// Pixel format of composed output frames.
     class var outputPixelFormat: OSType { kCVPixelFormatType_32BGRA }
@@ -147,9 +149,14 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
 
                 let outputBounds = CGRect(origin: .zero, size: instruction.renderPlan.outputSize)
                 if CVPixelBufferGetPlaneCount(outputBuffer) > 0 {
-                    // Carry the source's color tags so Core Image writes YCbCr in the same space the
-                    // pre-#106 BGRA path handed VideoToolbox; tagging 709 here shifted P3/sRGB masters.
-                    CVBufferPropagateAttachments(sourceBuffer, outputBuffer)
+                    // Carry only the source's color tags (not its size-specific aperture/aspect tags) so
+                    // Core Image writes YCbCr in the space the pre-#106 BGRA path handed VideoToolbox;
+                    // hard-tagging 709 here shifted Display P3 and sRGB-transfer masters.
+                    for key in [kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrixKey] {
+                        if let value = CVBufferCopyAttachment(sourceBuffer, key, nil) {
+                            CVBufferSetAttachment(outputBuffer, key, value, .shouldPropagate)
+                        }
+                    }
                     if CVBufferCopyAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, nil) == nil {
                         CVBufferSetAttachment(outputBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
                     }
