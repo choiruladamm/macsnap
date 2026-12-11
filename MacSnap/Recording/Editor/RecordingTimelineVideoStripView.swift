@@ -54,7 +54,11 @@ struct RecordingTimelineVideoStripView: View {
                 guard RecordingTimelineZoomGeometry.needsDenseFilmstripFrames(
                     tileCount: tileCount,
                     thumbnailCount: thumbnails.count
-                ) else { return }
+                ) else {
+                    // Back to base thumbnails (e.g. Fit): stop any decode still running.
+                    frameCache.cancelPending()
+                    return
+                }
                 let tileDuration = duration / Double(tileCount)
                 let tileWidth = tracksWidth / Double(tileCount)
                 frameCache.request(RecordingTimelineFrameCache.Request(

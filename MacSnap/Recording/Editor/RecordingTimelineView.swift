@@ -83,9 +83,12 @@ struct RecordingTimelineView: View {
                 }
                 .onScrollPhaseChange { _, phase in
                     // Interacting / decelerating are user scrolls (trackpad, wheel, scroller); programmatic
-                    // `scrollTo` never enters them. Suspend playhead follow so playback doesn't undo it.
+                    // `scrollTo` never enters them. Suspend playhead follow so playback doesn't undo it,
+                    // and only let a visible playhead resume it after the scroll goes idle.
                     if phase == .interacting || phase == .decelerating {
-                        scrollState.follow.userDidScroll()
+                        scrollState.follow.userScrollBegan()
+                    } else if phase == .idle {
+                        scrollState.follow.userScrollEnded()
                     }
                 }
                 .onChange(of: zoom) { oldZoom, newZoom in

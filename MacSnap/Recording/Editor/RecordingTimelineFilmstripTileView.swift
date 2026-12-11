@@ -1,8 +1,9 @@
 import CoreGraphics
 import SwiftUI
 
-/// One filmstrip tile. Reads the lazily decoded frame in its own body so a landing frame re-renders only
-/// this tile, falling back to the nearest base thumbnail as an instant placeholder.
+/// One filmstrip tile. Reads the lazily decoded frame in its own body, so a landing frame re-renders the
+/// visible tiles (they share the cache's `revision`) rather than the filmstrip or timeline. Falls back to
+/// the nearest base thumbnail as an instant placeholder.
 struct RecordingTimelineFilmstripTileView: View {
     let frameCache: RecordingTimelineFrameCache
     let frameTime: Double

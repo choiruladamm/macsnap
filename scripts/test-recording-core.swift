@@ -209,10 +209,11 @@ private func generateSyntheticMP4(
                                 }
                             } else {
                                 let shade = UInt8((nextVideoFrame * 7) % 255)
-                                // Optional bright band that jumps one tenth across per frame, so adjacent
-                                // frames look clearly different in a zoomed filmstrip.
+                                // Optional bright band that jumps three tenths across per frame, so adjacent
+                                // frames look clearly different in a zoomed filmstrip (a one-tenth step roughly
+                                // matches the tile step and reads as a static stripe pattern).
                                 let bandWidth = max(1, width / 10)
-                                let bandMinX = (nextVideoFrame % 10) * bandWidth
+                                let bandMinX = ((nextVideoFrame * 3) % 10) * bandWidth
                                 for y in 0..<height {
                                     let rowStart = y * dstBytesPerRow
                                     for x in 0..<width {
@@ -12847,6 +12848,35 @@ private func testEditorLayoutAndPolishIssue78(screenshotDir: URL?) throws {
 
 // MARK: - Issue #105: timeline zoom + separable trim handles
 
+/// Which tenth of the frame width holds the bright moving band drawn by `renderMovingBand` clips.
+private func brightBandDecile(_ image: CGImage) -> Int {
+    let width = 100
+    let height = 10
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+    let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+        guard let context = CGContext(
+            data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+    guard drawn else { return -1 }
+    // Band is yellow (high G, low B); the background is purple (low G, high B).
+    var best = (decile: -1, score: Int.min)
+    for decile in 0..<10 {
+        var score = 0
+        for x in (decile * 10 + 2)..<(decile * 10 + 8) {
+            for y in 0..<height {
+                let offset = (y * width + x) * 4
+                score += Int(pixels[offset + 1]) - Int(pixels[offset + 2])
+            }
+        }
+        if score > best.score { best = (decile, score) }
+    }
+    return best.decile
+}
+
 private func testTimelineZoomAndTrimHandlesIssue105(screenshotDir: URL?) async throws {
     print("Running testTimelineZoomAndTrimHandlesIssue105...")
     typealias Geo = RecordingTimelineZoomGeometry
@@ -13030,20 +13060,50 @@ private func testTimelineZoomAndTrimHandlesIssue105(screenshotDir: URL?) async t
             follow.offset(forPlayheadTime: t, isPlaying: playing, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content)
         }
         _ = tick(10.0, offset: 1040)
-        follow.userDidScroll()
+        follow.userScrollBegan()
+        follow.userScrollEnded()
         // User scrolled to the end (offset 5460); playback ticks at ~10 s must not yank the view back.
         var yanked = false
         for k in 1...60 where tick(10.0 + Double(k) / 30.0, offset: 5460) != nil { yanked = true }
         check(!yanked && follow.isSuspended, "#105 S1: playback ticks don't undo a manual scroll")
-        // Playhead reaches the viewport (offset 5460 = 52.5 s): follow resumes and pages again later.
+        // Playhead reaches the viewport (offset 5460 = 52.5 s) after the scroll ended: follow resumes.
         _ = tick(53.0, offset: 5460)
         check(!follow.isSuspended, "#105 S1: follow resumes once the playhead is back in view")
 
-        follow.userDidScroll()
+        // M1: a gradual scroll (40 pt per 30 Hz tick, the reviewer's harness) that starts with the playhead
+        // visible and then pushes it off screen must never be yanked back, in either direction.
+        for direction in [1.0, -1.0] {
+            var gradual = RecordingTimelinePlayheadFollow()
+            var offset = 2600.0 // playhead at 30 s = x 3120, visible
+            var playhead = 30.0
+            _ = gradual.offset(forPlayheadTime: playhead, isPlaying: true, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content)
+            gradual.userScrollBegan()
+            var yanks = 0
+            for _ in 0..<30 {
+                offset = min(max(0, offset + 40 * direction), content - 780)
+                playhead += 1.0 / 30.0
+                if gradual.offset(forPlayheadTime: playhead, isPlaying: true, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content) != nil {
+                    yanks += 1
+                }
+            }
+            check(yanks == 0 && gradual.isSuspended, "#105 M1: gradual scroll \(direction > 0 ? "forward" : "back") past the playhead is not undone (yanks \(yanks))")
+            // Momentum ends with the playhead off screen: still no yank.
+            gradual.userScrollEnded()
+            playhead += 1.0 / 30.0
+            check(gradual.offset(forPlayheadTime: playhead, isPlaying: true, totalDuration: 60, offset: offset, viewportWidth: 780, contentWidth: content) == nil,
+                  "#105 M1: scroll ending off the playhead keeps the user's position (\(direction > 0 ? "forward" : "back"))")
+        }
+        // While still scrolling, the playhead being visible does not resume following.
+        var scrolling = RecordingTimelinePlayheadFollow()
+        scrolling.userScrollBegan()
+        _ = scrolling.offset(forPlayheadTime: 30, isPlaying: true, totalDuration: 60, offset: 2600, viewportWidth: 780, contentWidth: content)
+        check(scrolling.isSuspended, "#105 M1: a visible playhead mid-scroll doesn't resume follow")
+
+        follow.userScrollBegan()
         check(tick(30.0, offset: 0) != nil && !follow.isSuspended, "#105 S1: a seek jump while playing resumes follow and pages")
-        follow.userDidScroll()
+        follow.userScrollBegan()
         check(tick(30.05, playing: false, offset: 5460) != nil, "#105 S1: a step while paused resumes follow")
-        follow.userDidScroll()
+        follow.userScrollBegan()
         follow.playbackDidStart()
         check(!follow.isSuspended, "#105 S1: starting playback resumes follow")
 
@@ -13157,18 +13217,31 @@ private func testTimelineZoomAndTrimHandlesIssue105(screenshotDir: URL?) async t
             tolerance: 600.0 / Double(tiles.count) * 0.5,
             maxPixelSize: CGSize(width: tiles.width * 2, height: 96)
         )
-        // A first request for other tiles is cancelled by the visible one (tiles scrolled out).
-        frameCache.request(RecordingTimelineFrameCache.Request(url: changingURL, times: [1, 2, 3, 4, 5], tolerance: 0.1, maxPixelSize: CGSize(width: 170, height: 96)))
+        // A fling: the visible window moves every few ms (20 superseded requests for tiles that scrolled out),
+        // then settles. The debounce + serialized batches decode only the settled tiles.
+        let flingTimes: [[Double]] = (0..<20).map { step in (0..<5).map { Double(step * 5 + $0) + 1.0 } }
+        for flingRequest in flingTimes {
+            frameCache.request(RecordingTimelineFrameCache.Request(url: changingURL, times: flingRequest, tolerance: 0.1, maxPixelSize: CGSize(width: 170, height: 96)))
+            try await Task.sleep(for: .milliseconds(5))
+        }
         frameCache.request(request)
         await frameCache.waitForPendingFrames()
+        check(flingTimes.joined().allSatisfy { frameCache.image(at: $0) == nil }, "#105 N-d: superseded fling requests were cancelled before decoding")
+        check(frameCache.decodeCount == times.count, "#105 S-a: a fling decodes only the settled visible tiles (\(frameCache.decodeCount) decodes for \(times.count) tiles)")
         let images = times.compactMap { frameCache.image(at: $0) }
         check(images.count == times.count, "#105 S2: every visible tile got a decoded frame (\(images.count)/\(times.count))")
         check(images.allSatisfy { $0.width <= Int(tiles.width * 2) + 1 }, "#105 S2: decoded frames are tile-sized")
-        let distinctPixels = Set(images.compactMap { image -> UInt8? in
-            guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return nil }
-            return bytes[0]
-        })
-        check(distinctPixels.count >= times.count / 2, "#105 S2: tiles show different frames, not one repeated thumbnail (\(distinctPixels.count) distinct)")
+        // The clip draws a bright band that steps three tenths across per frame: tiles must show the band at
+        // different positions (different frames), not one frame with a different tint.
+        let bandPositions = images.map(brightBandDecile)
+        check(Set(bandPositions).count >= 8, "#105 S2: tiles show distinct frames, band at \(Set(bandPositions).count) positions (\(bandPositions))")
+        for (time, position) in zip(times, bandPositions) {
+            let frame = Int(time.rounded(.down))
+            if position != (frame * 3) % 10, position != ((frame + 1) * 3) % 10 {
+                check(false, "#105 S2: tile at \(time) s shows its own frame (band decile \(position), frame \(frame))")
+                break
+            }
+        }
         frameCache.cancelAll()
         check(frameCache.image(at: times[0]) == nil, "#105 S2: closing the editor drops cached frames")
     }
