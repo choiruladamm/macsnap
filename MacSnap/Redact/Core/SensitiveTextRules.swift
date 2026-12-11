@@ -53,9 +53,16 @@ nonisolated enum SensitiveTextRules {
             #/0\d{1,4}[ \-]\d{3,4}[ \-]\d{3,4}/#,
         ]
         return patterns.flatMap { text.ranges(of: $0) }
-            .filter { range in
+            .compactMap { range -> Range<String.Index>? in
+                // A greedy match can swallow a following number (`+62 812 3456 7890 12950`):
+                // drop trailing groups until it fits a phone's 15 digits.
+                var range = range
+                while text[range].filter(\.isASCIIDigit).count > 15,
+                      let cut = text[range].lastIndex(where: { " .-".contains($0) }) {
+                    range = range.lowerBound..<cut
+                }
                 let digits = text[range].filter(\.isASCIIDigit).count
-                return (7...15).contains(digits) && !isInsideLargerNumber(range, in: text)
+                return (7...15).contains(digits) && !isInsideLargerNumber(range, in: text) ? range : nil
             }
             .map { SensitiveTextMatch(kind: .phoneNumber, range: $0) }
     }
@@ -140,7 +147,7 @@ nonisolated enum SensitiveTextRules {
             #/\d{4}-\d{1,2}-\d{1,2}/#,                  // 2026-12-01
             #/\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}/#,        // 12/01/2026, 01.12.2026
             #/\d{1,2}:\d{2}(?::\d{2})?/#,              // 14:32
-            #/\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}(?!\d)/#, // 1.250.000, 1,299.00, 49.00
+            #/\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{1,2}(?![\d\/])/#, // 1.250.000, 1,299.00, 49.00 (not `…,12/28`)
             #/#\d+/#,                                   // #1042
         ]
     }
@@ -161,7 +168,7 @@ nonisolated enum SensitiveTextRules {
     /// Country code + check digits + BBAN, compact or in groups of four. When a greedy match
     /// swallows trailing uppercase words, trailing groups are dropped until mod-97 passes.
     static func ibans(in text: String) -> [SensitiveTextMatch] {
-        text.ranges(of: #/\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{1,4}){3,8}\b/#).compactMap { range in
+        text.ranges(of: #/\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{1,4}){3,8}\b/#.wordBoundaryKind(.simple)).compactMap { range in
             var end = range.upperBound
             while true {
                 let candidate = text[range.lowerBound..<end]
@@ -207,8 +214,15 @@ nonisolated enum SensitiveTextRules {
             #/\bAIza[0-9A-Za-z_\-]{35}/#,
         ]
         var known: [Range<String.Index>] = []
-        for range in prefixed.flatMap({ text.ranges(of: $0) }) where !known.contains(where: { $0.overlaps(range) }) {
+        // Simple word boundaries: Unicode rules don't break at `:`/`.` between letters (`key:AKIA…`).
+        for range in prefixed.flatMap({ text.ranges(of: $0.wordBoundaryKind(.simple)) }) where !known.contains(where: { $0.overlaps(range) }) {
             known.append(range)
+        }
+        // Hex secrets (`openssl rand -hex 32`) after a KEY/SECRET/TOKEN/PASSWORD label or `Bearer`.
+        // Unlabelled hex stays out, so git SHAs and checksums aren't flagged.
+        let labelledHex = text.matches(of: #/(?i:(?:key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_\-]*["']?\s*[:=]\s*["']?|bearer\s+)([0-9A-Fa-f]{32,})(?![0-9A-Za-z])/#)
+        for match in labelledHex where !known.contains(where: { $0.overlaps(match.output.1.startIndex..<match.output.1.endIndex) }) {
+            known.append(match.output.1.startIndex..<match.output.1.endIndex)
         }
         let generic = text.ranges(of: #/[A-Za-z0-9_\-+\/=.]{32,}/#).compactMap { range -> Range<String.Index>? in
             guard !known.contains(where: { $0.overlaps(range) }) else { return nil }
@@ -297,17 +311,23 @@ nonisolated enum SensitiveTextRules {
     }
 
     /// True when the match is a fragment of a longer number, decimal or grouped amount
-    /// (a digit, or `.`/`,` then digit, right before or after it).
+    /// (a digit, or a digit then `.`/`,`, right before it; a digit, or `.` then a digit, after it).
     private static func isInsideLargerNumber(_ range: Range<String.Index>, in text: String) -> Bool {
         if range.lowerBound > text.startIndex {
-            let before = text[text.index(before: range.lowerBound)]
-            if before.isASCIIDigit || before == "." || before == "," { return true }
+            let beforeIndex = text.index(before: range.lowerBound)
+            let before = text[beforeIndex]
+            if before.isASCIIDigit { return true }
+            // `1,4242…` is a fragment; `Doe,4242…` (CSV) and `Telp.0812…` aren't.
+            if (before == "." || before == ","), beforeIndex > text.startIndex,
+               text[text.index(before: beforeIndex)].isASCIIDigit { return true }
         }
         guard range.upperBound < text.endIndex else { return false }
         let after = text[range.upperBound]
         if after.isASCIIDigit { return true }
         let next = text.index(after: range.upperBound)
-        return (after == "." || after == ",") && next < text.endIndex && text[next].isASCIIDigit
+        // A decimal point continues the number; a comma after a card or phone is a CSV
+        // separator (`…4242,12/28`), not a decimal.
+        return after == "." && next < text.endIndex && text[next].isASCIIDigit
     }
 }
 

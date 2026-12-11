@@ -14749,6 +14749,30 @@ private func testSensitiveTextRulesIssue96() {
     let prose = redactProseLines.joined(separator: " ")
     let proseMatches = SensitiveTextRules.matches(in: prose)
     check(proseMatches.isEmpty, "#96: prose with dates, prices and versions yields zero matches (got \(proseMatches.map(\.kind)))")
+
+    // Final-review gaps: values after `,`/`.` with no digit before, phones followed by another
+    // number, `label:VALUE` without a space, and hex secrets after a label or `Bearer`.
+    let hexSecret = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    let hexKey = "3f2b8c1e9a7d4f6b0c5e8a2d1f9b7c3e"
+    checkRedactRuleTable([
+        ("Jane Doe,ops@example.com,4242424242424242,12/28", [(.email, "ops@example.com"), (.cardNumber, "4242424242424242")]),
+        ("Telp.0812-3456-7890", [(.phoneNumber, "0812-3456-7890")]),
+        ("Jane Doe,0812-3456-7890,Jakarta", [(.phoneNumber, "0812-3456-7890")]),
+        ("Jane Doe,+62 812-3456-7890,Jakarta", [(.phoneNumber, "+62 812-3456-7890")]),
+        ("+62 812 3456 7890 12950", [(.phoneNumber, "+62 812 3456 7890")]),
+        ("+44 20 7946 0958 2026", [(.phoneNumber, "+44 20 7946 0958")]),
+        ("IBAN:DE89370400440532013000", [(.iban, "DE89370400440532013000")]),
+        ("IBAN:GB82 WEST 1234 5698 7654 32", [(.iban, "GB82 WEST 1234 5698 7654 32")]),
+        ("Rek.DE89 3704 0044 0532 0130 00", [(.iban, "DE89 3704 0044 0532 0130 00")]),
+        ("key:AKIAIOSFODNN7EXAMPLE", [(.apiKey, "AKIAIOSFODNN7EXAMPLE")]),
+        ("aws_access_key_id:AKIAIOSFODNN7EXAMPLE", [(.apiKey, "AKIAIOSFODNN7EXAMPLE")]),
+        ("SESSION_SECRET=\(hexSecret)", [(.apiKey, hexSecret)]),
+        ("DD_API_KEY=\(hexKey)", [(.apiKey, hexKey)]),
+        ("api_key: \(hexKey)", [(.apiKey, hexKey)]),
+        ("Authorization: Bearer \(hexSecret)", [(.apiKey, hexSecret)]),
+        ("commit \(hexSecret.prefix(40)) merged", []),
+        ("Price 1,4242 units", []),
+    ], "final-review gaps")
 }
 
 /// A line of text to render: `prefix` in body font, then optional `sample` in mono font.
