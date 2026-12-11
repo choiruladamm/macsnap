@@ -471,6 +471,8 @@ private final class LibraryRefreshProbe {
     var isFirstScanHeld = false
     var events = 0
     var gate: CheckedContinuation<Void, Never>?
+    var tailRequest: Task<Void, Never>?
+    var didGiveUp = false
 }
 
 /// Polls `condition` on the main actor until it holds or `timeout` passes.
@@ -539,6 +541,35 @@ private func testLibraryReloadCoalescerIssue119() async throws {
     await joinA.value
     await joinB.value
     check(probe.scans.count == 1, "#119: plain requests during a scan don't add a scan (got \(probe.scans.count))")
+
+    // Scan tail: a forced request queued in the scan's last synchronous step runs after the scan's own
+    // loop check but before the first caller resumes. It must start a new scan, not join the finished one.
+    probe.scans = []
+    func tail() async {
+        let names = await LibraryScanner.scan(folder: folder).map(\.url.lastPathComponent).sorted()
+        probe.scans.append(names)
+        if probe.scans.count == 1 {
+            try? writeTinyPNG(at: folder.appending(path: "Budget summary.png"))
+            probe.tailRequest = Task { await coalescer.run(followUpIfBusy: true, tail) }
+        }
+    }
+    await coalescer.run(followUpIfBusy: false, tail)
+    await probe.tailRequest?.value
+    check(probe.scans.count == 2, "#119: a forced request at the scan tail runs one more scan (got \(probe.scans.count))")
+    check(probe.scans.last?.contains("Budget summary.png") == true, "#119: the tail scan sees the file written at the end of the previous scan")
+
+    // A cancelled run doesn't clear the run that replaced it.
+    probe.scans = []
+    let stale = Task { await coalescer.run(followUpIfBusy: false, slow) }
+    try? await Task.sleep(for: .milliseconds(20))
+    coalescer.cancel()
+    let replacement = Task { await coalescer.run(followUpIfBusy: false, slow) }
+    try? await Task.sleep(for: .milliseconds(20))
+    await stale.value
+    let joiner = Task { await coalescer.run(followUpIfBusy: false, slow) }
+    await replacement.value
+    await joiner.value
+    check(probe.scans.count == 2, "#119: after cancel, a join attaches to the replacement run (got \(probe.scans.count))")
 }
 
 private func testLibraryFolderWatcherIssue119() async throws {
@@ -548,8 +579,12 @@ private func testLibraryFolderWatcherIssue119() async throws {
     defer { try? fm.removeItem(at: folder) }
 
     let probe = LibraryRefreshProbe()
+    guard let changes = LibraryFolderWatcher.changes(in: folder, debounce: .milliseconds(150)) else {
+        check(false, "#119: watcher should open an existing folder")
+        return
+    }
     let watcher = Task {
-        for await _ in LibraryFolderWatcher.changes(in: folder, debounce: .milliseconds(150)) {
+        for await _ in changes {
             probe.events += 1
         }
     }
@@ -584,10 +619,34 @@ private func testLibraryFolderWatcherIssue119() async throws {
     try? await Task.sleep(for: .milliseconds(400))
     check(probe.events == afterCancel, "#119: no changes are delivered after the watcher is cancelled")
 
-    // A folder that can't be opened ends the stream right away instead of hanging.
-    var missingEvents = 0
-    for await _ in LibraryFolderWatcher.changes(in: folder.appending(path: "Missing")) { missingEvents += 1 }
-    check(missingEvents == 0, "#119: watching a missing folder finishes immediately")
+    // A folder that can't be opened gives no stream, and `watch` gives up after a few spaced retries.
+    let missing = folder.appending(path: "Missing", directoryHint: .isDirectory)
+    check(LibraryFolderWatcher.changes(in: missing) == nil, "#119: a missing folder can't be watched")
+    let gaveUp = Task { await LibraryFolderWatcher.watch(missing, retryDelay: .milliseconds(10)) { probe.events += 1 } }
+    let giveUpProbe = Task { await gaveUp.value; probe.didGiveUp = true }
+    check(await waitUntil(timeout: .seconds(2)) { probe.didGiveUp }, "#119: watching a missing folder stops instead of spinning")
+    gaveUp.cancel()
+    giveUpProbe.cancel()
+
+    // The save folder is moved away and a new one is created at the same path: the watch follows the path.
+    let movedAway = fm.temporaryDirectory.appending(path: "macsnap-library-moved-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? fm.removeItem(at: movedAway) }
+    let replaced = Task {
+        await LibraryFolderWatcher.watch(folder, debounce: .milliseconds(100), retryDelay: .milliseconds(50)) {
+            probe.events += 1
+        }
+    }
+    try? await Task.sleep(for: .milliseconds(50))
+    let beforeMove = probe.events
+    try fm.moveItem(at: folder, to: movedAway)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    check(await waitUntil { probe.events > beforeMove }, "#119: moving the watched folder away triggers a refresh")
+    try? await Task.sleep(for: .milliseconds(200))
+    let beforeWrite = probe.events
+    try writeTinyPNG(at: folder.appending(path: "Inspection checklist.png"))
+    check(await waitUntil { probe.events > beforeWrite }, "#119: a folder recreated at the same path is still watched")
+    replaced.cancel()
+    await replaced.value
 }
 
 private func writeTinyPNG(at url: URL) throws {
@@ -17652,8 +17711,6 @@ struct RecordingCoreTestRunner {
             }
             if args.contains("--scroll-only") {
                 testScrollStitcherIssue95()
-            try await testLibraryReloadCoalescerIssue119()
-            try await testLibraryFolderWatcherIssue119()
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
@@ -17749,6 +17806,8 @@ struct RecordingCoreTestRunner {
             testSensitiveTextRulesIssue96()
             try await testSensitiveRegionDetectorIssue96()
             testScrollStitcherIssue95()
+            try await testLibraryReloadCoalescerIssue119()
+            try await testLibraryFolderWatcherIssue119()
             if runBenchmark {
                 try await testBenchmark60s1080p60AndCancel()
                 try await testExportSpeedBenchmarkIssue106()
