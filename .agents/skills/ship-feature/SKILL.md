@@ -23,7 +23,7 @@ When review changes the spec, record the change as an issue comment so the issue
 
 ## 2. Implement
 
-Delegate to the **implementer**: default Claude Opus (user decision 2026-12-11: "mostly pakai opus aja", Gemini 4 Neon on hold). Use Neon (Antigravity provider, `thought_level: high`) only when the user asks for it again.
+Delegate to the **implementer**: default Gemini 4 Neon (Antigravity provider, `thought_level: high`). Fall back to Claude Opus when Gemini is unavailable or rate-limited; never stop the queue for that.
 
 - Isolated worktree, feature branch, PR against the main branch. The implementer never merges.
 - Fill in [references/brief-implement.md](references/brief-implement.md). The brief is self-contained: the child knows only the brief.
