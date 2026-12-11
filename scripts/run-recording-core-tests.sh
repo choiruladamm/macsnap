@@ -5,8 +5,23 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DEV_DIR="$(xcode-select -p)"
 SDK_PATH="$(xcrun --show-sdk-path)"
 PLUGIN_PATH="$DEV_DIR/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
-TEST_BIN="$(mktemp "${TMPDIR:-/tmp}/macsnap-recording-core-tests.XXXXXX")"
-trap 'rm -f "$TEST_BIN"' EXIT
+# Stable path under the ignored build/ dir: Vision's one-time per-executable model setup
+# (~30-60 s on first OCR) then stays warm across runs.
+TEST_BIN="$ROOT_DIR/build/recording-core-tests/macsnap-recording-core-tests"
+mkdir -p "$(dirname "$TEST_BIN")"
+# One build+run at a time per checkout, so parallel runs don't overwrite the binary.
+# A lock left by a killed run is reclaimed once its pid is gone.
+LOCK_DIR="$ROOT_DIR/build/recording-core-tests/run.lock"
+until mkdir "$LOCK_DIR" 2>/dev/null; do
+  LOCK_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [[ -n "$LOCK_PID" ]] && ! kill -0 "$LOCK_PID" 2>/dev/null; then
+    rm -rf "$LOCK_DIR"
+    continue
+  fi
+  sleep 1
+done
+echo $$ > "$LOCK_DIR/pid"
+trap 'rm -rf "$LOCK_DIR"' EXIT
 
 swiftc \
   -swift-version 6 \
@@ -241,6 +256,11 @@ swiftc \
   "$ROOT_DIR/MacSnap/Menu/MenuThumbnailRenderer.swift" \
   "$ROOT_DIR/MacSnap/Settings/SettingsLayout.swift" \
   "$ROOT_DIR/MacSnap/Settings/RecordingCursorAndEventsSettingsSection.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveTextKind.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveTextMatch.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveTextRules.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveRegion.swift" \
+  "$ROOT_DIR/MacSnap/Redact/Core/SensitiveRegionDetector.swift" \
   "$ROOT_DIR/scripts/test-recording-core.swift" \
   -o "$TEST_BIN"
 
