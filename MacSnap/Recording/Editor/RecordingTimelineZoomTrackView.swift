@@ -29,16 +29,7 @@ struct RecordingTimelineZoomTrackView: View {
             .contentShape(.rect)
             .gesture(zoomTrackScrubGesture)
             .overlay(alignment: .leading) {
-                if model.project.segments.isEmpty {
-                    Text("No zoom segments yet — press Add Zoom or \(RecordingEditorModel.autoDetectTitle)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 8)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .allowsHitTesting(false)
-                } else {
+                if !model.project.segments.isEmpty {
                     ZStack(alignment: .leading) {
                         ForEach(model.project.segments) { segment in
                             RecordingZoomSegmentBlockView(

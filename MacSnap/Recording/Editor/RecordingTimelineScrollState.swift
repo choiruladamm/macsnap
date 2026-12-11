@@ -12,4 +12,5 @@ final class RecordingTimelineScrollState {
     var offset = 0.0
     var viewportWidth = 0.0
     var pinchAnchor: PinchAnchor?
+    var follow = RecordingTimelinePlayheadFollow()
 }

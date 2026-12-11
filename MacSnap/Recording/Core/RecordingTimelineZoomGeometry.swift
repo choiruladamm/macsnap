@@ -115,6 +115,27 @@ nonisolated enum RecordingTimelineZoomGeometry {
         return first..<last
     }
 
+    // MARK: Filmstrip
+
+    /// Filmstrip tile width: about one 16:9 frame of the track height, but never narrower than the Fit
+    /// viewport split across the base thumbnails, so Fit shows each base thumbnail at most once.
+    static func filmstripMaxTileWidth(trackHeight: Double, viewportWidth: Double, thumbnailCount: Int) -> Double {
+        let frameWidth = max(1.0, trackHeight * 16.0 / 9.0)
+        guard thumbnailCount > 0, viewportWidth.isFinite, viewportWidth > 0 else { return frameWidth }
+        return max(frameWidth, viewportWidth / Double(thumbnailCount))
+    }
+
+    /// True once tiles outnumber the base thumbnails, i.e. neighbouring tiles would repeat a frame.
+    static func needsDenseFilmstripFrames(tileCount: Int, thumbnailCount: Int) -> Bool {
+        thumbnailCount > 0 && tileCount > thumbnailCount
+    }
+
+    /// Source time a filmstrip tile shows: the middle of the time span it covers.
+    static func filmstripFrameTime(tileIndex: Int, tileCount: Int, totalDuration: Double) -> Double {
+        guard tileCount > 0, totalDuration.isFinite, totalDuration > 0 else { return 0 }
+        return (Double(tileIndex) + 0.5) / Double(tileCount) * totalDuration
+    }
+
     // MARK: Trim handles
 
     nonisolated struct TrimHandleLayout: Equatable, Sendable {

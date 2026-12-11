@@ -94,6 +94,8 @@ final class RecordingEditorModel {
     private(set) var autoZoomEnabled = true
     private(set) var frameStyle: RecordingFrameStyle = .none
     private(set) var canAddZoomSegment = false
+    /// Stored so the timeline's empty-track placeholder doesn't subscribe to `project` (segment drags).
+    private(set) var hasZoomSegments = false
     private(set) var addZoomHelpText = "Add a zoom segment at the playhead (Z)"
     private(set) var previewOutputSize = CGSize(width: 1920, height: 1080)
 
@@ -1503,6 +1505,9 @@ final class RecordingEditorModel {
         }
         if frameStyle != project.frameStyle {
             frameStyle = project.frameStyle
+        }
+        if hasZoomSegments != !project.segments.isEmpty {
+            hasZoomSegments = !project.segments.isEmpty
         }
         refreshPlayheadDerivedState()
         refreshAddZoomState()

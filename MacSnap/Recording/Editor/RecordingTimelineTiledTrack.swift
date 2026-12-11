@@ -8,6 +8,8 @@ struct RecordingTimelineTiledTrack<Tile: View>: View {
     let contentWidth: Double
     let maxTileWidth: Double
     let height: Double
+    /// Called with the built tile indices (plus tile count) whenever they change, e.g. to load frames lazily.
+    var onVisibleTilesChange: ((_ visible: Range<Int>, _ tileCount: Int) -> Void)?
     @ViewBuilder let tile: (_ index: Int, _ tileMinX: Double, _ tileWidth: Double, _ tileCount: Int) -> Tile
 
     var body: some View {
@@ -27,5 +29,13 @@ struct RecordingTimelineTiledTrack<Tile: View>: View {
             }
         }
         .frame(width: max(0, contentWidth), height: height, alignment: .topLeading)
+        .onChange(of: VisibleTiles(range: visible, count: tiles.count), initial: true) { _, next in
+            onVisibleTilesChange?(next.range, next.count)
+        }
+    }
+
+    private struct VisibleTiles: Equatable {
+        let range: Range<Int>
+        let count: Int
     }
 }

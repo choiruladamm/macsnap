@@ -21,8 +21,9 @@ struct RecordingTimelineView: View {
     @State private var scrollPosition = ScrollPosition(edge: .leading)
     @State private var scrollState = RecordingTimelineScrollState()
     @State private var visibleWindow = RecordingTimelineVisibleWindow()
+    @State private var frameCache = RecordingTimelineFrameCache()
 
-    private static let labelColumnWidth = 64.0
+    private static let labelColumnWidth = 88.0
     private static let rulerHeight = 22.0
     private static let videoTrackHeight = 48.0
     private static let audioTrackHeight = 28.0
@@ -80,10 +81,39 @@ struct RecordingTimelineView: View {
                     scrollState.viewportWidth = Double(visible.width)
                     visibleWindow.update(offset: scrollState.offset, viewportWidth: scrollState.viewportWidth)
                 }
+                .onScrollPhaseChange { _, phase in
+                    // Interacting / decelerating are user scrolls (trackpad, wheel, scroller); programmatic
+                    // `scrollTo` never enters them. Suspend playhead follow so playback doesn't undo it.
+                    if phase == .interacting || phase == .decelerating {
+                        scrollState.follow.userDidScroll()
+                    }
+                }
                 .onChange(of: zoom) { oldZoom, newZoom in
                     reanchor(fromZoom: oldZoom, toZoom: newZoom)
                 }
+                .onChange(of: model.isPlaying) { _, isPlaying in
+                    if isPlaying {
+                        scrollState.follow.playbackDidStart()
+                    }
+                }
                 .simultaneousGesture(pinchGesture)
+                .overlay(alignment: .bottom) {
+                    // Pinned to the viewport (not the zoomed content) so it stays visible at any zoom.
+                    if !model.hasZoomSegments {
+                        Text("No zoom segments yet — press Add Zoom or \(RecordingEditorModel.autoDetectTitle)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: Self.zoomTrackHeight)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .onDisappear {
+                    frameCache.cancelAll()
+                }
             }
         }
         .padding(12)
@@ -107,6 +137,7 @@ struct RecordingTimelineView: View {
                 model: model,
                 tracksWidth: tracksWidth,
                 visibleWindow: visibleWindow,
+                frameCache: frameCache,
                 height: Self.videoTrackHeight,
                 onFocusWorkspace: onFocusWorkspace,
                 onUpdateSnapGuide: updateSnapGuide
@@ -212,13 +243,10 @@ struct RecordingTimelineView: View {
     private func followPlayhead(_ time: Double) {
         guard tracksWidth > scrollState.viewportWidth + 0.5,
               model.isPlaying || NSEvent.pressedMouseButtons == 0 else { return }
-        let playheadX = RecordingTimelineZoomGeometry.x(
-            forTime: time,
+        if let offset = scrollState.follow.offset(
+            forPlayheadTime: time,
+            isPlaying: model.isPlaying,
             totalDuration: model.totalDuration,
-            contentWidth: tracksWidth
-        )
-        if let offset = RecordingTimelineZoomGeometry.followOffset(
-            playheadX: playheadX,
             offset: scrollState.offset,
             viewportWidth: scrollState.viewportWidth,
             contentWidth: tracksWidth

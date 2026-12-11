@@ -7,6 +7,7 @@ struct RecordingTimelineVideoStripView: View {
     let model: RecordingEditorModel
     let tracksWidth: Double
     let visibleWindow: RecordingTimelineVisibleWindow
+    let frameCache: RecordingTimelineFrameCache
     let height: Double
     let onFocusWorkspace: () -> Void
     let onUpdateSnapGuide: (Double?) -> Void
@@ -30,26 +31,53 @@ struct RecordingTimelineVideoStripView: View {
         RecordingTimelineZoomGeometry.x(forTime: model.trimRange.endTime, totalDuration: totalDuration, contentWidth: tracksWidth)
     }
 
-    /// Fixed-width thumbnail tiles across the (possibly zoomed) content width. Each tile reuses the nearest
-    /// already-generated thumbnail, so zooming never regenerates frames, and the lazy stack only creates
-    /// tiles near the visible window.
+    /// Fixed-width thumbnail tiles across the (possibly zoomed) content width, built only near the visible
+    /// window. At Fit each tile shows a base thumbnail (never repeated). Zoomed in past the base thumbnail
+    /// spacing, each visible tile gets its own frame decoded lazily by `frameCache`; the nearest base
+    /// thumbnail stays as an instant placeholder until it lands.
     private var filmstripTiles: some View {
         let thumbnails = model.thumbnails
+        let duration = totalDuration
+        let viewportWidth = tracksWidth / max(1.0, model.timelineZoom)
+        let url = model.masterVideoURL
+        let trackHeight = height
         return RecordingTimelineTiledTrack(
             window: visibleWindow,
             contentWidth: tracksWidth,
-            maxTileWidth: height * 16.0 / 9.0,
-            height: height
+            maxTileWidth: RecordingTimelineZoomGeometry.filmstripMaxTileWidth(
+                trackHeight: height,
+                viewportWidth: viewportWidth,
+                thumbnailCount: thumbnails.count
+            ),
+            height: height,
+            onVisibleTilesChange: { visible, tileCount in
+                guard RecordingTimelineZoomGeometry.needsDenseFilmstripFrames(
+                    tileCount: tileCount,
+                    thumbnailCount: thumbnails.count
+                ) else { return }
+                let tileDuration = duration / Double(tileCount)
+                let tileWidth = tracksWidth / Double(tileCount)
+                frameCache.request(RecordingTimelineFrameCache.Request(
+                    url: url,
+                    times: visible.map {
+                        RecordingTimelineZoomGeometry.filmstripFrameTime(tileIndex: $0, tileCount: tileCount, totalDuration: duration)
+                    },
+                    tolerance: tileDuration * 0.5,
+                    maxPixelSize: CGSize(width: tileWidth * 2, height: trackHeight * 2)
+                ))
+            }
         ) { index, _, _, tileCount in
-            let midFraction = (Double(index) + 0.5) / Double(tileCount)
-            let thumbnailIndex = min(thumbnails.count - 1, max(0, Int(midFraction * Double(thumbnails.count))))
-            Color.clear
-                .overlay {
-                    Image(decorative: thumbnails[thumbnailIndex], scale: 1.0)
-                        .resizable()
-                        .scaledToFill()
-                }
-                .clipped()
+            let frameTime = RecordingTimelineZoomGeometry.filmstripFrameTime(tileIndex: index, tileCount: tileCount, totalDuration: duration)
+            let thumbnailIndex = min(thumbnails.count - 1, max(0, Int(frameTime / duration * Double(thumbnails.count))))
+            RecordingTimelineFilmstripTileView(
+                frameCache: frameCache,
+                frameTime: frameTime,
+                usesDecodedFrame: RecordingTimelineZoomGeometry.needsDenseFilmstripFrames(
+                    tileCount: tileCount,
+                    thumbnailCount: thumbnails.count
+                ),
+                placeholder: thumbnails[thumbnailIndex]
+            )
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
