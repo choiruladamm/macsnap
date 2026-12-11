@@ -146,7 +146,6 @@ nonisolated enum ZoomPlanner {
         var endTime: Double
         var waypoints: [FocusWaypoint]
         var primarySource: ZoomSegment.Source
-        var isClosed = false
 
         var firstFocus: ZoomFocusPoint {
             waypoints.first?.focus ?? .center
@@ -192,7 +191,6 @@ nonisolated enum ZoomPlanner {
         var initialFocus: ZoomFocusPoint
         var clickTimes: [Double]
         var discreteWaypoints: [FocusWaypoint]
-        var isClosed = false
     }
 
     private static let speedLookbackSeconds = 0.08
@@ -231,7 +229,7 @@ nonisolated enum ZoomPlanner {
     private static let noChangeDepartureSeconds = 0.6
     private static let noChangeDeparturePoints = 120.0
     /// #129: hold after a full-screen change settles before zooming out to show the new screen.
-    private static let fullScreenChangeHoldSeconds = 0.3
+    private static let fullScreenChangeHoldSeconds = 0.7
 
     // Follow-cursor constants
     private static let followMotionSpeedThreshold = 0.05
@@ -1000,7 +998,6 @@ nonisolated enum ZoomPlanner {
             if !trigger.canStartSession {
                 // Lone dwell: only attach to an already-active session if within the current viewport and cap.
                 if var last = sessions.last,
-                   !last.isClosed,
                    trigger.startTime <= last.endTime,
                    (trigger.endTime - last.startTime) < maxDuration,
                    isWithinViewport(trigger.focus, of: last.latestFocus, zoom: config.zoomLevel) {
@@ -1022,14 +1019,13 @@ nonisolated enum ZoomPlanner {
                 let capAllowsMerge = !exceededCap || (explicitKeepAlive && withinViewport)
                 let dwellSpatialAllows = (trigger.source != .dwell) || withinViewport
 
-                if timeGap <= config.sessionGapSeconds && capAllowsMerge && dwellSpatialAllows && !last.isClosed {
+                if timeGap <= config.sessionGapSeconds && capAllowsMerge && dwellSpatialAllows {
                     last.lastActivityTime = max(last.lastActivityTime, trigger.endTime)
                     let nextEnd = explicitKeepAlive
                         ? candidateEnd
                         : min(candidateEnd, last.startTime + maxDuration)
                     // #129: a full-screen change zooms out after it settles, even if earlier actions held longer.
                     last.endTime = trigger.endsSession ? max(nextEnd, last.lastActivityTime) : max(last.endTime, nextEnd)
-                    last.isClosed = trigger.endsSession
                     // Keep typing bursts anchored to an existing pointer focus unless the session is pure typing.
                     if trigger.source != .typing || last.primarySource == .typing {
                         last.waypoints.append(contentsOf: trigger.waypoints)
@@ -1047,8 +1043,7 @@ nonisolated enum ZoomPlanner {
                     lastActivityTime: trigger.endTime,
                     endTime: candidateEnd,
                     waypoints: trigger.waypoints,
-                    primarySource: trigger.source,
-                    isClosed: trigger.endsSession
+                    primarySource: trigger.source
                 )
             )
         }
@@ -2131,7 +2126,7 @@ nonisolated enum ZoomPlanner {
             if !activity.isDiscrete {
                 // Purposeful motion may extend or steer an active span but never opens one (#127):
                 // only a click, drag, scroll burst or typing burst can start a zoom.
-                guard var last = spans.last, !last.isClosed, activity.startTime <= last.endTime else {
+                guard var last = spans.last, activity.startTime <= last.endTime else {
                     pendingMotion = activity
                     continue
                 }
@@ -2141,12 +2136,11 @@ nonisolated enum ZoomPlanner {
                 continue
             }
 
-            if var last = spans.last, !last.isClosed,
+            if var last = spans.last,
                (activity.startTime - last.lastActivityTime) < followBridgeGapSeconds {
                 last.lastActivityTime = max(last.lastActivityTime, activity.endTime)
                 // #129: a full-screen change zooms out after it settles, even if earlier actions held longer.
                 last.endTime = activity.endsSession ? max(candidateEnd, last.lastActivityTime) : max(last.endTime, candidateEnd)
-                last.isClosed = activity.endsSession
                 if let motion = pendingMotion, motion.endTime >= activity.startTime {
                     last.lastActivityTime = max(last.lastActivityTime, motion.endTime)
                     last.endTime = max(last.endTime, min(duration, motion.endTime + followMotionHoldSeconds))
@@ -2164,8 +2158,7 @@ nonisolated enum ZoomPlanner {
                     primarySource: activity.source,
                     initialFocus: activity.focus,
                     clickTimes: activity.clickTimes,
-                    discreteWaypoints: [],
-                    isClosed: activity.endsSession
+                    discreteWaypoints: []
                 )
                 if let motion = pendingMotion, motion.endTime >= activity.startTime {
                     span.lastActivityTime = max(span.lastActivityTime, motion.endTime)

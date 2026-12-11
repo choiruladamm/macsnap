@@ -4,8 +4,8 @@ import Foundation
 
 /// What a click or drag visibly did on screen, read offline from tiny frames of the master (#129).
 ///
-/// `ZoomPlanner` uses it to hold until the UI settles, frame a local change, zoom out on a
-/// full-screen change, and not open a zoom for a click that changed nothing.
+/// `ZoomPlanner` uses it to hold until the UI settles, cap the hold after a full-screen change,
+/// and not open a zoom for a click that changed nothing.
 nonisolated struct ZoomActionOutcome: Equatable, Sendable {
     nonisolated enum Kind: Equatable, Sendable {
         case noChange
