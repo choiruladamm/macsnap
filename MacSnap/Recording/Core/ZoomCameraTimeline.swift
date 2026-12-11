@@ -110,7 +110,8 @@ nonisolated struct ZoomCameraTimeline: Sendable {
     }
 
     /// Camera rect at `time` for one auto-shot cut (`from` until `cutTime`, eased transition, then `to`),
-    /// using the exact curve the baked timeline uses so the planner can score cut timing offline.
+    /// using the curve the baked timeline uses so the planner can score cut timing offline. It matches the
+    /// bake for every cut the bake keeps (a cut is skipped when the next one is due before it settles).
     static func shotCutRect(
         at time: Double,
         cutTime: Double,
@@ -181,17 +182,19 @@ nonisolated struct ZoomCameraTimeline: Sendable {
 
         let autoSegments = sortedSegments.filter { $0.source != .manual }
         let manualSegments = sortedSegments.filter { $0.source == .manual }
-        var poses = Self.bakeAutoShotTimeline(
+        let auto = Self.bakeAutoShotTimeline(
             segments: autoSegments,
             duration: safeDuration,
             totalSteps: totalSteps,
             dt: dt,
             adjacencyTolerance: adjacencyTolerance
         )
+        var poses = auto.poses
         if !manualSegments.isEmpty {
             poses = Self.overlayManualSegments(
                 manualSegments,
                 on: poses,
+                autoTransitions: auto.transitions,
                 duration: safeDuration,
                 dt: dt,
                 adjacencyTolerance: adjacencyTolerance,
@@ -269,11 +272,7 @@ nonisolated struct ZoomCameraTimeline: Sendable {
         return deduped
     }
 
-    /// Schedules auto shot cuts as non-overlapping transitions. Every transition starts from the
-    /// settled previous shot and runs its full `transitionDuration` (never shorter than
-    /// `minTransitionDuration`), so `shotCutRect` reproduces the baked curve exactly.
-    /// A cut that arrives while the previous transition is still running waits until it settles;
-    /// if a later cut is also due by then, the waiting cut is superseded and dropped.
+    /// Test hook: start and duration of each auto transition the bake will run.
     static func scheduledAutoTransitions(
         segments: [ZoomSegment],
         adjacencyTolerance: Double = 1.0 / 60.0 + 1e-6
@@ -283,16 +282,16 @@ nonisolated struct ZoomCameraTimeline: Sendable {
             .map { ($0.startTime, $0.duration) }
     }
 
+    /// Schedules auto shot cuts as non-overlapping transitions, each starting at its cut time from the
+    /// settled previous shot and running its full `transitionDuration` (never shorter than
+    /// `minTransitionDuration`). When the next cut is due before a transition would settle, that
+    /// earlier shot is skipped and the camera goes straight to the later one, the target the upcoming
+    /// action needs. So for every cut that is not skipped, `shotCutRect` reproduces the baked curve.
     private static func scheduleShotTransitions(cuts: [ShotCut]) -> [ActiveTransition] {
         var transitions: [ActiveTransition] = []
         transitions.reserveCapacity(cuts.count)
         var pose = CameraPose.fullFrame
-        var settledAt = 0.0
         for (index, cut) in cuts.enumerated() {
-            let start = max(cut.time, settledAt)
-            if start > cut.time + 1e-9, index + 1 < cuts.count, cuts[index + 1].time <= start + 1e-9 {
-                continue
-            }
             guard !cut.target.isEffectivelyEqual(to: pose) else { continue }
             let duration = transitionDuration(
                 fromCenter: pose.center,
@@ -300,9 +299,11 @@ nonisolated struct ZoomCameraTimeline: Sendable {
                 toCenter: cut.target.center,
                 toZoom: cut.target.zoom
             )
-            transitions.append(ActiveTransition(startTime: start, duration: duration, from: pose, to: cut.target))
+            if index + 1 < cuts.count, cuts[index + 1].time < cut.time + duration - 1e-9 {
+                continue
+            }
+            transitions.append(ActiveTransition(startTime: cut.time, duration: duration, from: pose, to: cut.target))
             pose = cut.target
-            settledAt = start + duration
         }
         return transitions
     }
@@ -313,7 +314,7 @@ nonisolated struct ZoomCameraTimeline: Sendable {
         totalSteps: Int,
         dt: Double,
         adjacencyTolerance: Double
-    ) -> [CameraPose] {
+    ) -> (poses: [CameraPose], transitions: [ActiveTransition]) {
         let transitions = scheduleShotTransitions(
             cuts: extractShotCuts(from: segments, adjacencyTolerance: adjacencyTolerance)
         )
@@ -328,15 +329,19 @@ nonisolated struct ZoomCameraTimeline: Sendable {
             }
             poses.append(index >= 0 ? transitions[index].evaluate(at: t) : .fullFrame)
         }
-        return poses
+        return (poses, transitions)
     }
 
-    /// Manual segments ride a critically damped spring on top of the auto timeline. Outside a manual
-    /// segment (and its `manualReleaseSeconds` blend back) the auto poses pass through untouched,
-    /// so adding a manual segment never changes how auto segments elsewhere move.
+    /// Manual segments ride a critically damped spring on top of the auto timeline. After a manual
+    /// segment ends, the camera blends over `manualReleaseSeconds` onto the auto shot's target pose
+    /// (not the auto camera's own move into it, which starts from wherever auto was) and holds that
+    /// target until the auto transition settles, then hands back. Auto motion whose transitions start
+    /// outside the manual range and its release passes through untouched, so adding a manual segment
+    /// never changes how auto segments elsewhere move.
     private static func overlayManualSegments(
         _ manual: [ZoomSegment],
         on autoPoses: [CameraPose],
+        autoTransitions: [ActiveTransition],
         duration: Double,
         dt: Double,
         adjacencyTolerance: Double,
@@ -350,9 +355,14 @@ nonisolated struct ZoomCameraTimeline: Sendable {
         var releaseStart: Double?
         var lastManualEnd = 0.0
         var cursor = 0
+        var autoIndex = -1
+        var releaseAutoIndex = -1
 
         for step in poses.indices {
             let t = min(Double(step) * dt, duration)
+            while autoIndex + 1 < autoTransitions.count && autoTransitions[autoIndex + 1].startTime <= t + 1e-9 {
+                autoIndex += 1
+            }
             while cursor < manual.count && manual[cursor].endTime < t {
                 cursor += 1
             }
@@ -369,7 +379,8 @@ nonisolated struct ZoomCameraTimeline: Sendable {
 
             let target: CameraPose
             if let segment = active {
-                if !inSpring {
+                // Entering, or re-entering mid-release: start the springs from the pose on screen.
+                if !inSpring || releaseStart != nil {
                     let from = step > 0 ? poses[step - 1] : autoPoses[step]
                     scaleSpring = CriticallyDampedSpring(value: from.scale, velocity: 0.0)
                     centerXSpring = CriticallyDampedSpring(value: from.x, velocity: 0.0)
@@ -381,16 +392,27 @@ nonisolated struct ZoomCameraTimeline: Sendable {
                 let rawZoom = segment.targetZoomLevel(at: t)
                 target = CameraPose(center: segment.focus(at: t), zoom: rawZoom.isFinite ? max(1.0, rawZoom) : 1.0)
             } else if inSpring {
-                // The blend runs from the manual segment's end, so auto poses are untouched after end + release.
+                // The blend runs from the manual segment's end; it ends once it is complete and the auto
+                // camera has settled on the shot it is heading to.
+                if releaseStart != nil, autoIndex != releaseAutoIndex, step > 0 {
+                    // A new auto cut mid-release: restart the blend from the pose on screen so it never jumps.
+                    let from = poses[step - 1]
+                    scaleSpring = CriticallyDampedSpring(value: from.scale, velocity: 0.0)
+                    centerXSpring = CriticallyDampedSpring(value: from.x, velocity: 0.0)
+                    centerYSpring = CriticallyDampedSpring(value: from.y, velocity: 0.0)
+                    releaseStart = t - dt
+                }
                 let releaseFrom = releaseStart ?? min(t, lastManualEnd)
                 releaseStart = releaseFrom
-                let u = (t - releaseFrom) / manualReleaseSeconds
-                if u >= 1.0 {
+                releaseAutoIndex = autoIndex
+                let autoSettled = autoIndex < 0
+                    || t >= autoTransitions[autoIndex].startTime + autoTransitions[autoIndex].duration - 1e-9
+                if t - releaseFrom >= manualReleaseSeconds && autoSettled {
                     inSpring = false
                     releaseStart = nil
                     continue
                 }
-                target = autoPoses[step]
+                target = autoIndex >= 0 ? autoTransitions[autoIndex].to : .fullFrame
             } else {
                 continue
             }
@@ -403,7 +425,7 @@ nonisolated struct ZoomCameraTimeline: Sendable {
             let springPose = CameraPose(x: centerXSpring.value, y: centerYSpring.value, scale: scaleSpring.value)
             if let releaseFrom = releaseStart {
                 let w = smootherstep((t - releaseFrom) / manualReleaseSeconds)
-                poses[step] = CameraPose.lerp(springPose, autoPoses[step], progress: w)
+                poses[step] = CameraPose.lerp(springPose, target, progress: w)
             } else {
                 poses[step] = springPose
             }

@@ -203,7 +203,7 @@ nonisolated enum ZoomPlanner {
     /// so the camera zooms out no sooner than this after the last key-down, in both modes.
     static let typingIdleZoomOutSeconds = 3.2
     private static let followMinUnzoomedSegmentGapSeconds = 3.4
-    private static let followOutroZoomOutMarginSeconds = 0.65
+    private static let followOutroZoomOutMarginSeconds = ZoomCameraTimeline.maxZoomOutTransitionDuration + 0.1
     private static let followGridStepSeconds = 0.05
     private static let followFastTransitSpeed = 0.30
     private static let followFastTransitMaxDuration = 1.30

@@ -4584,8 +4584,8 @@ private func testZoomCameraFeelIssue128() throws {
     check(transitions.allSatisfy { $0.duration >= ZoomCameraTimeline.minTransitionDuration - 1e-9 },
           "#128: no auto transition shorter than minTransitionDuration (\(transitions.map(\.duration)))")
     check(zip(transitions, transitions.dropFirst()).allSatisfy { $0.start + $0.duration <= $1.start + 1e-9 },
-          "#128: close cuts wait for the previous transition to settle")
-    check(transitions.count < 6, "#128: superseded close cuts are dropped (\(transitions.count) transitions)")
+          "#128: auto transitions never overlap")
+    check(transitions.count < 6, "#128: earlier close cuts are skipped (\(transitions.count) transitions)")
     let crowdedCam = ZoomCameraTimeline(duration: 6.0, videoSize: size, segments: crowded, cursorSamples: [])
     checkApprox(crowdedCam.cameraRect(at: 5.9).width, 1.0, tolerance: 1e-9, "#128: crowded timeline ends on full frame")
 
@@ -4624,6 +4624,84 @@ private func testZoomCameraFeelIssue128() throws {
     let progress = (1.0 - mid.width) / 0.5
     checkApprox(mid.x, endRect.x * progress, tolerance: 1e-9, "#128: left edge moves in a straight line")
     checkApprox(mid.y + mid.height, 1.0 + (endRect.y + endRect.height - 1.0) * progress, tolerance: 1e-9, "#128: bottom edge moves in a straight line")
+
+    // Review fix 1: manual -> adjacent auto hands off straight to the auto shot, no pump out to wide.
+    func zoomRange(_ cam: ZoomCameraTimeline, _ from: Double, _ to: Double) -> (min: Double, max: Double, maxStep: Double) {
+        var lo = Double.infinity, hi = 0.0, maxStep = 0.0
+        var prev = cam.cameraRect(at: from)
+        var tt = from
+        while tt <= to + 1e-9 {
+            let r = cam.cameraRect(at: tt)
+            lo = min(lo, r.zoomLevel); hi = max(hi, r.zoomLevel)
+            maxStep = max(maxStep, abs(r.x - prev.x), abs(r.y - prev.y), abs(r.width - prev.width))
+            prev = r
+            tt += 1.0 / 60.0
+        }
+        return (lo, hi, maxStep)
+    }
+    let handoffFocus = ZoomFocusPoint(x: 0.4, y: 0.45)
+    let handoff = ZoomCameraTimeline(duration: 10.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 4.0, zoomLevel: 2.5, focus: handoffFocus, source: .manual),
+        ZoomSegment(startTime: 4.0, endTime: 8.0, zoomLevel: 2.0, focus: handoffFocus, source: .click),
+    ], cursorSamples: [])
+    let handoffRange = zoomRange(handoff, 3.5, 6.0)
+    check(handoffRange.min >= 2.0 - 1e-3, "#128: manual 2.5x -> adjacent auto 2.0x never dips below 2.0x (min \(handoffRange.min))")
+    checkApprox(handoff.cameraRect(at: 6.0).zoomLevel, 2.0, tolerance: 1e-6, "#128: handoff settles on the auto shot")
+    let sameShot = ZoomCameraTimeline(duration: 10.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 4.0, zoomLevel: 2.0, focus: handoffFocus, source: .manual),
+        ZoomSegment(startTime: 4.0, endTime: 8.0, zoomLevel: 2.0, focus: handoffFocus, source: .click),
+    ], cursorSamples: [])
+    let sameRange = zoomRange(sameShot, 3.5, 6.0)
+    check(sameRange.min >= 2.0 - 1e-3 && sameRange.maxStep < 1e-3, "#128: same pose across manual -> auto handoff does not move (min \(sameRange.min), step \(sameRange.maxStep))")
+
+    // Review fix 2: a manual segment starting mid-release does not jump.
+    let backToBack = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 3.0, zoomLevel: 3.0, focus: ZoomFocusPoint(x: 0.3, y: 0.3), source: .manual),
+        ZoomSegment(startTime: 3.3, endTime: 5.0, zoomLevel: 3.0, focus: ZoomFocusPoint(x: 0.7, y: 0.7), source: .manual),
+    ], cursorSamples: [])
+    let reentry = zoomRange(backToBack, 3.0, 3.8)
+    check(reentry.maxStep < 0.05, "#128: manual segment starting mid-release moves smoothly (max step \(reentry.maxStep))")
+
+    // Review fix 4: auto segments 0.2 s apart pan straight across instead of starting a zoom-out.
+    let nearSegments = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: [
+        ZoomSegment(startTime: 1.0, endTime: 3.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.3, y: 0.3), source: .click),
+        ZoomSegment(startTime: 3.2, endTime: 6.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.7, y: 0.6), source: .click),
+    ], cursorSamples: [])
+    let nearRange = zoomRange(nearSegments, 2.5, 4.5)
+    check(nearRange.min >= 2.0 - 1e-6, "#128: segments 0.2 s apart keep 2.0x across the gap (min \(nearRange.min))")
+    // Keyframes 0.2 s apart: the later shot starts on time and settles before a click 0.88 s later.
+    let lateKeyframe = ZoomFocusPoint(x: 0.7, y: 0.3)
+    let trimmed = ZoomCameraTimeline(duration: 8.0, videoSize: size, segments: [
+        ZoomSegment(
+            startTime: 3.0, endTime: 6.0, zoomLevel: 2.0, focus: ZoomFocusPoint(x: 0.3, y: 0.6),
+            focusKeyframes: [
+                ZoomFocusKeyframe(time: 3.8, focus: ZoomFocusPoint(x: 0.5, y: 0.5)),
+                ZoomFocusKeyframe(time: 4.0, focus: lateKeyframe),
+            ],
+            source: .click
+        ),
+    ], cursorSamples: [])
+    let atClick = trimmed.cameraRect(at: 4.88)
+    check(atClick == trimmed.cameraRect(at: 4.80) && abs(atClick.center.x - 0.7) < 1e-6,
+          "#128: later keyframe shot is settled before the click at 4.88 s (center \(atClick.center))")
+
+    // Review fix 3: Follow recordings end on full frame.
+    let datasetDir = recordingFixturesDirectory().deletingLastPathComponent().appending(path: "zoom-dataset", directoryHint: .isDirectory)
+    let datasetFiles = (try? FileManager.default.contentsOfDirectory(at: datasetDir, includingPropertiesForKeys: nil)) ?? []
+    var endsZoomed: [String] = []
+    var datasetCount = 0
+    for file in datasetFiles where file.lastPathComponent.hasSuffix(".events.json") {
+        let log = try RecordingEventLog.decodeJSON(Data(contentsOf: file))
+        datasetCount += 1
+        let segments = ZoomPlanner.plan(log: log, config: .forSensitivity(.medium, zoomLevel: 2.5, style: .follow))
+        let cam = ZoomCameraTimeline(
+            duration: log.video.duration,
+            videoSize: CGSize(width: log.video.width, height: log.video.height),
+            segments: segments, cursorSamples: log.cursorSamples
+        )
+        if cam.cameraRect(at: log.video.duration).width < 1.0 - 1e-9 { endsZoomed.append(file.lastPathComponent) }
+    }
+    check(datasetCount == 10 && endsZoomed.isEmpty, "#128: Follow 2.5x ends on full frame on all \(datasetCount) dataset recordings (zoomed: \(endsZoomed))")
 
     // (d) Old planner config JSON with the removed keys still decodes (and re-encodes without them).
     let current = ZoomPlannerConfig.forSensitivity(.medium, zoomLevel: 1.8, style: .clicks)
