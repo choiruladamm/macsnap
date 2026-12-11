@@ -5,8 +5,10 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DEV_DIR="$(xcode-select -p)"
 SDK_PATH="$(xcrun --show-sdk-path)"
 PLUGIN_PATH="$DEV_DIR/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
-TEST_BIN="$(mktemp "${TMPDIR:-/tmp}/macsnap-recording-core-tests.XXXXXX")"
-trap 'rm -f "$TEST_BIN"' EXIT
+# Stable path under the ignored build/ dir: Vision's one-time per-executable model setup
+# (~30-60 s on first OCR) then stays warm across runs.
+TEST_BIN="$ROOT_DIR/build/recording-core-tests/macsnap-recording-core-tests"
+mkdir -p "$(dirname "$TEST_BIN")"
 
 swiftc \
   -swift-version 6 \
