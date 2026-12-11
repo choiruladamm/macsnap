@@ -44,7 +44,7 @@ final class LibraryStore {
         tagCounts.map(\.name).filter { !FinderTag.standardNameSet.contains($0) }
     }
 
-    @ObservationIgnored private var activeReloadTask: Task<Void, Never>?
+    @ObservationIgnored private let reloader = ReloadCoalescer()
     @ObservationIgnored private var pendingFileOperationTask: Task<Void, Never>?
     @ObservationIgnored private var barcodeScanTask: Task<Void, Never>?
     @ObservationIgnored private var barcodeScanKeys: Set<String> = []
@@ -148,10 +148,6 @@ final class LibraryStore {
             }
         }
 
-        if let activeReloadTask {
-            await activeReloadTask.value
-            return
-        }
         if !force,
            !didChangeFolder,
            let lastReloadFinishedAt,
@@ -159,26 +155,24 @@ final class LibraryStore {
             return
         }
 
+        // A forced reload means something changed on disk. If a scan is already running it may have
+        // listed the folder before that change, so queue one follow-up scan instead of dropping it.
+        await reloader.run(followUpIfBusy: force) { [weak self] in
+            await self?.scanFolder()
+        }
+    }
+
+    private func scanFolder() async {
         let folder = folderURL
         let excludedURLs: Set<URL> = if let activeURL = RecordingCoordinator.shared.activeRecordingURL {
             [activeURL]
         } else {
             []
         }
-        let task = Task { @concurrent [weak self] in
-            let scanned = await LibraryScanner.scan(folder: folder, excluding: excludedURLs)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, !Task.isCancelled, self.folderURL == folder else { return }
-                self.applyScannedItems(scanned, for: folder)
-                self.lastReloadFinishedAt = .now
-            }
-        }
-        activeReloadTask = task
-        await task.value
-        if activeReloadTask == task {
-            activeReloadTask = nil
-        }
+        let scanned = await LibraryScanner.scan(folder: folder, excluding: excludedURLs)
+        guard !Task.isCancelled, folderURL == folder else { return }
+        applyScannedItems(scanned, for: folder)
+        lastReloadFinishedAt = .now
     }
 
     func cancelBackgroundWork() {
@@ -632,8 +626,7 @@ final class LibraryStore {
 
     private func switchFolder(to newFolder: URL) {
         folderURL = newFolder
-        activeReloadTask?.cancel()
-        activeReloadTask = nil
+        reloader.cancel()
         cancelBackgroundWork()
         thumbnailCache.removeAll()
         cancelRenaming()
