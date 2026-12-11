@@ -3,24 +3,26 @@ import Foundation
 
 /// Incrementally stitches same-size frames captured while scrolling down into one tall image.
 ///
-/// Overlap is found by matching row signatures, not by assuming a scroll delta. Sticky header and
-/// footer rows (equal at the top/bottom of consecutive frames) appear once in the output. Memory
-/// stays bounded: only the stitched strip and the previous frame's row signatures are kept.
+/// Overlap is found by matching row signatures, not by assuming a scroll delta. Blank or repeating
+/// overlaps are reported as ambiguous instead of being glued at a guess. Sticky header and footer
+/// rows are detected for every frame pair, so bars that appear, change or are translucent are kept
+/// once. Memory stays bounded: only the stitched strip and the previous frame's row signatures are kept.
 nonisolated struct ScrollStitcher: Sendable {
     let config: ScrollStitcherConfig
 
     private(set) var frameWidth = 0
     private(set) var frameHeight = 0
-    /// Sticky rows at the top / bottom, known once the first scrolled frame is stitched.
+    /// Sticky rows at the top / bottom found by the last stitched frame pair.
     private(set) var stickyHeaderRows: Int?
     private(set) var stickyFooterRows: Int?
     private(set) var isHeightLimitReached = false
 
     private var colorSpace: CGColorSpace?
-    /// Output pixels so far (RGBA8 premultiplied, `frameWidth * 4` bytes per row). Ends with the
-    /// latest frame's footer rows, which are swapped out on every append.
+    /// Output pixels so far (RGBA8 premultiplied, `frameWidth * 4` bytes per row). Always ends with
+    /// the last stitched frame's bottom row; its footer rows are swapped out on the next append.
     private var strip: [UInt8] = []
     private var previous: ScrollRowSignatures?
+    private var lastDelta: Int?
 
     init(config: ScrollStitcherConfig = .default) {
         self.config = config
@@ -42,8 +44,7 @@ nonisolated struct ScrollStitcher: Sendable {
                 isHeightLimitReached = true
                 return .heightLimitReached
             }
-            let space = frame.colorSpace.flatMap { $0.model == .rgb ? $0 : nil }
-                ?? CGColorSpace(name: CGColorSpace.sRGB)!
+            let space = Self.workingColorSpace(for: frame)
             guard let pixels = Self.rgbaPixels(of: frame, colorSpace: space) else { return .invalidFrame }
             colorSpace = space
             frameWidth = width
@@ -58,40 +59,47 @@ nonisolated struct ScrollStitcher: Sendable {
         else { return .invalidFrame }
         let current = signatures(of: pixels)
 
-        let header: Int
-        let footer: Int
-        if let stickyHeaderRows, let stickyFooterRows {
-            header = stickyHeaderRows
-            footer = stickyFooterRows
-        } else {
-            header = previous.matchingEdgeRows(with: current, fromTop: true)
-            guard header < height else { return .skippedNoScroll }
-            footer = previous.matchingEdgeRows(with: current, fromTop: false)
+        // Skip the sticky rows the last pair found; if that fails (a bar went away), compare everything.
+        var overlap = previous.overlap(
+            with: current,
+            top: stickyHeaderRows ?? 0,
+            bottom: height - (stickyFooterRows ?? 0),
+            hint: lastDelta,
+            config: config
+        )
+        if (stickyHeaderRows ?? 0) + (stickyFooterRows ?? 0) > 0, !overlap.isDelta {
+            overlap = previous.overlap(with: current, top: 0, bottom: height, hint: lastDelta, config: config)
         }
-
-        guard let delta = previous.bestScrollDelta(
-            to: current, top: header, count: height - header - footer, config: config
-        ) else { return .noOverlap }
-        guard delta > 0 else { return .skippedNoScroll }
+        let delta: Int
+        switch overlap {
+        case .ambiguous: return .ambiguousOverlap
+        case .none: return .noOverlap
+        case .delta(0): return .skippedNoScroll
+        case .delta(let found): delta = found
+        }
         guard stitchedHeight + delta <= config.maxOutputHeight else {
             isHeightLimitReached = true
             return .heightLimitReached
         }
 
-        // Swap the old footer for the new content rows plus this frame's footer.
+        // Swap the previous frame's footer rows for this frame's rows from the same page position on:
+        // the new content plus this frame's footer.
+        let sticky = previous.stickyRows(with: current, delta: delta)
         let rowBytes = width * 4
-        let previousFooter = stickyFooterRows ?? footer
-        strip.removeLast(previousFooter * rowBytes)
+        strip.removeLast(sticky.footer * rowBytes)
         pixels.withUnsafeBufferPointer { source in
-            strip.append(contentsOf: UnsafeBufferPointer(rebasing: source[((height - footer - delta) * rowBytes)...]))
+            strip.append(contentsOf: UnsafeBufferPointer(rebasing: source[((height - sticky.footer - delta) * rowBytes)...]))
         }
-        stickyHeaderRows = header
-        stickyFooterRows = footer
+        stickyHeaderRows = sticky.header
+        stickyFooterRows = sticky.footer
+        lastDelta = delta
         self.previous = current
         return .appended(newRows: delta)
     }
 
-    /// The stitched image so far, or `nil` before the first frame.
+    /// The stitched image so far, or `nil` before the first frame. It copies the whole strip
+    /// (about 10 ms for a 13 000 px tall Retina capture), so call it once when the capture ends,
+    /// not for every live preview update.
     func result() -> CGImage? {
         guard frameWidth > 0, let colorSpace,
               let provider = CGDataProvider(data: Data(strip) as CFData)
@@ -113,8 +121,23 @@ nonisolated struct ScrollStitcher: Sendable {
 
     private func signatures(of pixels: [UInt8]) -> ScrollRowSignatures {
         pixels.withUnsafeBytes {
-            ScrollRowSignatures(rgba: $0, width: frameWidth, height: frameHeight, tolerance: config.rowTolerance)
+            ScrollRowSignatures(rgba: $0, width: frameWidth, height: frameHeight, config: config)
         }
+    }
+
+    /// The frame's own RGB space when an 8-bit context can use it; extended-range (HDR, float)
+    /// spaces fall back to Display P3 for wide-gamut sources, sRGB otherwise.
+    private static func workingColorSpace(for frame: CGImage) -> CGColorSpace {
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let space = frame.colorSpace, space.model == .rgb else { return srgb }
+        if CGColorSpaceUsesExtendedRange(space) {
+            return space.isWideGamutRGB ? CGColorSpace(name: CGColorSpace.displayP3)! : srgb
+        }
+        let usable = CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) != nil
+        return usable ? space : srgb
     }
 
     /// Copies `image` into tightly packed RGBA8 rows in `colorSpace` (an exact copy when the formats already match).

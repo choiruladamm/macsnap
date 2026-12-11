@@ -21,7 +21,8 @@ until mkdir "$LOCK_DIR" 2>/dev/null; do
   sleep 1
 done
 echo $$ > "$LOCK_DIR/pid"
-trap 'rm -rf "$LOCK_DIR"' EXIT
+SCROLL_TIMING_BIN="$(mktemp "${TMPDIR:-/tmp}/macsnap-scroll-timing.XXXXXX")"
+trap 'rm -rf "$LOCK_DIR"; rm -f "$SCROLL_TIMING_BIN"' EXIT
 
 swiftc \
   -swift-version 6 \
@@ -265,7 +266,25 @@ swiftc \
   "$ROOT_DIR/MacSnap/Redact/Core/SensitiveTextRules.swift" \
   "$ROOT_DIR/MacSnap/Redact/Core/SensitiveRegion.swift" \
   "$ROOT_DIR/MacSnap/Redact/Core/SensitiveRegionDetector.swift" \
+  "$ROOT_DIR/scripts/scroll-stitch-fixtures.swift" \
   "$ROOT_DIR/scripts/test-recording-core.swift" \
   -o "$TEST_BIN"
 
 "$TEST_BIN" "$@"
+
+# Scroll stitcher timing (#95) on optimized code, as the app ships in Release. Full runs only.
+if [[ $# -eq 0 ]]; then
+  swiftc \
+    -O \
+    -swift-version 6 \
+    -default-isolation MainActor \
+    -enable-upcoming-feature NonisolatedNonsendingByDefault \
+    -target arm64-apple-macosx15.0 \
+    -sdk "$SDK_PATH" \
+    -parse-as-library \
+    "$ROOT_DIR"/MacSnap/ScrollCapture/Core/*.swift \
+    "$ROOT_DIR/scripts/scroll-stitch-fixtures.swift" \
+    "$ROOT_DIR/scripts/scroll-stitch-timing.swift" \
+    -o "$SCROLL_TIMING_BIN"
+  "$SCROLL_TIMING_BIN"
+fi

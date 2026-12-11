@@ -13757,142 +13757,66 @@ private func testPacingEngineIssue94() throws {
     testPacingIdleDetectionRulesIssue94()
     try testPacingPlanMappingIssue94()
     testPacingRemapZoomAndShortcutsIssue94()
-} 
+}
+
 // MARK: - Issue #95: Scroll-capture stitching engine
+// Fixture drawing lives in scripts/scroll-stitch-fixtures.swift.
 
-private struct ScrollFixtureRandom: RandomNumberGenerator {
-    var state: UInt64
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
+private func runScrollScene(
+    _ scene: ScrollFixtureScene, offsets: [Int], blinkCaret: Bool = false, config: ScrollStitcherConfig = .default
+) -> (results: [ScrollStitchAppendResult], stitcher: ScrollStitcher) {
+    var stitcher = ScrollStitcher(config: config)
+    var results: [ScrollStitchAppendResult] = []
+    for (index, offset) in offsets.enumerated() {
+        results.append(autoreleasepool {
+            stitcher.append(frame: scene.frame(at: offset, caretVisible: blinkCaret && index % 2 == 0))
+        })
     }
+    return (results, stitcher)
 }
 
-private func scrollFixtureContext(width: Int, height: Int) -> CGContext {
-    let context = CGContext(
-        data: nil,
-        width: width,
-        height: height,
-        bitsPerComponent: 8,
-        bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    )!
-    context.setShouldAntialias(false)
-    context.interpolationQuality = .none
-    context.setBlendMode(.copy)
-    return context
+/// Every frame after the first appends exactly its scroll delta.
+private func scrollResultsAppendedExactly(_ results: [ScrollStitchAppendResult], offsets: [Int], _ name: String) -> Bool {
+    var exact = true
+    for index in 1..<offsets.count where results[index] != .appended(newRows: offsets[index] - offsets[index - 1]) {
+        print("  \(name): frame \(index) at \(offsets[index]) -> \(results[index]), expected +\(offsets[index] - offsets[index - 1])")
+        exact = false
+    }
+    return exact
 }
 
-/// A long "document": text-like lines of glyph-sized blocks, plus the odd picture block, all seeded.
-private func makeScrollFixturePage(width: Int, height: Int, seed: UInt64) -> CGImage {
-    let context = scrollFixtureContext(width: width, height: height)
-    var rng = ScrollFixtureRandom(state: seed)
-    context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    // Fill in top-down coordinates; CG's origin is bottom-left.
-    func fill(_ x: Int, _ top: Int, _ w: Int, _ h: Int) {
-        context.fill(CGRect(x: x, y: height - top - h, width: w, height: h))
-    }
-    var y = 10
-    while y < height - 40 {
-        if Int.random(in: 0..<9, using: &rng) == 0 {
-            let blockHeight = Int.random(in: 60...160, using: &rng)
-            var stripeTop = y
-            while stripeTop < y + blockHeight {
-                let stripe = Int.random(in: 2...9, using: &rng)
-                context.setFillColor(CGColor(
-                    srgbRed: .random(in: 0...1, using: &rng),
-                    green: .random(in: 0...1, using: &rng),
-                    blue: .random(in: 0...1, using: &rng),
-                    alpha: 1
-                ))
-                fill(40, stripeTop, width / 2, stripe)
-                stripeTop += stripe
-            }
-            y += blockHeight + 12
-            continue
+/// No frame is glued at a wrong delta: each `.appended` matches the scroll since the last stitched frame.
+private func scrollResultsNeverMisglue(_ results: [ScrollStitchAppendResult], offsets: [Int], _ name: String) -> Bool {
+    var lastStitched = offsets[0]
+    var clean = true
+    for index in 1..<offsets.count {
+        guard case .appended(let rows) = results[index] else { continue }
+        if rows != offsets[index] - lastStitched {
+            print("  \(name): frame \(index) at \(offsets[index]) glued +\(rows), true scroll +\(offsets[index] - lastStitched)")
+            clean = false
         }
-        let lineHeight = Int.random(in: 12...22, using: &rng)
-        var x = 24 + Int.random(in: 0...3, using: &rng) * 20
-        while x < width - 60 {
-            let wordWidth = Int.random(in: 14...90, using: &rng)
-            let shade = CGFloat.random(in: 0.05...0.45, using: &rng)
-            context.setFillColor(CGColor(srgbRed: shade, green: shade, blue: shade + 0.1, alpha: 1))
-            var glyphX = x
-            while glyphX < x + wordWidth {
-                let glyphWidth = Int.random(in: 2...6, using: &rng)
-                let glyphHeight = Int.random(in: 3...lineHeight, using: &rng)
-                fill(glyphX, y + lineHeight - glyphHeight, glyphWidth, glyphHeight)
-                glyphX += glyphWidth + 1
-            }
-            x += wordWidth + Int.random(in: 6...14, using: &rng)
-        }
-        y += lineHeight + Int.random(in: 4...12, using: &rng)
+        lastStitched = offsets[index]
     }
-    return context.makeImage()!
+    return clean
 }
 
-private func makeScrollFixtureBar(width: Int, height: Int, hue: CGFloat) -> CGImage {
-    let context = scrollFixtureContext(width: width, height: height)
-    context.setFillColor(CGColor(srgbRed: hue, green: 0.35, blue: 0.6, alpha: 1))
-    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-    for index in 0..<6 {
-        context.fill(CGRect(x: 30 + index * 110, y: height / 3, width: 70 + index * 7, height: height / 3))
-    }
-    return context.makeImage()!
-}
-
-/// What the screen shows with the page scrolled to `offset`: sticky header, page window, sticky footer.
-private func makeScrollFixtureFrame(
-    page: CGImage, header: CGImage, footer: CGImage, frameHeight: Int, offset: Int
-) -> CGImage {
-    let width = page.width
-    let contentHeight = frameHeight - header.height - footer.height
-    let context = scrollFixtureContext(width: width, height: frameHeight)
-    let window = page.cropping(to: CGRect(x: 0, y: offset, width: width, height: contentHeight))!
-    context.draw(footer, in: CGRect(x: 0, y: 0, width: width, height: footer.height))
-    context.draw(window, in: CGRect(x: 0, y: footer.height, width: width, height: contentHeight))
-    context.draw(header, in: CGRect(x: 0, y: frameHeight - header.height, width: width, height: header.height))
-    return context.makeImage()!
-}
-
-private func scrollFixtureRGBA(_ image: CGImage) -> [UInt8] {
-    let context = scrollFixtureContext(width: image.width, height: image.height)
-    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-    let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
-    return Array(UnsafeBufferPointer(start: bytes, count: image.width * image.height * 4))
-}
-
-/// Scroll offsets for uneven deltas, the last one ending exactly at the page bottom.
-private func scrollFixtureOffsets(deltas: [Int], pageHeight: Int, contentHeight: Int) -> [Int] {
-    var offsets = [0]
-    var index = 0
-    while offsets.last! + contentHeight < pageHeight {
-        let next = offsets.last! + deltas[index % deltas.count]
-        offsets.append(min(next, pageHeight - contentHeight))
-        index += 1
-    }
-    return offsets
+/// Pixels of `page` rows `0..<rows`, for scenes without bars.
+private func scrollPageTopRGBA(_ page: CGImage, rows: Int) -> [UInt8] {
+    scrollFixtureRGBA(page.cropping(to: CGRect(x: 0, y: 0, width: page.width, height: rows))!)
 }
 
 func testScrollStitcherIssue95() {
+    print("Running testScrollStitcherIssue95...")
     let width = 720
     let frameHeight = 640
     let headerHeight = 60
     let footerHeight = 40
-    let contentHeight = frameHeight - headerHeight - footerHeight
     let pageHeight = 6_200
     let page = makeScrollFixturePage(width: width, height: pageHeight, seed: 95)
     let header = makeScrollFixtureBar(width: width, height: headerHeight, hue: 0.2)
     let footer = makeScrollFixtureBar(width: width, height: footerHeight, hue: 0.8)
-    func frame(at offset: Int) -> CGImage {
-        makeScrollFixtureFrame(page: page, header: header, footer: footer, frameHeight: frameHeight, offset: offset)
-    }
+    let scene = ScrollFixtureScene(page: page, frameHeight: frameHeight, header: header, footer: footer)
+    let contentHeight = scene.contentHeight
 
     // Uneven scroll deltas stitch back pixel-exact, header and footer kept once.
     let offsets = scrollFixtureOffsets(
@@ -13900,17 +13824,9 @@ func testScrollStitcherIssue95() {
         pageHeight: pageHeight,
         contentHeight: contentHeight
     )
-    var stitcher = ScrollStitcher()
-    var allAppended = true
-    for (index, offset) in offsets.enumerated() {
-        let expected = index == 0 ? frameHeight : offset - offsets[index - 1]
-        let result = autoreleasepool { stitcher.append(frame: frame(at: offset)) }
-        if result != .appended(newRows: expected) {
-            allAppended = false
-            print("  scroll frame \(index) at \(offset): \(result), expected \(expected) new rows")
-        }
-    }
-    check(allAppended, "#95 every scrolled frame appends exactly its scroll delta")
+    let (results, stitcher) = runScrollScene(scene, offsets: offsets)
+    check(results.first == .appended(newRows: frameHeight), "#95 first frame appended whole")
+    check(scrollResultsAppendedExactly(results, offsets: offsets, "uneven"), "#95 every scrolled frame appends exactly its scroll delta")
     check(stitcher.stickyHeaderRows == headerHeight, "#95 sticky header detected as 60 rows (got \(String(describing: stitcher.stickyHeaderRows)))")
     check(stitcher.stickyFooterRows == footerHeight, "#95 sticky footer detected as 40 rows (got \(String(describing: stitcher.stickyFooterRows)))")
     let fullHeight = headerHeight + pageHeight + footerHeight
@@ -13930,21 +13846,21 @@ func testScrollStitcherIssue95() {
 
     // A frame with no scroll is skipped and the next scrolled frame still stitches.
     var duplicate = ScrollStitcher()
-    _ = duplicate.append(frame: frame(at: 0))
-    check(duplicate.append(frame: frame(at: 0)) == .skippedNoScroll, "#95 unscrolled duplicate frame skipped before sticky rows are known")
-    check(duplicate.append(frame: frame(at: 200)) == .appended(newRows: 200), "#95 scrolled frame after a duplicate appends")
-    check(duplicate.append(frame: frame(at: 200)) == .skippedNoScroll, "#95 unscrolled duplicate frame skipped after sticky rows are known")
+    _ = duplicate.append(frame: scene.frame(at: 0))
+    check(duplicate.append(frame: scene.frame(at: 0)) == .skippedNoScroll, "#95 unscrolled duplicate frame skipped before sticky rows are known")
+    check(duplicate.append(frame: scene.frame(at: 200)) == .appended(newRows: 200), "#95 scrolled frame after a duplicate appends")
+    check(duplicate.append(frame: scene.frame(at: 200)) == .skippedNoScroll, "#95 unscrolled duplicate frame skipped after sticky rows are known")
     check(duplicate.stitchedHeight == frameHeight + 200, "#95 skipped frames add no rows")
 
     // A frame without overlap is flagged, not glued; matching resumes from the last good frame.
     var gap = ScrollStitcher()
-    _ = gap.append(frame: frame(at: 0))
-    _ = gap.append(frame: frame(at: 150))
-    check(gap.append(frame: frame(at: 150 + contentHeight + 300)) == .noOverlap, "#95 frame past the previous one is flagged as no overlap")
+    _ = gap.append(frame: scene.frame(at: 0))
+    _ = gap.append(frame: scene.frame(at: 150))
+    check(gap.append(frame: scene.frame(at: 150 + contentHeight + 300)) == .noOverlap, "#95 frame past the previous one is flagged as no overlap")
     check(gap.stitchedHeight == frameHeight + 150, "#95 no-overlap frame adds no rows")
-    check(gap.append(frame: frame(at: 400)) == .appended(newRows: 250), "#95 stitching resumes after a no-overlap frame")
+    check(gap.append(frame: scene.frame(at: 400)) == .appended(newRows: 250), "#95 stitching resumes after a no-overlap frame")
     var unrelated = ScrollStitcher()
-    _ = unrelated.append(frame: frame(at: 0))
+    _ = unrelated.append(frame: scene.frame(at: 0))
     let otherPage = makeScrollFixturePage(width: width, height: frameHeight, seed: 7)
     check(unrelated.append(frame: otherPage) == .noOverlap, "#95 unrelated content is flagged as no overlap")
     check(unrelated.append(frame: page.cropping(to: CGRect(x: 0, y: 0, width: 100, height: 100))!) == .invalidFrame, "#95 frame of another size is rejected")
@@ -13954,46 +13870,128 @@ func testScrollStitcherIssue95() {
     var capResult = ScrollStitchAppendResult.appended(newRows: 0)
     var cappedOffset = 0
     while capResult != .heightLimitReached, cappedOffset < pageHeight - contentHeight {
-        capResult = capped.append(frame: frame(at: cappedOffset))
+        capResult = capped.append(frame: scene.frame(at: cappedOffset))
         cappedOffset += 300
     }
     check(capResult == .heightLimitReached, "#95 height cap reported")
     check(capped.isHeightLimitReached && capped.stitchedHeight <= 1_500, "#95 stitched height stays under the cap (\(capped.stitchedHeight))")
-    check(capped.append(frame: frame(at: cappedOffset)) == .heightLimitReached, "#95 frames after the cap are refused")
+    check(capped.append(frame: scene.frame(at: cappedOffset)) == .heightLimitReached, "#95 frames after the cap are refused")
     check(capped.result()?.height == capped.stitchedHeight, "#95 capped result is still available")
 
+    testScrollStitcherHardContentIssue95()
+    testScrollStitcherChangingOverlaysIssue95()
     testScrollStitcherPerformanceIssue95()
 }
 
-/// 30 frames of 1440×900 @2x (2880×1800) must stitch in under a second.
+/// Blank, repeating and sparse content: stitched exactly or reported as ambiguous, never misglued.
+private func testScrollStitcherHardContentIssue95() {
+    // 1500 px blank stretch on 1440×900 frames.
+    let blankPage = makeScrollFixturePage(width: 1_440, height: 5_000, seed: 1_500) { !(1_800..<3_300).contains($0) }
+    let blankScene = ScrollFixtureScene(page: blankPage, frameHeight: 900)
+    let blankOffsets = scrollFixtureOffsets(deltas: [300], pageHeight: 5_000, contentHeight: 900)
+    let blank = runScrollScene(blankScene, offsets: blankOffsets)
+    check(scrollResultsNeverMisglue(blank.results, offsets: blankOffsets, "blank stretch"), "#95 blank stretch never glues at a wrong delta")
+    check(blank.results.contains(.ambiguousOverlap), "#95 blank stretch reports an ambiguous overlap instead of skipping")
+
+    // Identical 44 px list rows: every 44 px shift fits.
+    let listPage = makeScrollFixtureListPage(width: 1_440, height: 5_000)
+    let listOffsets = scrollFixtureOffsets(deltas: [300, 455, 210], pageHeight: 5_000, contentHeight: 900)
+    let list = runScrollScene(ScrollFixtureScene(page: listPage, frameHeight: 900), offsets: listOffsets)
+    check(scrollResultsNeverMisglue(list.results, offsets: listOffsets, "identical rows"), "#95 identical list rows never glue at a wrong delta")
+    check(list.results.dropFirst().allSatisfy { $0 == .ambiguousOverlap }, "#95 identical list rows report ambiguous overlaps (\(list.results))")
+
+    // Sparse 2880×1800 page: a 60 px text block every 1400 px.
+    let sparseOffsets = (0...12).map { $0 * 400 }
+    let sparsePage = makeScrollFixturePage(width: 2_880, height: 1_800 + sparseOffsets.last!, seed: 1_400) { $0 % 1_400 < 60 }
+    let sparse = runScrollScene(ScrollFixtureScene(page: sparsePage, frameHeight: 1_800), offsets: sparseOffsets)
+    check(scrollResultsAppendedExactly(sparse.results, offsets: sparseOffsets, "sparse"), "#95 sparse page stitches every frame at its scroll delta")
+    check(sparse.stitcher.stickyFooterRows == 0, "#95 sparse page finds no false sticky footer (got \(String(describing: sparse.stitcher.stickyFooterRows)))")
+    check(
+        sparse.stitcher.result().map(scrollFixtureRGBA) == scrollPageTopRGBA(sparsePage, rows: sparsePage.height),
+        "#95 sparse page is pixel-exact"
+    )
+
+    // 450 px top whitespace with a 12 px first scroll, then 600 px scrolls.
+    let whitespacePage = makeScrollFixturePage(width: 1_440, height: 4_000, seed: 450) { $0 >= 450 }
+    let whitespaceOffsets = [0, 12, 612, 1_212, 1_812, 2_412, 3_012, 3_100]
+    let whitespace = runScrollScene(ScrollFixtureScene(page: whitespacePage, frameHeight: 900), offsets: whitespaceOffsets)
+    check(scrollResultsAppendedExactly(whitespace.results, offsets: whitespaceOffsets, "top whitespace"), "#95 top whitespace and a 12 px first scroll lock no false header")
+    check(
+        whitespace.stitcher.result().map(scrollFixtureRGBA) == scrollPageTopRGBA(whitespacePage, rows: whitespacePage.height),
+        "#95 top whitespace page is pixel-exact"
+    )
+}
+
+/// Things fixed on screen that change between frames don't break matching, and the capture recovers.
+private func testScrollStitcherChangingOverlaysIssue95() {
+    let width = 1_440
+    let page = makeScrollFixturePage(width: width, height: 5_000, seed: 900)
+    let offsets = scrollFixtureOffsets(deltas: [300, 455, 210, 380], pageHeight: 5_000, contentHeight: 900)
+    let bar = makeScrollFixtureBar(width: width, height: 60, hue: 0.45)
+
+    var scrollbarScene = ScrollFixtureScene(page: page, frameHeight: 900)
+    scrollbarScene.scrollbar = true
+    let scrollbar = runScrollScene(scrollbarScene, offsets: offsets)
+    check(scrollResultsAppendedExactly(scrollbar.results, offsets: offsets, "scrollbar"), "#95 overlay scrollbar thumb doesn't break matching")
+    check(scrollbar.stitcher.stitchedHeight == 900 + offsets.last!, "#95 overlay scrollbar capture has the full height")
+
+    var translucentScene = ScrollFixtureScene(page: page, frameHeight: 900)
+    translucentScene.overlayHeader = bar
+    translucentScene.overlayAlpha = 0.85
+    let translucent = runScrollScene(translucentScene, offsets: offsets)
+    check(scrollResultsAppendedExactly(translucent.results, offsets: offsets, "translucent header"), "#95 translucent sticky header doesn't break matching")
+
+    var appearingScene = ScrollFixtureScene(page: page, frameHeight: 900)
+    appearingScene.overlayHeader = bar
+    appearingScene.overlayFromOffset = 1_000
+    let appearing = runScrollScene(appearingScene, offsets: offsets)
+    check(scrollResultsAppendedExactly(appearing.results, offsets: offsets, "appearing header"), "#95 sticky bar appearing mid-capture doesn't break matching")
+    check(appearing.stitcher.stitchedHeight == 900 + offsets.last!, "#95 appearing bar capture has the full height")
+
+    var caretScene = ScrollFixtureScene(page: page, frameHeight: 900)
+    caretScene.caret = (x: 300, pageY: 1_200, height: 36)
+    let caret = runScrollScene(caretScene, offsets: offsets, blinkCaret: true)
+    check(scrollResultsAppendedExactly(caret.results, offsets: offsets, "caret"), "#95 blinking caret doesn't break matching")
+
+    var floatScene = ScrollFixtureScene(page: page, frameHeight: 900)
+    floatScene.float16 = true
+    let float16 = runScrollScene(floatScene, offsets: offsets)
+    check(scrollResultsAppendedExactly(float16.results, offsets: offsets, "float16"), "#95 float16 extended-range frames stitch")
+    check(float16.stitcher.result()?.height == 900 + offsets.last!, "#95 float16 capture has the full height")
+
+    // A frame with a transient change (unrelated content flashes in) is flagged, then the capture recovers.
+    var transient = ScrollStitcher()
+    let plain = ScrollFixtureScene(page: page, frameHeight: 900)
+    _ = transient.append(frame: plain.frame(at: 0))
+    _ = transient.append(frame: plain.frame(at: 300))
+    let flashed = makeScrollFixturePage(width: width, height: 900, seed: 77)
+    check(transient.append(frame: flashed) == .noOverlap, "#95 transient unrelated frame is flagged")
+    check(transient.append(frame: plain.frame(at: 600)) == .appended(newRows: 300), "#95 capture recovers after a transient frame")
+
+    // A half-pixel scroll (two positions blended) may fail on its own, but the next frame lines up again.
+    var halfPixel = ScrollStitcher()
+    _ = halfPixel.append(frame: plain.frame(at: 0))
+    let blendContext = scrollFixtureContext(width: width, height: 900)
+    blendContext.draw(plain.frame(at: 300), in: CGRect(x: 0, y: 0, width: width, height: 900))
+    blendContext.setBlendMode(.normal)
+    blendContext.setAlpha(0.5)
+    blendContext.draw(plain.frame(at: 301), in: CGRect(x: 0, y: 0, width: width, height: 900))
+    let halfResult = halfPixel.append(frame: blendContext.makeImage()!)
+    check(halfPixel.append(frame: plain.frame(at: 600)) != .noOverlap, "#95 capture recovers after a half-pixel frame (half-pixel frame: \(halfResult))")
+    check(halfPixel.stitchedHeight == 900 + 600, "#95 half-pixel frame leaves the full height (\(halfPixel.stitchedHeight))")
+}
+
+/// 30 frames of 1440×900 @2x (2880×1800). This harness builds unoptimized, so the 1 s target from the
+/// issue is checked by the -O run in run-recording-core-tests.sh; here it is a loose regression guard.
 private func testScrollStitcherPerformanceIssue95() {
-    let width = 2_880
-    let frameHeight = 1_800
-    let header = makeScrollFixtureBar(width: width, height: 120, hue: 0.3)
-    let footer = makeScrollFixtureBar(width: width, height: 80, hue: 0.7)
-    let contentHeight = frameHeight - header.height - footer.height
-    let deltas = [520, 310, 745, 405, 610, 280]
-    let offsets = (0..<30).map { index in (0..<index).reduce(0) { $0 + deltas[$1 % deltas.count] } }
-    let page = makeScrollFixturePage(width: width, height: offsets.last! + contentHeight, seed: 2_880)
-    var stitcher = ScrollStitcher()
-    var elapsed = Duration.zero
-    var appendedAll = true
-    let clock = ContinuousClock()
-    for offset in offsets {
-        autoreleasepool {
-            let frame = makeScrollFixtureFrame(page: page, header: header, footer: footer, frameHeight: frameHeight, offset: offset)
-            var result = ScrollStitchAppendResult.invalidFrame
-            elapsed += clock.measure { result = stitcher.append(frame: frame) }
-            if case .appended = result {} else { appendedAll = false }
-        }
+    for sparse in [false, true] {
+        let label = sparse ? "sparse" : "dense"
+        let timing = measureScrollStitch30Frames(sparse: sparse)
+        print("  #95 -Onone \(label): 30 frames 2880x1800 -> \(timing.stitchedHeight) px in \(String(format: "%.3f", timing.seconds)) s")
+        check(timing.appendedAll, "#95 all 30 \(label) performance frames appended")
+        check(timing.stitchedHeight == timing.expectedHeight, "#95 \(label) performance stitch height matches the page")
+        check(timing.seconds < 3.0, "#95 \(label) 30-frame stitch under 3 s unoptimized (took \(timing.seconds) s)")
     }
-    var image: CGImage?
-    elapsed += clock.measure { image = stitcher.result() }
-    let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-    print("  #95 stitched 30 frames 2880x1800 -> \(image?.height ?? 0) px tall in \(String(format: "%.3f", seconds)) s")
-    check(appendedAll, "#95 all 30 performance frames appended")
-    check(image?.height == header.height + page.height + footer.height, "#95 performance stitch height matches the page")
-    check(seconds < 1.0, "#95 30-frame 2880x1800 stitch under 1 s (took \(seconds) s)")
 }
 
 // MARK: - Issue #97 Export Presets Engine (preset resolver, README GIF size fit, custom store, reframing)
@@ -15260,6 +15258,11 @@ struct RecordingCoreTestRunner {
             if args.contains("--redact-only") {
                 testSensitiveTextRulesIssue96()
                 try await testSensitiveRegionDetectorIssue96()
+                print("Results: \(passedCount) passed, \(failedCount) failed")
+                exit(failedCount > 0 ? 1 : 0)
+            }
+            if args.contains("--scroll-only") {
+                testScrollStitcherIssue95()
                 print("Results: \(passedCount) passed, \(failedCount) failed")
                 exit(failedCount > 0 ? 1 : 0)
             }
