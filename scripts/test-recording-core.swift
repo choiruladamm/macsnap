@@ -15045,7 +15045,31 @@ private func testRecordingChromeIssue104(screenshotDir: URL?) throws {
         check(!model.isKeyboardFocused, "#104: countdown model drops key copy when the panel resigns key")
     }
 
-    // 4. Restart symbol exists on this system (SF Symbols 6, macOS 15+).
+    // 4. Mic cold start: the stream warms up during the countdown, and its frames never set the take's
+    //    first-frame time; the take starts at the first frame after the file is attached.
+    do {
+        let bridge = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+        bridge.holdFramesUntilArmed()
+        bridge.handleVideoFrame(ptsSeconds: 100.0)
+        bridge.handleVideoFrame(ptsSeconds: 101.5)
+        var timing = bridge.currentTiming(recordedDuration: nil)
+        check(timing.firstVideoFramePTS == nil && timing.lastVideoFramePTS == nil, "#104: warm-up frames are not part of the take")
+        bridge.armFrames(atHostTime: 103.0)
+        bridge.handleVideoFrame(ptsSeconds: 102.9)
+        bridge.handleRecordingDidStart(segment: 0)
+        check(bridge.hasStarted && bridge.currentSegmentIsLive, "#104: attaching the output to the warm stream makes the take live")
+        bridge.handleVideoFrame(ptsSeconds: 103.2)
+        bridge.handleVideoFrame(ptsSeconds: 104.0)
+        timing = bridge.currentTiming(recordedDuration: nil)
+        check(timing.firstVideoFramePTS == 103.2, "#104: first frame after arming starts the take (got \(String(describing: timing.firstVideoFramePTS)))")
+        check(timing.lastVideoFramePTS == 104.0, "#104: later frames extend the take")
+
+        let cold = ScreenRecordingSessionBridge(onUnexpectedFailure: { _ in })
+        cold.handleVideoFrame(ptsSeconds: 50.0)
+        check(cold.currentTiming(recordedDuration: nil).firstVideoFramePTS == 50.0, "#104: without a warm-up, frames count as before")
+    }
+
+    // 5. Restart symbol exists on this system (SF Symbols 6, macOS 15+).
     check(NSImage(systemSymbolName: "arrow.trianglehead.counterclockwise", accessibilityDescription: nil) != nil,
           "#104: restart SF Symbol exists")
 

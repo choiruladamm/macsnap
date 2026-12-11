@@ -61,6 +61,9 @@ nonisolated enum ScreenRecordingSessionError: LocalizedError, Equatable, Sendabl
 
 /// Minimal session interface used by `RecordingCoordinator` so recording lifecycle states can be unit-tested.
 protocol RecordingSession: AnyObject {
+    /// Starts capture (screen, audio, microphone) without writing, so `start()` is quick. Called when the
+    /// countdown begins; the warm-up hides the microphone's cold start. `stop()` tears it down.
+    func prepare()
     func start() async throws
     func stop() async -> RecordingSessionStopResult
     /// Stops writing frames and audio; the stream keeps running so resuming is instant.
@@ -74,6 +77,7 @@ protocol RecordingSession: AnyObject {
 }
 
 extension RecordingSession {
+    func prepare() {}
     func pause() async throws {}
     func resume() async throws {}
     func discard() async {
@@ -116,6 +120,10 @@ final class ScreenRecordingSession: RecordingSession {
     /// `recordedDuration` of each closed segment, used if joining fails.
     private var closedSegmentDurations: [Double] = []
     private var pauseTransition: Task<Void, Error>?
+    /// `startCapture()` begun by `prepare()`; `start()` waits for it, then attaches the first recording output.
+    private var prepareTask: Task<Void, Error>?
+    /// The first recording output was added to the stream (it isn't while the stream only warms up).
+    private var isOutputAttached = false
     private var filterRefreshTask: Task<Void, Never>?
     private var ownWindowRefreshTask: Task<Void, Never>?
 
@@ -157,7 +165,6 @@ final class ScreenRecordingSession: RecordingSession {
 
         try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: sampleQueue)
         bridge.registerOutput(ObjectIdentifier(recordingOutput), segment: 0)
-        try stream.addRecordingOutput(recordingOutput)
 
         self.stream = stream
         self.streamConfig = streamConfig
@@ -257,13 +264,39 @@ final class ScreenRecordingSession: RecordingSession {
         return directory
     }
 
+    func prepare() {
+        guard prepareTask == nil, !didStop, !isOutputAttached else { return }
+        // Frames from the warm-up never reach the file; they must not set the take's first-frame time either.
+        bridge.holdFramesUntilArmed()
+        prepareTask = Task { [stream] in
+            try await stream.startCapture()
+        }
+    }
+
     func start() async throws {
         try Task.checkCancellation()
         do {
-            try await Self.startWithTimeout(timeout: startTimeout, bridge: bridge) { [stream, bridge] in
-                try await stream.startCapture()
-                // startCapture() can return after the timeout already ran stop(); don't leave the stream live.
-                if bridge.isStopping { try? await stream.stopCapture() }
+            if let prepareTask {
+                // Warm stream: wait for the warm-up (within the start timeout), then attach the file.
+                try await Self.startWithTimeout(timeout: startTimeout, bridge: bridge) { [self, stream, bridge, recordingOutput] in
+                    try await prepareTask.value
+                    try Task.checkCancellation()
+                    guard !bridge.isStopping else { throw CancellationError() }
+                    bridge.armFrames(atHostTime: RecordingTimelineClock.currentHostTimeSeconds())
+                    try stream.addRecordingOutput(recordingOutput)
+                    isOutputAttached = true
+                    // Like a resumed segment: the stream is already live, and ScreenCaptureKit only sends a
+                    // frame when pixels change, so don't wait for the output's start callback on a still screen.
+                    bridge.handleRecordingDidStart(segment: 0)
+                }
+            } else {
+                try stream.addRecordingOutput(recordingOutput)
+                isOutputAttached = true
+                try await Self.startWithTimeout(timeout: startTimeout, bridge: bridge) { [stream, bridge] in
+                    try await stream.startCapture()
+                    // startCapture() can return after the timeout already ran stop(); don't leave the stream live.
+                    if bridge.isStopping { try? await stream.stopCapture() }
+                }
             }
             startFilterRefreshObserverIfNeeded()
             startOwnWindowRefreshObserverIfNeeded()
@@ -452,6 +485,10 @@ final class ScreenRecordingSession: RecordingSession {
             _ = try? await pauseTransition.value
         }
         bridge.markStopping()
+        // A warm-up still starting must finish before stopCapture(), or the stream could come up after stop.
+        if let prepareTask {
+            _ = try? await prepareTask.value
+        }
 
         var stopError: Error?
         if !bridge.hasStreamStopped {
@@ -464,7 +501,8 @@ final class ScreenRecordingSession: RecordingSession {
         }
 
         // Stopping while paused: the last segment was already closed by pause().
-        if !isPaused {
+        // A warm-up that never attached a recording output has no file to finish.
+        if !isPaused, isOutputAttached {
             let effectiveFinishTimeout = bridge.currentSegmentIsLive ? finishTimeout : Self.unstartedFinishTimeout
             await bridge.waitForFinish(timeout: effectiveFinishTimeout)
         }
@@ -700,6 +738,8 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
         /// True after `pause()` finished closing the current segment and before the next resume opens one.
         var isCurrentSegmentClosed = false
         var outputSegments: [ObjectIdentifier: Int] = [:]
+        /// Frames before this host time are warm-up frames (stream started before the file was attached).
+        var framesNotBeforeHostTime: Double?
     }
 
     private let state = Mutex<State>(State())
@@ -782,6 +822,16 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
         } onCancel: { [weak self] in
             self?.cancelStartIfPending()
         }
+    }
+
+    /// The stream is starting before the first recording output is attached: ignore its frames until `armFrames`.
+    func holdFramesUntilArmed() {
+        state.withLock { $0.framesNotBeforeHostTime = .infinity }
+    }
+
+    /// The first recording output is being attached now: frames from `hostTime` on belong to the take.
+    func armFrames(atHostTime hostTime: Double) {
+        state.withLock { $0.framesNotBeforeHostTime = hostTime }
     }
 
     /// Resets per-segment state before a new `SCRecordingOutput` is added on resume. Returns the new
@@ -941,6 +991,7 @@ nonisolated final class ScreenRecordingSessionBridge: NSObject, SCStreamDelegate
     /// segment added on resume).
     func handleVideoFrame(ptsSeconds seconds: Double) {
         state.withLock { state in
+            if let notBefore = state.framesNotBeforeHostTime, seconds < notBefore { return }
             if state.firstVideoFramePTS == nil {
                 state.firstVideoFramePTS = seconds
             }

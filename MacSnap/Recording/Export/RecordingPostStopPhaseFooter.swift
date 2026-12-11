@@ -43,7 +43,7 @@ struct RecordingPostStopPhaseFooter: View {
                                 .truncationMode(.tail)
                         }
                     } icon: {
-                        Image(systemName: "sparkles")
+                        Image(systemName: "checkmark.circle")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
