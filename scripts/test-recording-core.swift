@@ -13882,6 +13882,7 @@ func testScrollStitcherIssue95() {
     testScrollStitcherChangingOverlaysIssue95()
     testScrollStitcherRealisticPagesIssue95()
     testScrollStitcherReanchorIssue95()
+    testScrollStitcherRound3Issue95()
     testScrollStitcherPerformanceIssue95()
 }
 
@@ -14065,6 +14066,91 @@ private func testScrollStitcherReanchorIssue95() {
         check(scrollFixtureRGBA(rows) == scrollFixtureRGBA(expected), "#95 content after the gap comes from the reanchored frame")
     } else {
         check(false, "#95 result after reanchor")
+    }
+}
+
+/// Settings pages, bars appearing mid-capture, reanchor edge cases and appending after `result()`.
+private func testScrollStitcherRound3Issue95() {
+    // Settings page (short labels, toggles, separators): a jump whose only fitting rows are toggles and
+    // separators must not glue (seed 11 used to glue +1457 for a true +1837).
+    for dark in [false, true] {
+        let settings = makeScrollFixtureSettingsPage(width: 2_880, height: 14_400, scale: 2, dark: dark, seed: 11)
+        let scene = ScrollFixtureScene(page: settings, frameHeight: 1_800)
+        var glued: [String] = []
+        for (start, jump) in [(5_500, 1_837), (1_000, 1_600), (3_000, 1_837), (8_000, 3_611)] {
+            var stitcher = ScrollStitcher()
+            _ = stitcher.append(frame: scene.frame(at: start))
+            let result = stitcher.append(frame: scene.frame(at: start + jump))
+            if result != .noOverlap, result != .ambiguousOverlap { glued.append("\(start)->\(start + jump): \(result)") }
+        }
+        check(glued.isEmpty, "#95 settings page (dark \(dark)) jumps are never glued (\(glued))")
+        let wheel = Array(scrollFixtureOffsets(deltas: [120, 160, 80, 200], pageHeight: 14_400, contentHeight: 1_800).prefix(24))
+        let run = runScrollScene(scene, offsets: wheel)
+        check(scrollResultsAppendedExactly(run.results, offsets: wheel, "settings wheel"), "#95 settings page (dark \(dark)) stitches wheel steps exactly")
+    }
+
+    // A sticky bar appearing under a fixed header becomes part of the sticky header.
+    let page = makeScrollFixturePage(width: 1_440, height: 6_000, seed: 901)
+    let topBar = makeScrollFixtureBar(width: 1_440, height: 50, hue: 0.9)
+    var subNav = ScrollFixtureScene(page: page, frameHeight: 900, header: topBar)
+    subNav.overlayHeader = makeScrollFixtureBar(width: 1_440, height: 100, hue: 0.1)
+    subNav.overlayFromOffset = 1_000
+    let subNavOffsets = scrollFixtureOffsets(deltas: [455], pageHeight: 6_000, contentHeight: 850)
+    let subNavRun = runScrollScene(subNav, offsets: subNavOffsets)
+    check(scrollResultsAppendedExactly(subNavRun.results, offsets: subNavOffsets, "sub-nav"), "#95 100 px bar appearing under a header at 455 px steps stitches exactly")
+    check(subNavRun.stitcher.stickyHeaderRows == 150, "#95 appeared bar joins the sticky header (\(String(describing: subNavRun.stitcher.stickyHeaderRows)))")
+    // A taller bar can push a big step past what's left visible: no wrong glue, and reanchor recovers.
+    var tall = subNav
+    tall.overlayHeader = makeScrollFixtureBar(width: 1_440, height: 140, hue: 0.1)
+    tall.overlayFromOffset = 700
+    let tallOffsets = [0, 300, 755, 965, 1_345, 1_382, 1_992, 2_292, 2_747]
+    let tallRun = runScrollScene(tall, offsets: tallOffsets)
+    check(scrollResultsNeverMisglue(tallRun.results, offsets: tallOffsets, "tall bar"), "#95 140 px bar appearing never glues at a wrong delta")
+    var tallStitcher = tallRun.stitcher
+    if tallStitcher.consecutiveMisses > 0 {
+        _ = tallStitcher.reanchor(frame: tall.frame(at: 2_747))
+        check(tallStitcher.append(frame: tall.frame(at: 3_000)) == .appended(newRows: 253), "#95 capture continues after reanchoring past a tall bar")
+    }
+
+    // reanchor edge cases.
+    let header = makeScrollFixtureBar(width: 1_440, height: 60, hue: 0.2)
+    let footer = makeScrollFixtureBar(width: 1_440, height: 40, hue: 0.8)
+    let barred = ScrollFixtureScene(page: page, frameHeight: 900, header: header, footer: footer)
+    var twice = ScrollStitcher()
+    _ = twice.append(frame: barred.frame(at: 0))
+    _ = twice.append(frame: barred.frame(at: 300))
+    check(twice.reanchor(frame: barred.frame(at: 3_000)) == .appended(newRows: 800), "#95 reanchor after a jump joins the frame without its sticky bars")
+    check(twice.reanchor(frame: barred.frame(at: 3_000)) == .skippedNoScroll, "#95 reanchor twice on the same frame adds nothing")
+    check(twice.gaps.count == 1, "#95 reanchor twice records one gap (\(twice.gaps))")
+    var unchanged = ScrollStitcher()
+    _ = unchanged.append(frame: barred.frame(at: 0))
+    _ = unchanged.append(frame: barred.frame(at: 300))
+    check(unchanged.reanchor(frame: barred.frame(at: 300)) == .skippedNoScroll && unchanged.gaps.isEmpty, "#95 reanchor on an unchanged frame adds nothing and no gap")
+    check(unchanged.reanchor(frame: barred.frame(at: 500)) == .appended(newRows: 200) && unchanged.gaps.isEmpty, "#95 reanchor on an overlapping frame just appends")
+    var early = ScrollStitcher()
+    _ = early.append(frame: barred.frame(at: 0))
+    _ = early.reanchor(frame: barred.frame(at: 3_000))
+    _ = early.append(frame: barred.frame(at: 3_250))
+    if let image = early.result(), let gap = early.gaps.first {
+        let afterGap = scrollFixtureRGBA(image.cropping(to: CGRect(x: 0, y: gap, width: 1_440, height: 200))!)
+        let expected = scrollFixtureRGBA(page.cropping(to: CGRect(x: 0, y: 3_000, width: 1_440, height: 200))!)
+        let bottom = scrollFixtureRGBA(image.cropping(to: CGRect(x: 0, y: image.height - 40, width: 1_440, height: 40))!)
+        check(gap == 860 && afterGap == expected, "#95 reanchor right after the first frame keeps the header once (gap \(gap))")
+        check(bottom == scrollFixtureRGBA(footer) && image.height == 860 + 250 + 800 + 40, "#95 reanchor right after the first frame keeps the footer once (\(image.height))")
+    } else {
+        check(false, "#95 reanchor right after the first frame records a gap")
+    }
+
+    // Appending after result(): the image keeps its pixels and the strip makes one copy into its reservation.
+    var shared = ScrollStitcher()
+    _ = shared.append(frame: barred.frame(at: 0))
+    _ = shared.append(frame: barred.frame(at: 300))
+    let reservation = shared.stripCapacityBytes
+    if let snapshot = shared.result() {
+        let pixels = scrollFixtureRGBA(snapshot)
+        _ = shared.append(frame: barred.frame(at: 600))
+        check(scrollFixtureRGBA(snapshot) == pixels, "#95 image from result() is unchanged by later appends")
+        check(shared.stripCapacityBytes == reservation, "#95 append after result() keeps the reservation instead of doubling (\(shared.stripCapacityBytes) vs \(reservation))")
     }
 }
 

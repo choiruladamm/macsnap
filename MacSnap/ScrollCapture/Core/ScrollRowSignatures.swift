@@ -35,7 +35,7 @@ nonisolated struct ScrollRowSignatures: Sendable {
 
     /// - Parameter rgba: tightly packed RGBA8 rows (`width * 4` bytes each).
     init(rgba: UnsafeRawBufferPointer, width: Int, height: Int, config: ScrollStitcherConfig) {
-        let matchedWidth = max(1, width - Int(Double(width) * config.ignoredTrailingWidthFraction))
+        let matchedWidth = max(1, width - config.ignoredTrailingWidth(frameWidth: width))
         let bucketCount = min(Self.maxBucketCount, matchedWidth)
         let channels = width * 4
         let edges = (0...bucketCount).map { $0 * matchedWidth / bucketCount }
@@ -139,6 +139,7 @@ nonisolated struct ScrollRowSignatures: Sendable {
 
             var best: Candidate?
             var contenders: [Candidate] = []
+            var mismatchRows: [Int] = []
             /// Some delta lines up without contradiction but has too little detail to prove it.
             var blankFit = false
 
@@ -160,27 +161,38 @@ nonisolated struct ScrollRowSignatures: Sendable {
                     return
                 }
 
-                let allowance = Int(Double(overlap) * config.maxMismatchedRowFraction)
+                // Sticky or overlay bars sit in bands touching the top or bottom edge; only those bands
+                // may hold many mismatches. Rows in between must line up (a few may not: a caret).
+                let bandBudget = Int(Double(overlap) * config.maxMismatchedRowFraction)
+                let interiorFloor = max(2, Int(Double(overlap) * config.maxInteriorMismatchedRowFraction))
                 let floor = available >= minimumEvidence ? best.map { $0.score - $0.margin } : nil
                 var mismatches = 0
                 var evidence = 0
+                mismatchRows.removeAll(keepingCapacity: true)
                 for i in 0..<overlap {
                     if rows.match(top + delta + i, top + i) {
                         if moving[i] { evidence += 1 }
                     } else {
                         mismatches += 1
-                        if mismatches > allowance { return }
+                        mismatchRows.append(i)
+                        if mismatches > bandBudget { return }
                         if let floor, evidence + movingFrom[i + 1] - movingFrom[overlap] - mismatches < floor {
                             return
                         }
                     }
                 }
                 guard evidence >= minimumEvidence else {
-                    blankFit = true
+                    if Self.interiorMismatches(mismatchRows, overlap: overlap, bandBudget: bandBudget) <= interiorFloor {
+                        blankFit = true
+                    }
                     return
                 }
+                let interior = Self.interiorMismatches(mismatchRows, overlap: overlap, bandBudget: bandBudget)
                 let candidate = Candidate(delta: delta, mismatches: mismatches, evidence: evidence)
+                // A delta with too many mismatches between the edge bands can't win, but it still
+                // counts as a rival: self-similar content (gradients, repeats) fits several deltas.
                 contenders.append(candidate)
+                guard interior <= max(interiorFloor, evidence / 8) else { return }
                 if best == nil || candidate.score > best!.score { best = candidate }
             }
 
@@ -202,6 +214,35 @@ nonisolated struct ScrollRowSignatures: Sendable {
             let changedAllowance = Int(Double(detailed) * config.maxChangedRowFractionForNoScroll)
             if unchanged >= minimumEvidence, movingRows.count <= changedAllowance { return .delta(0) }
             return blankFit || movingRows.count < minimumEvidence ? .ambiguous : .none
+        }
+    }
+
+    /// Fewest mismatched rows left outside two edge bands (from the top and from the bottom of the
+    /// overlap) whose combined height fits `bandBudget`. `rows` is sorted.
+    static func interiorMismatches(_ rows: [Int], overlap: Int, bandBudget: Int) -> Int {
+        var best = rows.count
+        var bottomStart = 0
+        // Top band holds rows[0..<top]; bottom band holds rows[bottomStart...].
+        for top in 0...rows.count {
+            let topSize = top == 0 ? 0 : rows[top - 1] + 1
+            guard topSize <= bandBudget else { break }
+            bottomStart = max(bottomStart, top)
+            while bottomStart < rows.count, topSize + overlap - rows[bottomStart] > bandBudget { bottomStart += 1 }
+            best = min(best, bottomStart - top)
+        }
+        return best
+    }
+
+    /// Rows at the top and bottom (each within a third of the frame) that are the same in both
+    /// frames: sticky bars, for joining two frames that don't overlap.
+    func unchangedEdgeRows(with current: ScrollRowSignatures) -> (top: Int, bottom: Int) {
+        let zone = height / 3
+        return withRowAccess(current) { rows in
+            var top = 0
+            while top < zone, rows.match(top, top) { top += 1 }
+            var bottom = 0
+            while bottom < zone, rows.match(height - 1 - bottom, height - 1 - bottom) { bottom += 1 }
+            return (top, bottom)
         }
     }
 

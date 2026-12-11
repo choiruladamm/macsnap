@@ -192,6 +192,63 @@ func makeScrollFixtureTextPage(width: Int, height: Int, scale: CGFloat, kind: Sc
     return context.makeImage()!
 }
 
+/// A settings-style page: short labels on the left, toggles on the right, separators and group
+/// headers, light or dark. Uses its own small LCG so seeds reproduce exact layouts.
+func makeScrollFixtureSettingsPage(width: Int, height: Int, scale: CGFloat, dark: Bool, seed: UInt64) -> CGImage {
+    struct LCG {
+        var state: UInt64
+        mutating func next(_ bound: Int) -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int((state >> 33) % UInt64(bound))
+        }
+    }
+    let vocabulary = ("invoice delivery north east level site manager weekly report budget review schedule meeting customer account "
+        + "profile settings window table column notes summary update timeline project quarterly status pending approved draft archive "
+        + "shipment warehouse order payment refund ticket support billing contract supplier inventory").split(separator: " ").map(String.init)
+    let background: CGFloat = dark ? 0.12 : 1
+    let foreground: CGFloat = dark ? 0.92 : 0.1
+    let secondary: CGFloat = dark ? 0.6 : 0.5
+    let separator: CGFloat = dark ? 0.2 : 0.88
+    let context = scrollFixtureContext(width: width, height: height)
+    context.setBlendMode(.normal)
+    context.setShouldAntialias(true)
+    func gray(_ value: CGFloat) -> CGColor { CGColor(srgbRed: value, green: value, blue: value, alpha: 1) }
+    context.setFillColor(gray(background))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    var rng = LCG(state: seed)
+    let font = CTFontCreateWithName("Helvetica" as CFString, 13 * scale, nil)
+    let small = CTFontCreateWithName("Helvetica" as CFString, 11 * scale, nil)
+    func text(_ string: String, x: CGFloat, top: CGFloat, color: CGFloat, font: CTFont) {
+        let attributed = NSAttributedString(string: string, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): gray(color),
+        ])
+        context.textPosition = CGPoint(x: x, y: CGFloat(height) - top)
+        CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+    }
+    func rect(_ x: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat, _ value: CGFloat) {
+        context.setFillColor(gray(value))
+        context.fill(CGRect(x: x, y: CGFloat(height) - top - h, width: w, height: h))
+    }
+    let x0 = 20 * scale
+    let right = CGFloat(width)
+    var y = 16 * scale
+    while y < CGFloat(height) - 80 * scale {
+        if rng.next(6) == 0 {
+            y += 28 * scale
+            text(vocabulary[rng.next(vocabulary.count)].uppercased(), x: x0, top: y + 12 * scale, color: secondary, font: small)
+            y += 18 * scale
+        }
+        text(vocabulary[rng.next(vocabulary.count)].capitalized, x: x0 + 8 * scale, top: y + 20 * scale, color: foreground, font: font)
+        let on = rng.next(2) == 0
+        rect(right - 80 * scale, y + 8 * scale, 40 * scale, 20 * scale, on ? 0.45 : separator)
+        rect(on ? right - 60 * scale : right - 78 * scale, y + 10 * scale, 16 * scale, 16 * scale, 0.97)
+        rect(x0, y + 35 * scale, right - x0 - 20 * scale, 1, separator)
+        y += 36 * scale
+    }
+    return context.makeImage()!
+}
+
 func makeScrollFixtureBar(width: Int, height: Int, hue: CGFloat) -> CGImage {
     let context = scrollFixtureContext(width: width, height: height)
     context.setFillColor(CGColor(srgbRed: hue, green: 0.35, blue: 0.6, alpha: 1))
