@@ -18,7 +18,8 @@ import Synchronization
 /// encoder-native 4:2:0 for MP4 export so the encoder skips a BGRA→YUV pass (#106).
 ///
 /// Decoding 4:2:0 and letting Core Image convert shifted saturated Display P3 colors, so decode stays BGRA.
-/// Frames are composed and written in the source's tagged color space, so video pixels keep their values (#116).
+/// Frames are read and written in the source's tagged color space (compositing itself runs in the sRGB
+/// working space), so video pixels keep their values (#116).
 nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
     // Safety invariant for `@unchecked Sendable`:
     // - `ciContext`, `colorSpace`, `frameRenderer`, and `renderQueue` are immutable thread-safe components.
@@ -141,7 +142,8 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
                     ? max(0.0, compositionTime.seconds)
                     : 0.0
 
-                // Compose in the source frame's own color space and write the output in it too, tagged the same.
+                // Read the source in its own color space and write the output in it too, tagged the same
+                // (Core Image composites in its sRGB working space in between).
                 // Preview and GIF then show video pixels unchanged, and the MP4 writer converts from these tags
                 // to its BT.709 file tags. Writing sRGB-encoded values under BT.709 tags brightened midtones (#116).
                 let sourceImage = CIImage(cvPixelBuffer: sourceBuffer)
@@ -153,8 +155,9 @@ nonisolated class RecordingVideoCompositor: NSObject, AVVideoCompositing, @unche
                 )
 
                 let outputBounds = CGRect(origin: .zero, size: instruction.renderPlan.outputSize)
-                // Only color tags, not the source's size-specific aperture/aspect tags. VideoToolbox attaches
-                // guessed tags to frames of untagged files; AVFoundation doesn't carry those to composed frames.
+                // Only color tags, not the source's size-specific aperture/aspect tags. Frames of untagged files
+                // usually still carry VideoToolbox's guessed tags, so the sRGB/709 fallbacks only apply when
+                // Core Image can't derive a color space at all.
                 let hasSpace = sourceImage.colorSpace != nil
                 for (key, fallback) in [
                     (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
