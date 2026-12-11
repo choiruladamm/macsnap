@@ -124,6 +124,12 @@ nonisolated enum ZoomPlanner {
         let source: ZoomSegment.Source
         /// Lone cursor dwells may extend an already-active in-viewport session, but cannot start one.
         let canStartSession: Bool
+        /// Outcome-aware (#129): a full-screen change caps the hold and the next action starts a new session.
+        var tailHoldCap: Double? = nil
+        var endsSession = false
+        /// #129 (Clicks only): a no-change click the cursor left at once may merge into a session but never
+        /// opens one. Follow ignores it: its span chunking moves too much when an opening click goes away.
+        var opensSession = true
 
         var focus: ZoomFocusPoint {
             waypoints.first?.focus ?? .center
@@ -169,6 +175,8 @@ nonisolated enum ZoomPlanner {
         let source: ZoomSegment.Source
         let isDiscrete: Bool
         let clickTimes: [Double]
+        var tailHoldCap: Double? = nil
+        var endsSession = false
     }
 
     private struct FollowSpan {
@@ -217,6 +225,11 @@ nonisolated enum ZoomPlanner {
     /// A double-click's first press comes at most this long before the one with `clickCount >= 2`.
     private static let doubleClickGestureWindowSeconds = 0.6
     private static let cursorLeftMinHoldSeconds = 0.9
+    /// #129: a no-change click whose cursor moves this far (normalized) this soon after release opens no zoom.
+    private static let noChangeDepartureSeconds = 0.6
+    private static let noChangeDeparturePoints = 120.0
+    /// #129: hold after a full-screen change settles before zooming out to show the new screen.
+    private static let fullScreenChangeHoldSeconds = 0.7
 
     // Follow-cursor constants
     private static let followMotionSpeedThreshold = 0.05
@@ -239,9 +252,11 @@ nonisolated enum ZoomPlanner {
     private static let followFastTransitMaxDuration = 1.30
     private static let followFastTransitMinDistance = 0.22
 
+    /// `outcomes` (#129, from `ZoomActionOutcome.analyze`) are optional: with none the plan is unchanged.
     static func plan(
         log: RecordingEventLog,
-        config: ZoomPlannerConfig = .default
+        config: ZoomPlannerConfig = .default,
+        outcomes: [ZoomActionOutcome] = []
     ) -> [ZoomSegment] {
         let width = Double(log.video.width)
         let height = Double(log.video.height)
@@ -259,7 +274,8 @@ nonisolated enum ZoomPlanner {
                 videoWidth: width,
                 videoHeight: height,
                 duration: rawDuration,
-                config: config
+                config: config,
+                outcomes: outcomes
             )
             return bridgeShortFullFrameGaps(segments)
         case .clicks:
@@ -270,7 +286,8 @@ nonisolated enum ZoomPlanner {
                 videoWidth: width,
                 videoHeight: height,
                 duration: rawDuration,
-                config: config
+                config: config,
+                outcomes: outcomes
             )
         }
     }
@@ -317,7 +334,8 @@ nonisolated enum ZoomPlanner {
         videoWidth: Double,
         videoHeight: Double,
         duration: Double,
-        config: ZoomPlannerConfig
+        config: ZoomPlannerConfig,
+        outcomes: [ZoomActionOutcome]
     ) -> [ZoomSegment] {
         let triggers = extractTriggers(
             events: log.events,
@@ -326,7 +344,9 @@ nonisolated enum ZoomPlanner {
             videoHeight: videoHeight,
             duration: duration,
             config: config,
-            includeDwells: true
+            includeDwells: true,
+            outcomes: outcomes,
+            scaleFactor: log.video.scaleFactor
         )
         guard !triggers.isEmpty else { return [] }
 
@@ -391,8 +411,13 @@ nonisolated enum ZoomPlanner {
         videoHeight: Double,
         duration: Double,
         config: ZoomPlannerConfig,
-        includeDwells: Bool
+        includeDwells: Bool,
+        outcomes: [ZoomActionOutcome],
+        scaleFactor: Double
     ) -> [AttentionTrigger] {
+        let pointsWide = videoWidth / max(1.0, scaleFactor)
+        let pointsHigh = videoHeight / max(1.0, scaleFactor)
+        let outcomeByTime = Dictionary(outcomes.map { ($0.time, $0) }, uniquingKeysWith: { first, _ in first })
         let validEvents = events
             .enumerated()
             .filter { _, event in isValidEvent(event, duration: duration) }
@@ -478,12 +503,15 @@ nonisolated enum ZoomPlanner {
                 }
                 if maxTravel >= config.dragMinDistance {
                     triggers.append(
-                        AttentionTrigger(
-                            startTime: downTime,
-                            endTime: upTime,
-                            waypoints: dragWaypoints,
-                            source: .drag,
-                            canStartSession: true
+                        applyOutcome(
+                            outcomeByTime[downTime],
+                            to: AttentionTrigger(
+                                startTime: downTime,
+                                endTime: upTime,
+                                waypoints: dragWaypoints,
+                                source: .drag,
+                                canStartSession: true
+                            )
                         )
                     )
                     pointerAnchors.append(PointerAnchor(startTime: downTime, endTime: upTime, focus: startFocus))
@@ -495,19 +523,31 @@ nonisolated enum ZoomPlanner {
             var clickWaypoints = [
                 FocusWaypoint(time: downTime, focus: startFocus, source: .click, isDoubleClick: pair.down.clickCount >= 2),
             ]
+            let outcome = outcomeByTime[downTime]
             if pair.down.button == .right {
                 // A context menu opens down-right of the cursor: frame that area too, not just the click.
                 // 2 ms later so Follow's path keeps it as its own point instead of folding it into the click.
                 clickWaypoints.append(FocusWaypoint(time: downTime + 0.002, focus: contextMenuFocus(for: startFocus), source: .click))
             }
+            let upTime = pair.upTime ?? downTime
+            // #129: a click that changed nothing at all and that the cursor left right away opens no zoom
+            // (it may still keep one going, like any click). Distance in points, so it holds on small recordings.
+            let departedAtOnce = outcome?.kind == .noChange && outcome?.changedCells == 0 && normalizedSamples.contains {
+                $0.inside && $0.t > upTime && $0.t <= upTime + noChangeDepartureSeconds
+                    && hypot(($0.focus.x - startFocus.x) * pointsWide, ($0.focus.y - startFocus.y) * pointsHigh) > noChangeDeparturePoints
+            }
             triggers.append(
-                AttentionTrigger(
-                    startTime: downTime,
-                    // Press-and-hold: the hold counts from the release, not the press.
-                    endTime: max(clickWaypoints.last?.time ?? downTime, pair.upTime ?? downTime),
-                    waypoints: clickWaypoints,
-                    source: .click,
-                    canStartSession: true
+                applyOutcome(
+                    outcome,
+                    to: AttentionTrigger(
+                        startTime: downTime,
+                        // Press-and-hold: the hold counts from the release, not the press.
+                        endTime: max(clickWaypoints.last?.time ?? downTime, upTime),
+                        waypoints: clickWaypoints,
+                        source: .click,
+                        canStartSession: true,
+                        opensSession: !departedAtOnce
+                    )
                 )
             )
             pointerAnchors.append(
@@ -572,6 +612,33 @@ nonisolated enum ZoomPlanner {
         }
 
         return triggers
+    }
+
+    /// #129: hold until the UI settles (the settle counts as activity, so the usual hold is the reading
+    /// beat after it); a full-screen change instead zooms out once it settles and closes the session.
+    private static func applyOutcome(
+        _ outcome: ZoomActionOutcome?,
+        to trigger: AttentionTrigger
+    ) -> AttentionTrigger {
+        guard let outcome else { return trigger }
+        switch outcome.kind {
+        case .noChange:
+            return trigger
+        case .local, .remote:
+            return AttentionTrigger(
+                startTime: trigger.startTime,
+                endTime: max(trigger.endTime, outcome.settleTime),
+                waypoints: trigger.waypoints,
+                source: trigger.source,
+                canStartSession: trigger.canStartSession,
+                opensSession: trigger.opensSession
+            )
+        case .fullScreen:
+            var capped = trigger
+            capped.tailHoldCap = max(0.0, outcome.settleTime - trigger.endTime) + fullScreenChangeHoldSeconds
+            capped.endsSession = true
+            return capped
+        }
     }
 
     /// Far corner of the context menu a right-click opens down-right of `click`.
@@ -919,11 +986,12 @@ nonisolated enum ZoomPlanner {
         let maxDuration = max(config.minSegmentDurationSeconds, config.maxSessionDurationSeconds)
 
         for trigger in triggers {
-            let tailHold = switch trigger.source {
+            let defaultTailHold = switch trigger.source {
             case .dwell: config.dwellIdleZoomOutSeconds
             case .typing: max(config.idleZoomOutSeconds, typingIdleZoomOutSeconds)
             default: config.idleZoomOutSeconds
             }
+            let tailHold = min(defaultTailHold, trigger.tailHoldCap ?? defaultTailHold)
             let candidateStart = max(0.0, trigger.startTime - config.leadInSeconds)
             let candidateEnd = min(duration, trigger.endTime + tailHold)
 
@@ -956,7 +1024,8 @@ nonisolated enum ZoomPlanner {
                     let nextEnd = explicitKeepAlive
                         ? candidateEnd
                         : min(candidateEnd, last.startTime + maxDuration)
-                    last.endTime = max(last.endTime, nextEnd)
+                    // #129: a full-screen change zooms out after it settles, even if earlier actions held longer.
+                    last.endTime = trigger.endsSession ? max(nextEnd, last.lastActivityTime) : max(last.endTime, nextEnd)
                     // Keep typing bursts anchored to an existing pointer focus unless the session is pure typing.
                     if trigger.source != .typing || last.primarySource == .typing {
                         last.waypoints.append(contentsOf: trigger.waypoints)
@@ -967,6 +1036,7 @@ nonisolated enum ZoomPlanner {
                 }
             }
 
+            guard trigger.opensSession else { continue }
             sessions.append(
                 MutableSession(
                     startTime: candidateStart,
@@ -1860,7 +1930,8 @@ nonisolated enum ZoomPlanner {
         videoWidth: Double,
         videoHeight: Double,
         duration: Double,
-        config: ZoomPlannerConfig
+        config: ZoomPlannerConfig,
+        outcomes: [ZoomActionOutcome]
     ) -> [ZoomSegment] {
         let normalizedSamples = normalizeCursorSamples(
             log.cursorSamples,
@@ -1875,7 +1946,9 @@ nonisolated enum ZoomPlanner {
             videoHeight: videoHeight,
             duration: duration,
             config: config,
-            includeDwells: false
+            includeDwells: false,
+            outcomes: outcomes,
+            scaleFactor: log.video.scaleFactor
         )
         let motionIntervals = extractPurposefulMotionIntervals(samples: normalizedSamples)
 
@@ -1891,7 +1964,9 @@ nonisolated enum ZoomPlanner {
                     focus: trigger.focus,
                     source: trigger.source,
                     isDiscrete: true,
-                    clickTimes: clickTimes
+                    clickTimes: clickTimes,
+                    tailHoldCap: trigger.tailHoldCap,
+                    endsSession: trigger.endsSession
                 )
             )
         }
@@ -2042,9 +2117,10 @@ nonisolated enum ZoomPlanner {
             // actions open spans now, so nothing earlier pulls the start ahead of the click).
             let pathStart = max(0.0, activity.startTime - config.leadInSeconds)
             let initialStart = max(0.0, pathStart - ZoomCameraTimeline.maxTransitionDuration)
-            let idleHold = activity.source == .typing
+            let defaultIdleHold = activity.source == .typing
                 ? max(followIdleZoomOutSeconds, typingIdleZoomOutSeconds)
                 : followIdleZoomOutSeconds
+            let idleHold = min(defaultIdleHold, activity.tailHoldCap ?? defaultIdleHold)
             let candidateEnd = min(duration, activity.endTime + idleHold)
 
             if !activity.isDiscrete {
@@ -2063,7 +2139,8 @@ nonisolated enum ZoomPlanner {
             if var last = spans.last,
                (activity.startTime - last.lastActivityTime) < followBridgeGapSeconds {
                 last.lastActivityTime = max(last.lastActivityTime, activity.endTime)
-                last.endTime = max(last.endTime, candidateEnd)
+                // #129: a full-screen change zooms out after it settles, even if earlier actions held longer.
+                last.endTime = activity.endsSession ? max(candidateEnd, last.lastActivityTime) : max(last.endTime, candidateEnd)
                 if let motion = pendingMotion, motion.endTime >= activity.startTime {
                     last.lastActivityTime = max(last.lastActivityTime, motion.endTime)
                     last.endTime = max(last.endTime, min(duration, motion.endTime + followMotionHoldSeconds))

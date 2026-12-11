@@ -30,6 +30,9 @@ final class RecordingEditorModel {
         didSet {
             eventLogRevision &+= 1
             invalidateRenderPlanCaches()
+            zoomOutcomeTask?.cancel()
+            zoomOutcomeTask = nil
+            zoomOutcomes = nil
         }
     }
     private(set) var eventLogErrorMessage: String?
@@ -140,6 +143,12 @@ final class RecordingEditorModel {
     @ObservationIgnored private var hasPendingLiveCompositionUpdate = false
     @ObservationIgnored private var lastLiveCompositionUpdateInstant: ContinuousClock.Instant?
     @ObservationIgnored private var eventLogRevision: UInt64 = 0
+    /// What each click did on screen (#129): analyzed once per recording the first time zoom is planned, memory only.
+    @ObservationIgnored private var zoomOutcomes: [ZoomActionOutcome]?
+    @ObservationIgnored private var zoomOutcomeTask: Task<[ZoomActionOutcome]?, Never>?
+    /// Auto segments of the editor's last plan; outcomes landing later re-plan only while they are untouched.
+    @ObservationIgnored private var lastAutoPlan: [ZoomSegment]?
+    @ObservationIgnored private var hasPendingOutcomeReplan = false
     @ObservationIgnored private var cachedShortcutTimeline: (revision: UInt64, timeline: ShortcutOverlayTimeline)?
     @ObservationIgnored private var cachedCursorTimeline: (
         revision: UInt64,
@@ -418,6 +427,13 @@ final class RecordingEditorModel {
             installPlayerObservers(for: playerItem)
             self.isLoaded = true
             startMediaGeneration()
+            // A saved project keeps its segments until the user re-plans; a fresh plan picks up outcomes.
+            if case .loaded = loaded.savedProjectResult {
+                lastAutoPlan = nil
+            } else {
+                lastAutoPlan = autoSegments(of: self.project)
+            }
+            startZoomOutcomeAnalysis()
         } catch {
             if !Task.isCancelled, !isTornDown {
                 loadErrorMessage = error.localizedDescription
@@ -467,6 +483,7 @@ final class RecordingEditorModel {
 
     func tearDown(undoManager: UndoManager? = nil) {
         isTornDown = true
+        zoomOutcomeTask?.cancel()
         cancelCoalescedLiveCompositionUpdate()
         pause()
         interactiveStartProject = nil
@@ -696,6 +713,9 @@ final class RecordingEditorModel {
         let previousSelection = interactiveStartSelection
         interactiveStartProject = nil
         interactiveStartSelection = nil
+        defer {
+            if hasPendingOutcomeReplan { applyOutcomeReplanIfUntouched() }
+        }
 
         let hadPendingUpdate = hasPendingLiveCompositionUpdate
         cancelCoalescedLiveCompositionUpdate()
@@ -788,9 +808,11 @@ final class RecordingEditorModel {
                 eventLog: eventLog,
                 plannerConfig: effectivePlannerConfig,
                 in: current,
-                totalDuration: totalDuration
+                totalDuration: totalDuration,
+                outcomes: zoomOutcomes ?? []
             )
         }
+        lastAutoPlan = autoSegments(of: project)
         if let selectedSegmentID, !project.segments.contains(where: { $0.id == selectedSegmentID }) {
             self.selectedSegmentID = nil
         }
@@ -867,9 +889,11 @@ final class RecordingEditorModel {
                 eventLog: eventLog,
                 plannerConfig: next.plannerConfig(base: base),
                 in: next,
-                totalDuration: totalDuration
+                totalDuration: totalDuration,
+                outcomes: zoomOutcomes ?? []
             )
         }
+        lastAutoPlan = autoSegments(of: project)
         if let selectedSegmentID, !project.segments.contains(where: { $0.id == selectedSegmentID }) {
             self.selectedSegmentID = nil
         }
@@ -1258,6 +1282,55 @@ final class RecordingEditorModel {
     }
 
     // MARK: - Private Helpers
+
+    /// #129: reads what each click did on screen once per recording, in the background, memory only.
+    /// Re-plans use whatever is cached by then; nothing is written to disk because of it.
+    private func startZoomOutcomeAnalysis() {
+        guard let eventLog, zoomOutcomeTask == nil else { return }
+        let url = masterVideoURL
+        let analysis = Task.detached(priority: .utility) {
+            await ZoomActionOutcome.analyze(videoURL: url, log: eventLog)
+        }
+        zoomOutcomeTask = analysis
+        Task { [weak self] in
+            let outcomes = await analysis.value
+            guard let self, self.zoomOutcomeTask == analysis, !self.isTornDown else { return }
+            // A cancelled or unreadable analysis (e.g. master renamed meanwhile) is never cached.
+            guard let outcomes else { return }
+            self.zoomOutcomes = outcomes
+            self.applyOutcomeReplanIfUntouched()
+        }
+    }
+
+    private func autoSegments(of project: RecordingEditProject) -> [ZoomSegment] {
+        project.segments.filter { !$0.isKeptOnReplan }
+    }
+
+    /// Re-plans with the outcomes while the auto segments still equal the editor's last plan. Waits for
+    /// a drag or slider to finish so segments never change under the pointer; not an undoable edit.
+    private func applyOutcomeReplanIfUntouched() {
+        hasPendingOutcomeReplan = false
+        guard let outcomes = zoomOutcomes, !outcomes.isEmpty,
+              let lastAutoPlan, autoSegments(of: project) == lastAutoPlan else { return }
+        guard interactiveStartProject == nil else {
+            hasPendingOutcomeReplan = true
+            return
+        }
+        let next = RecordingTimelineEditor.replanAutoSegments(
+            eventLog: eventLog,
+            plannerConfig: effectivePlannerConfig,
+            in: project,
+            totalDuration: totalDuration,
+            outcomes: outcomes
+        )
+        self.lastAutoPlan = autoSegments(of: next)
+        guard next != project else { return }
+        project = next
+        if let selectedSegmentID, !next.segments.contains(where: { $0.id == selectedSegmentID }) {
+            self.selectedSegmentID = nil
+        }
+        applyLiveCompositionUpdate(fullRebuild: true)
+    }
 
     private func applyDiscreteEdit(
         actionName: String,
