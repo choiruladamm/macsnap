@@ -92,6 +92,8 @@ struct RecordingEditorInspectorView: View {
                 .help("Done editing \(title.lowercased()), back to recording settings (Esc)")
                 .accessibilityLabel("Done editing \(title.lowercased())")
         }
+        // Accent, not the default secondary label colour, which read as disabled on device.
+        .foregroundStyle(.tint)
         // Overlay, not between spacers, so the title stays centred although the back button is
         // wider than Done.
         .overlay {
