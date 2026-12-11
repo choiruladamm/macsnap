@@ -16,8 +16,12 @@ nonisolated enum SensitiveTextRules {
 
     // MARK: - Email
 
+    /// Tolerates one space around domain dots (OCR often reads `example. com`); the TLD must be
+    /// all lower or all upper case so a following sentence isn't pulled in. Skips asset names
+    /// like `icon@2x.png`.
     static func emails(in text: String) -> [SensitiveTextMatch] {
-        text.ranges(of: #/[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}/#)
+        text.ranges(of: #/[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?: ?\. ?[A-Za-z0-9\-]+)* ?\. ?(?:[a-z]{2,}|[A-Z]{2,})/#)
+            .filter { text[$0].wholeMatch(of: #/.*@\d+(?:\.\d+)?x\..*/#) == nil }
             .map { SensitiveTextMatch(kind: .email, range: $0) }
     }
 
@@ -43,12 +47,41 @@ nonisolated enum SensitiveTextRules {
 
     // MARK: - Card
 
-    /// 13–19 digits, optionally grouped by single spaces or dashes, passing the Luhn check.
+    /// 13–19 digits passing the Luhn check. A digit run (`\d+` groups joined by single spaces or
+    /// dashes) is tried as every span of whole groups, so neighbours like `12/28`, a year or a
+    /// quantity don't hide the card. Card layouts (4-4-4-4, 4-4-4-4-3, Amex 4-6-5, compact) win
+    /// over other spans, then longer, then earlier ones.
     static func cardNumbers(in text: String) -> [SensitiveTextMatch] {
-        text.ranges(of: #/\d(?:[ \-]?\d){12,18}/#)
-            .filter { !isInsideLargerNumber($0, in: text) && isLuhnValid(text[$0].filter(\.isASCIIDigit)) }
-            .map { SensitiveTextMatch(kind: .cardNumber, range: $0) }
+        var accepted: [Range<String.Index>] = []
+        for run in text.ranges(of: #/\d+(?:[ \-]\d+)*/#) {
+            let groups = text[run].ranges(of: #/\d+/#)
+            var spans: [(range: Range<String.Index>, digits: Int, isCardLayout: Bool)] = []
+            for first in groups.indices {
+                var lengths: [Int] = []
+                for last in first..<groups.count {
+                    lengths.append(text.distance(from: groups[last].lowerBound, to: groups[last].upperBound))
+                    let digits = lengths.reduce(0, +)
+                    if digits > 19 { break }
+                    guard digits >= 13 else { continue }
+                    let range = groups[first].lowerBound..<groups[last].upperBound
+                    spans.append((range, digits, cardLayouts.contains(lengths)))
+                }
+            }
+            spans.sort { lhs, rhs in
+                if lhs.isCardLayout != rhs.isCardLayout { return lhs.isCardLayout }
+                if lhs.digits != rhs.digits { return lhs.digits > rhs.digits }
+                return lhs.range.lowerBound < rhs.range.lowerBound
+            }
+            for span in spans where !accepted.contains(where: { $0.overlaps(span.range) })
+                && !isInsideLargerNumber(span.range, in: text)
+                && isLuhnValid(text[span.range].filter(\.isASCIIDigit)) {
+                accepted.append(span.range)
+            }
+        }
+        return accepted.map { SensitiveTextMatch(kind: .cardNumber, range: $0) }
     }
+
+    private static let cardLayouts: Set<[Int]> = Set([[4, 4, 4, 4], [4, 4, 4, 4, 3], [4, 6, 5]] + (13...19).map { [$0] })
 
     static func isLuhnValid(_ digits: String) -> Bool {
         let values = digits.compactMap(\.wholeNumberValue)
@@ -97,29 +130,39 @@ nonisolated enum SensitiveTextRules {
 
     // MARK: - API keys and tokens
 
-    /// Known vendor prefixes, plus long mixed-case alphanumeric strings with high entropy.
+    /// Known vendor prefixes, plus long random-looking strings (see `isHighEntropyToken`).
     static func apiKeys(in text: String) -> [SensitiveTextMatch] {
         let prefixed: [Regex<Substring>] = [
             #/\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/#,
+            #/\bsk-(?:proj-)?[A-Za-z0-9_\-]{32,}/#,
             #/\bgh[pousr]_[A-Za-z0-9]{36,}/#,
             #/\bgithub_pat_[A-Za-z0-9_]{22,}/#,
+            #/\bglpat-[A-Za-z0-9_\-]{20,}/#,
+            #/\bwhsec_[A-Za-z0-9+\/=]{24,}/#,
             #/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/#,
             #/\bxox[abprs]-[A-Za-z0-9\-]{10,}/#,
+            #/\bxapp-[A-Za-z0-9\-]{10,}/#,
             #/\bAIza[0-9A-Za-z_\-]{35}/#,
         ]
-        let known = prefixed.flatMap { text.ranges(of: $0) }
-        let generic = text.ranges(of: #/[A-Za-z0-9_\-+\/=]{32,}/#).filter { range in
+        var known: [Range<String.Index>] = []
+        for range in prefixed.flatMap({ text.ranges(of: $0) }) where !known.contains(where: { $0.overlaps(range) }) {
+            known.append(range)
+        }
+        let generic = text.ranges(of: #/[A-Za-z0-9_\-+=]{32,}/#).filter { range in
             !known.contains { $0.overlaps(range) } && isHighEntropyToken(text[range])
         }
         return (known + generic).map { SensitiveTextMatch(kind: .apiKey, range: $0) }
     }
 
-    /// Mixed upper, lower and digits, and ≥ 3.5 bits/char Shannon entropy. Excludes hex hashes,
-    /// long words and URL slugs.
+    /// Random-looking: upper, lower and at least 3 digits (≥ 8%), no lowercase run of 6+
+    /// (camelCase words, paths), and ≥ 4 bits/char Shannon entropy. Excludes hex hashes and
+    /// code identifiers like `makeCompositionInstructionV2ForTrack`.
     static func isHighEntropyToken(_ token: Substring) -> Bool {
+        let digitCount = token.filter(\.isASCIIDigit).count
         guard token.contains(where: \.isUppercase),
               token.contains(where: \.isLowercase),
-              token.contains(where: \.isASCIIDigit) else { return false }
+              digitCount >= max(3, token.count * 8 / 100),
+              !token.contains(#/[a-z]{6,}/#) else { return false }
         var counts: [Character: Int] = [:]
         for character in token { counts[character, default: 0] += 1 }
         let length = Double(token.count)
@@ -127,7 +170,7 @@ nonisolated enum SensitiveTextRules {
             let p = Double(count) / length
             return sum - p * log2(p)
         }
-        return entropy >= 3.5
+        return entropy >= 4.0
     }
 
     /// True when the match is a fragment of a longer number, decimal or grouped amount
