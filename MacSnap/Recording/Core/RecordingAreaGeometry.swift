@@ -217,29 +217,30 @@ nonisolated enum RecordingAreaGeometry {
         return CGPoint(x: x.rounded(), y: y.rounded())
     }
 
-    /// Places the live pixel size pill near the top-right corner of `selection`, clamped inside `bounds`.
+    /// Places the live pixel size pill above the top-right corner of `selection`, or just inside its top edge
+    /// when there's no room above. Clamped inside `bounds`; callers pass the screen's `visibleFrame` so the pill
+    /// never lands on the menu bar.
     static func sizePillOrigin(
         pillSize: CGSize,
         selection: CGRect,
         in bounds: CGRect,
         gap: Double = 12.0,
-        inset: Double = 12.0
+        inset: Double = 12.0,
+        insideInset: Double = 6.0
     ) -> CGPoint {
-        let minX = Double(bounds.minX) + inset
-        let maxX = max(minX, Double(bounds.maxX) - inset - Double(pillSize.width))
-        let preferredX = Double(selection.maxX) - Double(pillSize.width)
-        let x = min(max(preferredX, minX), maxX)
-
         let aboveY = Double(selection.maxY) + gap
         let insideTopY = Double(selection.maxY) - gap - Double(pillSize.height)
         let minY = Double(bounds.minY) + inset
         let maxY = max(minY, Double(bounds.maxY) - inset - Double(pillSize.height))
+        let fitsAbove = aboveY <= maxY
 
-        let y: Double = if aboveY <= maxY {
-            aboveY
-        } else {
-            min(max(insideTopY, minY), maxY)
-        }
+        let y: Double = fitsAbove ? aboveY : min(max(insideTopY, minY), maxY)
+
+        let minX = Double(bounds.minX) + inset
+        let maxX = max(minX, Double(bounds.maxX) - inset - Double(pillSize.width))
+        // Above: flush with the selection's right edge. Inside: inset so it doesn't sit on the border.
+        let preferredX = Double(selection.maxX) - Double(pillSize.width) - (fitsAbove ? 0 : insideInset)
+        let x = min(max(preferredX, minX), maxX)
         return CGPoint(x: x.rounded(), y: y.rounded())
     }
 

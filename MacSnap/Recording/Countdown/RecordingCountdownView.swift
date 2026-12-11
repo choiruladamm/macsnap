@@ -6,6 +6,8 @@ struct RecordingCountdownView: View {
     let remaining: Int
     let total: Int
     let ringProgress: Double
+    /// Return and Esc only reach the countdown while its panel is key; the copy drops them otherwise.
+    var isKeyboardFocused = true
     var onStartNow: () -> Void = {}
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -28,6 +30,10 @@ struct RecordingCountdownView: View {
         let clamped = max(0, remaining)
         let unit = clamped == 1 ? "second" : "seconds"
         return "Recording starts in \(clamped) \(unit)"
+    }
+
+    nonisolated static func hintText(isKeyboardFocused: Bool) -> String {
+        isKeyboardFocused ? "Click or press Return to start now · Esc to cancel" : "Click to start now"
     }
 
     var body: some View {
@@ -63,17 +69,27 @@ struct RecordingCountdownView: View {
                 .contentShape(.circle)
             }
             .buttonStyle(.plain)
-            .help("Click or press Return to start recording now")
+            .help(isKeyboardFocused ? "Click or press Return to start recording now" : "Click to start recording now")
             .accessibilityLabel(Self.accessibilityLabel(for: remaining))
-            .accessibilityHint("Click or press Return to start immediately, or press Escape to cancel")
+            .accessibilityHint(
+                isKeyboardFocused
+                    ? "Click or press Return to start immediately, or press Escape to cancel"
+                    : "Click to start immediately"
+            )
 
-            Text("Click or press Return to start now · Esc to cancel")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .frame(height: 28)
+            // Sits over whatever is being recorded, so it gets a thick material and primary text
+            // instead of glass + secondary, which washed out over light and busy content.
+            Text(Self.hintText(isKeyboardFocused: isKeyboardFocused))
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .frame(height: 30)
                 .fixedSize()
-                .modifier(RecordingHUDBackground())
+                .background(.thickMaterial, in: .capsule)
+                .overlay {
+                    Capsule()
+                        .strokeBorder(.separator, lineWidth: colorSchemeContrast == .increased ? 1.5 : 0.5)
+                }
                 .accessibilityHidden(true)
         }
         .padding(12)

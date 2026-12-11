@@ -70,7 +70,8 @@ struct RecordingToolbarHostView: View {
                 hideNotifications: hideNotifications,
                 hideDesktopIcons: hideDesktopIcons,
                 showKeyboardShortcuts: showKeyboardShortcuts,
-                diskSpaceStatus: sessionModel.diskSpaceStatus
+                diskSpaceStatus: sessionModel.diskSpaceStatus,
+                isKeyboardFocused: sessionModel.isPanelKey
             ),
             actions: RecordingToolbarView.Actions(
                 onSelectMode: selectMode,

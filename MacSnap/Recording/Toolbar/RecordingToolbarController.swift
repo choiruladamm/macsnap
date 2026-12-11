@@ -59,7 +59,7 @@ final class RecordingToolbarController {
             panel.alphaValue = 0
         }
         panel.orderFrontRegardless()
-        panel.makeKey()
+        panel.makeKeyNowAndAfterMenuTracking()
         Self.fade(panel, to: 1)
     }
 
@@ -135,6 +135,9 @@ final class RecordingToolbarController {
         panel.isReleasedWhenClosed = false
         panel.setAccessibilityLabel("Recording toolbar")
         panel.contentView = hostingView
+        panel.onKeyChange = { [weak self] isKey in
+            self?.sessionModel.isPanelKey = isKey
+        }
 
         resizeObservation = NotificationCenter.default.addObserver(
             forName: NSWindow.didResizeNotification,

@@ -1,10 +1,16 @@
 import AppKit
 import SwiftUI
 
+/// Shows the pre-recording countdown. Returns `true` when it ran out or was skipped, `false` when cancelled.
+protocol RecordingCountdownRunning: AnyObject {
+    func run(seconds: Int, centeredIn targetRectAppKit: CGRect, onTick: @escaping (Int) -> Void) async -> Bool
+    func cancel()
+}
+
 /// Displays a native countdown plate with progress ring centered over the target recording region.
 ///
 /// Clicking the plate or pressing Return starts recording immediately; Esc cancels.
-final class RecordingCountdownController {
+final class RecordingCountdownController: RecordingCountdownRunning {
     private var panel: CountdownPanel?
     private var keyMonitor: Any?
     private var countdownTask: Task<Bool, Never>?
@@ -149,9 +155,12 @@ final class RecordingCountdownController {
         panel.centerAnchor = targetCenter
         panel.anchorBounds = bounds.insetBy(dx: 16, dy: 16)
         panel.contentView = hostingView
+        panel.onKeyChange = { isKey in
+            model.isKeyboardFocused = isKey
+        }
         panel.setFrame(panel.frame, display: false)
         panel.orderFrontRegardless()
-        panel.makeKey()
+        panel.makeKeyNowAndAfterMenuTracking()
         self.panel = panel
     }
 
@@ -171,9 +180,21 @@ final class CountdownPanel: NSPanel {
     /// before SwiftUI reports its real size; AppKit would otherwise grow it from the top-left, off centre.
     var centerAnchor: CGPoint?
     var anchorBounds: CGRect?
+    /// Called when the panel gains or loses key status, so the hint only promises Return/Esc while they work.
+    var onKeyChange: ((Bool) -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func becomeKey() {
+        super.becomeKey()
+        onKeyChange?(true)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        onKeyChange?(false)
+    }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         guard let centerAnchor else {

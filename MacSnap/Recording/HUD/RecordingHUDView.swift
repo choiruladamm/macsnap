@@ -82,8 +82,9 @@ struct RecordingHUDView: View {
             .help(status == .paused ? "Resume recording" : "Pause recording")
             .disabled(!isLive || isPauseTransitioning)
 
-            Button("Restart", systemImage: "arrow.counterclockwise", action: actions.restart)
-                .help("Restart: discard this take and record again")
+            // Full-circle arrow reads as "restart"; `arrow.counterclockwise` read as Undo.
+            Button("Restart recording", systemImage: "arrow.trianglehead.counterclockwise", action: actions.restart)
+                .help("Restart recording")
                 .disabled(!isLive)
 
             Button("Discard", systemImage: "trash") {

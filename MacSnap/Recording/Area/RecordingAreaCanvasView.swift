@@ -20,6 +20,8 @@ final class RecordingAreaCanvasView: NSView {
     let model: RecordingAreaOverlayModel
     private let scaleFactor: Double
     private let showsHint: Bool
+    /// The screen's `visibleFrame` in canvas coordinates: the size pill stays out of the menu bar and Dock.
+    private let visibleBounds: CGRect?
     private let onBeginInteraction: () -> Void
     private let onUseLastAreaRequest: () -> CGRect?
     private let onConfirm: (CGRect) -> Void
@@ -40,6 +42,7 @@ final class RecordingAreaCanvasView: NSView {
         scaleFactor: Double,
         showsHint: Bool,
         hasLastArea: Bool,
+        visibleBounds: CGRect? = nil,
         initialSelection: CGRect? = nil,
         forceMaterialForOffscreen: Bool = false,
         onBeginInteraction: @escaping () -> Void = {},
@@ -50,6 +53,7 @@ final class RecordingAreaCanvasView: NSView {
         self.model = RecordingAreaOverlayModel(hasLastArea: hasLastArea)
         self.scaleFactor = max(1.0, scaleFactor)
         self.showsHint = showsHint
+        self.visibleBounds = visibleBounds
         self.forceMaterialForOffscreen = forceMaterialForOffscreen
         self.onBeginInteraction = onBeginInteraction
         self.onUseLastAreaRequest = onUseLastAreaRequest
@@ -433,7 +437,7 @@ final class RecordingAreaCanvasView: NSView {
                     let pillOrigin = RecordingAreaGeometry.sizePillOrigin(
                         pillSize: pillSize,
                         selection: selection,
-                        in: bounds
+                        in: visibleBounds.map { $0.intersection(bounds) } ?? bounds
                     )
                     let targetFrame = CGRect(origin: pillOrigin, size: pillSize)
                     if sizePillHost.frame != targetFrame {
