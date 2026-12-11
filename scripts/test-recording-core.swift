@@ -18757,7 +18757,8 @@ private func testOutcomeAwareZoomIssue129() async throws {
         let before = ZoomPlanner.plan(log: twoClicks, config: cfg)
         let after = ZoomPlanner.plan(log: twoClicks, config: cfg, outcomes: fullOutcome)
         let endBefore = before.last?.endTime ?? 0, endAfter = after.last?.endTime ?? 0
-        check(after.count == 1 && endAfter < endBefore - 0.3 && endAfter <= 2.3 + 0.3 + 0.01,
+        // Hold after settle is 0.7 s: shorter holds let a full-screen change strand a later click off-frame.
+        check(after.count == 1 && endAfter < endBefore - 0.25 && endAfter <= 2.3 + 0.7 + 0.01,
               "#129 \(name): full-screen change zooms out after it settles (end \(endBefore) -> \(endAfter))")
     }
 
