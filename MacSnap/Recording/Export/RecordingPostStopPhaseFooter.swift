@@ -6,6 +6,7 @@ import SwiftUI
 struct RecordingPostStopPhaseFooter: View {
     @Bindable var model: RecordingPostStopModel
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var statusSlotHeight = 40.0
     @ScaledMetric(relativeTo: .body) private var actionBarHeight = 28.0
 
@@ -17,6 +18,8 @@ struct RecordingPostStopPhaseFooter: View {
             actionBar
                 .frame(maxWidth: .infinity, minHeight: actionBarHeight, maxHeight: actionBarHeight)
         }
+        // Both slots have fixed heights, so a phase change crossfades in place and never resizes the card.
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.phase.kind)
     }
 
     @ViewBuilder

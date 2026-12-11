@@ -622,8 +622,9 @@ final class RecordingPostStopModel {
         isShowingExportOptions = false
         pendingAction = nil
         cancelNonExportTasks()
-        onDismiss()
+        // Editor first: the card closes once the editor window is up, never leaving an empty gap.
         onOpenEditor(targetURL)
+        onDismiss()
     }
 
     private func moveOriginalToTrashImmediately() {

@@ -8,6 +8,21 @@ enum RecordingPostStopPhase: Equatable {
     case eventLogError(String)
     case failed(String)
 
+    /// The phase without its payload, so export progress ticks don't count as a phase change.
+    enum Kind: Equatable {
+        case ready, exporting, completed, eventLogError, failed
+    }
+
+    var kind: Kind {
+        switch self {
+        case .ready: .ready
+        case .exporting: .exporting
+        case .completed: .completed
+        case .eventLogError: .eventLogError
+        case .failed: .failed
+        }
+    }
+
     var isExporting: Bool {
         if case .exporting = self { true } else { false }
     }
